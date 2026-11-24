@@ -1,0 +1,3 @@
+# Isolated Lab
+
+The lab is a self-contained Docker Compose environment (the API, its PostgreSQL database and, later, deliberately weakened "training" variants of selected endpoints) that the API Guard CLI and the security test suite run against. It exists so that every security check targets a system we own and control, on an internal Docker network bound to `127.0.0.1` only. The lab **must never be exposed publicly**: do not publish its ports on `0.0.0.0`, do not deploy it to a cloud host, do not port-forward it, and do not reuse its credentials anywhere. Any intentionally vulnerable variant exists only for learning and regression testing, and treating it as a real service would be a security incident.

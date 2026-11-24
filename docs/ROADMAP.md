@@ -1,0 +1,99 @@
+# Roadmap — API Guard
+
+Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) entry, and the definition of done (DoD) checked off. A phase is not done because the code "works". It is done when the DoD holds.
+
+| Status legend | |
+|---|---|
+| 🟡 | In progress |
+| ⚪ | Not started |
+| ✅ | Done |
+
+---
+
+## Phase 0 — Learning & threat model 🟡 In progress
+
+**Deliverable:** Repo skeleton, `THREAT_MODEL.md`, `OWASP_MAPPING.md`, this roadmap, development log, Phase 1 architecture proposal.
+
+**DoD:**
+- [x] Environment inspected and gaps recorded
+- [x] Threat model covers assets, trust boundaries, actors, API1–API10, scope
+- [x] Every API Top 10 risk has a planned control + test, or a stated reason it's out of scope
+- [ ] Open questions (DB path, Python version, admin role semantics, branch name) answered by the project owner
+- [x] Skeleton committed
+
+## Phase 1 — FastAPI foundation ⚪
+
+**Deliverable:** App factory (`app/main.py`), `pydantic-settings` config, structured logging, SQLAlchemy 2.x + Alembic wired to PostgreSQL, `GET /api/v1/health`, Docker Compose for the DB (bound to `127.0.0.1`), pytest setup, Ruff linting, pinned dependencies.
+
+**DoD:**
+- `docker compose up` starts PostgreSQL. `alembic upgrade head` runs cleanly on an empty DB.
+- `/api/v1/health` returns 200. A test covers it.
+- App refuses to start in `production` with a placeholder `SECRET_KEY` (test proves it)
+- No secrets in the repo (`git grep` check). `.env` ignored.
+- Ruff + pytest pass locally
+
+## Phase 2 — Authentication ⚪
+
+**Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, `get_current_user` dependency, `GET /api/v1/users/me`.
+
+**DoD:**
+- Tests: tampered, expired, `alg:none` and missing-claim tokens → 401
+- Login error for unknown email and for wrong password is identical
+- `password_hash` never appears in any response (schema test)
+- Audit event written on login success and failure
+
+## Phase 3 — Authorization ⚪
+
+**Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
+
+**DoD:**
+- Cross-tenant matrix test: every note/workspace endpoint × method returns 404 for non-members, and the DB is unchanged
+- Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
+- Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
+- Mass-assignment tests: forbidden fields → 422
+
+## Phase 4 — Security controls ⚪
+
+**Deliverable:** Rate limiting on auth routes, request size limits, security headers, CORS allow-list, generic error handler, log redaction, append-only audit events.
+
+**DoD:**
+- Each control has at least one test that fails if the control is removed
+- Forced 500 shows no traceback in the response body
+- Login test logs contain no password or token substrings
+
+## Phase 5 — Security test suite ⚪
+
+**Deliverable:** `tests/security/` organised by API Top 10 ID. Route inventory test. `pip-audit` in the test workflow.
+
+**DoD:**
+- Every in-scope row in `OWASP_MAPPING.md` links to at least one passing test
+- Inventory test fails when an undocumented route is added
+- Suite runs with a single command against the lab
+
+## Phase 6 — API Guard CLI ⚪
+
+**Deliverable:** `api_guard` CLI with bounded, read-mostly checks (BOLA replay with two supplied test accounts, BFLA replay, headers, CORS, docs exposure, token handling). Report output to `reports/` (JSON + Markdown).
+
+**DoD:**
+- **Hard target allow-list:** refuses any host other than `localhost`/`127.0.0.1`/`::1`/the lab's Docker service names, with a test proving it
+- Hard request budget per run and a fixed delay between requests. No brute-force, no wordlists, no fuzzing at volume.
+- Every finding includes evidence (request/response excerpt) and is reproducible. No findings without evidence.
+- Report states what was checked and what was **not** checked. Never says "secure".
+
+## Phase 7 — Security review ⚪
+
+**Deliverable:** Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
+
+**DoD:**
+- `docs/SECURITY_REVIEW.md` lists each control, its evidence, and remaining gaps
+- CLI detects each planted weakness in the lab (true positives) and flags nothing on the hardened app for those checks (no false positives)
+- Threat model updated with findings
+
+## Phase 8 — Documentation ⚪
+
+**Deliverable:** Final README (setup, architecture, security design decisions), `docs/ENDPOINTS.md`, `docs/ARCHITECTURE.md`, interview-ready "design decisions" write-up.
+
+**DoD:**
+- A new developer can clone the repo, run the lab, and run all tests by following the README alone
+- Each security decision is explained with the threat it addresses and its trade-off
+- Known limitations and residual risks are stated plainly

@@ -1,0 +1,63 @@
+# OWASP Mapping — API Guard Notes API
+
+- **Version:** 0.1 (Phase 0)
+- **Date:** 2026-11-24
+- **Sources:** OWASP API Security Top 10 (2023), OWASP ASVS 5.0
+
+Threat IDs (T1.1 etc.) refer to [THREAT_MODEL.md](THREAT_MODEL.md). "Planned" means planned. Nothing in this table is implemented yet.
+
+## 1. OWASP API Security Top 10 (2023)
+
+| Risk ID | Name | How it could appear in THIS app | Planned control | How we will test it | MVP phase |
+|---|---|---|---|---|---|
+| **API1:2023** | Broken Object Level Authorization | User in workspace A fetches/edits/deletes a note or audit event of workspace B by changing `note_id` or `workspace_id` in the path (T1.1–T1.4). | Service layer resolves the caller's **membership** for the workspace first, then queries notes with `WHERE id = :id AND workspace_id = :ws`. Returns **404** (not 403) for objects outside the caller's tenants, so their existence isn't leaked. UUID primary keys as defence in depth (not as the control). | Integration tests with two users in two workspaces: every note/audit endpoint × every method, cross-tenant → 404 and DB unchanged. CLI check: authenticated as user B, replay user A's object URLs. | P3 (control), P5 (tests), P6 (CLI) |
+| **API2:2023** | Broken Authentication | Weak password hashing; JWTs accepted unsigned/expired/with the wrong `alg`; long-lived tokens; login responses that reveal whether an email exists (T2.1–T2.5). | Argon2id via a maintained library (no custom crypto). JWT verified with a **pinned algorithm** (HS256) and required `exp`/`sub`/`iat` claims. 15-min access tokens. Identical error body + status for unknown user and bad password. Rate limit on `/auth/login`. | Unit: hash is not plaintext and is verifiable. Tests: token with `alg:none`, tampered signature, expired, missing `exp` → 401. Login unknown-user vs wrong-password responses byte-identical. N+1th login attempt in a window → 429. | P2 (control), P4 (rate limit), P5 (tests) |
+| **API3:2023** | Broken Object Property Level Authorization | `PATCH` note body includes `workspace_id`/`author_id`; member sends `{"role":"owner"}`; responses include `password_hash` or other members' emails (T3.1–T3.3). | **Separate Pydantic schemas** per direction and role (`NoteCreate`, `NoteUpdate`, `NoteRead`). Input models use `extra="forbid"`, so unknown fields → 422. Output models allow-list fields. Role changes only via a dedicated endpoint with its own check. | Send forbidden fields → 422 and DB unchanged. Snapshot-test response schemas to confirm `password_hash` never appears. Member `PATCH` with `role` → rejected. | P1 (schemas), P3, P5 |
+| **API4:2023** | Unrestricted Resource Consumption | `?limit=1000000` on list endpoints; 50 MB note bodies; unthrottled signup/login (T4.1–T4.3). | Pagination with server-side max (e.g. `limit ≤ 100`, default 20). `max_length` on note title/body in schemas. Request body size limit. Per-IP rate limit on auth endpoints. | `limit=101` → 422. Oversized body → 413/422. Rate-limit test as for API2. *(No load or DoS testing. Project rule.)* | P1 (pagination/length), P4 (limits), P5 |
+| **API5:2023** | Broken Function Level Authorization | Member calls admin-only endpoints (remove member, read audit log). Admin calls owner-only endpoints (transfer ownership, delete workspace, promote to owner). Admin demotes owner (T5.1–T5.3). | Explicit **permission matrix** (action → minimum role) in one module, enforced in the service layer. Invariant: exactly one owner per workspace. Owner can't be removed or demoted except via ownership transfer. | Parametrised test over the full matrix: every role × every privileged action → expected allow/deny. Invariant tests for owner removal/demotion. CLI check: replay privileged calls with lower-role token. | P3, P5, P6 |
+| **API6:2023** | Unrestricted Access to Sensitive Business Flows | Scripted mass signup; invite spam (T6.1–T6.2). | MVP: rate limits on signup. Invites out of scope until designed. Documented as a residual risk. | Signup rate-limit test only. | P4 (partial). Mostly **out of scope** |
+| **API7:2023** | Server-Side Request Forgery | No URL-fetching features exist. A future "import from URL" or link preview would add this (T7.1). | **Control: don't build URL fetching in the MVP.** Any future proposal must update the threat model first (allow-list, block private/link-local ranges, no redirects). | Inventory test (API9) fails if a route accepting a URL field is added without review. | **Out of scope** (no surface) |
+| **API8:2023** | Security Misconfiguration | `/docs` exposed in prod; stack traces in 500s; `CORS *` with credentials; placeholder `SECRET_KEY`; DB port on `0.0.0.0` (T8.1–T8.6). | `pydantic-settings` config with validation: app **refuses to start** in `production` if `SECRET_KEY` is missing, short or a placeholder. Docs disabled when `ENVIRONMENT=production`. Generic error handler (no traces). Explicit CORS allow-list. Security headers middleware. Compose binds `127.0.0.1` only. | Unit test: settings raise on a bad `SECRET_KEY` in production. Test: forced exception → 500 body has no traceback. Header assertions. CLI check: `/docs` reachable, headers present, CORS behaviour. | P1 (config), P4 (headers/CORS), P5, P6 |
+| **API9:2023** | Improper Inventory Management | Unversioned or legacy routes; debug endpoints (`/seed`, `/reset`) shipped outside dev; no record of which role each route needs (T9.1–T9.3). | Single `/api/v1` prefix. Dev-only routers mounted only when `ENVIRONMENT=development`. `docs/ENDPOINTS.md` lists route → method → min role. | Test enumerates `app.routes` and fails if any route is missing from the inventory, sits outside `/api/v1` (except health), or a dev route exists in production config. | P1 (prefix), P5 (inventory test) |
+| **API10:2023** | Unsafe Consumption of APIs | No third-party APIs consumed in the MVP. A future email provider or OAuth IdP would add this (T10.1). | Not applicable in MVP. Future: validate and schema-check all upstream responses, timeouts, TLS verification on. | N/A in MVP. | **Out of scope** (no surface) |
+
+### Cross-cutting
+
+| Item | Planned control | Test | Phase |
+|---|---|---|---|
+| SQL injection (TX.1) | SQLAlchemy ORM / `select()` with bound params only. No f-string SQL (enforced by review and a lint rule such as Ruff's `S608`). | Injection payloads in search/filter params return normal results or 422 and never a DB error. | P1, P5 |
+| Audit integrity (TX.2) | Audit events are append-only at the API level (no update/delete routes). Written in the same DB transaction as the action. | Inventory test asserts no `PUT/PATCH/DELETE` on audit routes. Action + audit atomicity test. | P4, P5 |
+| Sensitive data in logs (TX.3) | Structured JSON logging. Never log request bodies on auth routes or `Authorization` headers. Redaction filter. | Capture logs during the login test and assert no password/token substrings. | P1, P4, P5 |
+
+---
+
+## 2. OWASP ASVS 5.0 — relevant chapters only
+
+> **Numbering note.** ASVS 5.0 (2025) **renumbered its chapters** compared with 4.0.3. Many tutorials still use the old numbers (V2 Authentication, V4 Access Control, V5 Validation, V14 Configuration). This project uses **5.0** numbering. Crosswalk at the bottom.
+
+We aim for **Level 1** across the board and selected **Level 2** items in V6, V8 and V9, where this app carries the most risk. We don't claim compliance. ASVS is used as a checklist to guide design and review.
+
+| ASVS 5.0 chapter | What we'll implement | Why it applies (one line) |
+|---|---|---|
+| **V1 Encoding and Sanitization** | Parameterised queries only. JSON-only responses. No HTML rendering of note content server-side. | Notes are free text supplied by users and reach both the DB and other users. |
+| **V2 Validation and Business Logic** | Pydantic v2 schemas with types, lengths and `extra="forbid"`. Business invariants (one owner per workspace, no self-promotion). | Most of API3/API5 is really about enforcing business rules on validated input. |
+| **V4 API and Web Service** | Strict `Content-Type` handling, versioned routes, consistent HTTP status semantics, CORS allow-list. | The whole product is an HTTP JSON API. |
+| **V6 Authentication** | Argon2id password hashing via a vetted library. Generic login errors. Rate-limited login. Minimum password length, no composition rules (modern guidance). | Every authorization decision rests on knowing who the caller is. |
+| **V8 Authorization** | Deny-by-default. Object-level and function-level checks in the service layer. Tenant scoping on every query. Central permission matrix. | This is the core of the project (API1/API3/API5). |
+| **V9 Self-contained Tokens** | JWT with pinned algorithm, required `exp`/`iat`/`sub`, signature verified before any claim is trusted, short lifetime. | We use JWTs as bearer access tokens, so token validation is security-critical. |
+| **V13 Configuration** | Secrets only from environment. Fail-closed settings validation. Docs/debug disabled in production. Dependencies pinned and checked with `pip-audit`. | Misconfiguration (API8) is the most common way a correct app gets deployed insecurely. |
+| **V16 Security Logging and Error Handling** | Structured logs. Audit events for auth and role changes. No secrets in logs. Generic 500 responses without stack traces. | We need to detect abuse without leaking internals to the attacker. |
+
+Not selected (and why): V3 Web Frontend (no frontend), V5 File Handling (no uploads), V10 OAuth/OIDC (no IdP in MVP), V11 Cryptography (no app-level crypto beyond library-provided hashing and JWT), V12 Secure Communication (TLS is handled at the deployment layer, see threat model §6), V14 Data Protection (partially covered by V8. Revisit for PII handling), V17 WebRTC (N/A).
+
+### Crosswalk: ASVS 4.0.3 → 5.0 (for chapters we use)
+
+| Topic | 4.0.3 | 5.0 |
+|---|---|---|
+| Authentication | V2 | V6 |
+| Session / tokens | V3 | V7 / V9 |
+| Access control | V4 | V8 |
+| Validation / encoding | V5 | V1 / V2 |
+| Error handling & logging | V7 | V16 |
+| API & web service | V13 | V4 |
+| Configuration | V14 | V13 |
