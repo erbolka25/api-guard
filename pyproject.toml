@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "api-guard"
+version = "0.1.0"
+description = "Defensive API security learning platform: secure FastAPI reference API + bounded localhost-only security checks."
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+# Exact pins: reproducible builds, and a dependency only changes when we choose to change it
+# (reviewable supply-chain surface). Bump deliberately, then run the full test suite.
+dependencies = [
+    "fastapi==0.165.0",
+    "uvicorn[standard]==0.54.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.3",
+    "sqlalchemy==2.1.9",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.28.1",
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*", "api_guard*"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs the Docker PostgreSQL test database (docker compose up -d)",
+]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+# E/F/W: correctness & style · I: imports · B: bugbear · UP: modern syntax
+# S: flake8-bandit security rules (e.g. S608 string-built SQL, S105 hardcoded passwords)
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# assert is how pytest works; test fixtures contain fake secrets on purpose.
+"tests/**" = ["S101", "S105", "S106"]

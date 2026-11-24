@@ -1,0 +1,4 @@
+# Normalise line endings in the repo.
+* text=auto
+# Shell scripts run inside Linux containers: CRLF would break them ("/bin/sh^M: not found").
+*.sh text eol=lf
