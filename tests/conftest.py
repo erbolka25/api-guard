@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+import secrets
+from typing import Any
+
+import pytest
+
+from app.core.config import Settings
+
+# Never connected to by unit tests: the engine is lazy and no unit test touches the DB.
+UNUSED_DB_URL = "postgresql+psycopg://unit:unit@127.0.0.1:1/unit"
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Build Settings without reading .env, so unit tests are hermetic."""
+    values: dict[str, Any] = {"environment": "test", "database_url": UNUSED_DB_URL}
+    values.update(overrides)
+    return Settings(_env_file=None, **values)  # type: ignore[call-arg]
+
+
+@pytest.fixture
+def strong_secret() -> str:
+    # Generated per test run: no hardcoded secret in the repo, even a fake one.
+    return secrets.token_urlsafe(48)
+
+
+@pytest.fixture
+def production_settings(strong_secret: str) -> Settings:
+    return make_settings(environment="production", secret_key=strong_secret)
