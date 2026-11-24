@@ -1,0 +1,40 @@
+# Development database for API Guard.
+#
+# Security notes:
+# - The port is published on 127.0.0.1 ONLY. "5432:5432" would mean 0.0.0.0:5432,
+#   which exposes the DB to every network this machine is on (cafe Wi-Fi, LAN).
+#   Docker publishes ports by writing its own firewall rules, so the host firewall
+#   does not reliably protect you from that.
+# - Credentials come from .env (gitignored). The ":?" syntax makes compose refuse to
+#   start if a variable is missing, instead of silently using an empty password.
+# - Image is pinned to a major version so an upstream major bump can't change
+#   on-disk format or behaviour under us.
+
+name: api-guard
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      # Read by docker/postgres/init/01-create-test-db.sh on first start.
+      POSTGRES_TEST_DB: ${POSTGRES_TEST_DB:?set POSTGRES_TEST_DB in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18+ images keep data under /var/lib/postgresql/<major>/docker,
+      # so the volume is mounted on the parent directory.
+      - pgdata:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgdata:
