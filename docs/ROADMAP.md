@@ -84,9 +84,10 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 
 ## Phase 7 — Security review ⚪
 
-**Deliverable:** Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
+**Deliverable:** Supply-chain hardening: add `--hash` pins to `requirements.lock` and install with `pip --require-hashes` (deferred from Phase 1), plus `pip-audit`. Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
 
 **DoD:**
+- `requirements.lock` carries hashes, and a clean install with `--require-hashes` succeeds
 - `docs/SECURITY_REVIEW.md` lists each control, its evidence, and remaining gaps
 - CLI detects each planted weakness in the lab (true positives) and flags nothing on the hardened app for those checks (no false positives)
 - Threat model updated with findings

@@ -25,7 +25,8 @@ cd api-guard
 # 1. Virtual environment. Calling the venv's python.exe directly means you don't need
 #    Activate.ps1, so there's no need to change your PowerShell execution policy.
 py -3.13 -m venv .venv
-.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.venv\Scripts\python.exe -m pip install -r requirements.lock      # exact versions of everything
+.venv\Scripts\python.exe -m pip install --no-deps -e .            # the project itself
 
 # 2. Local config. Copy the template, then replace EVERY CHANGE_ME value.
 Copy-Item .env.example .env
@@ -49,6 +50,13 @@ docker compose ps        # wait until the db service shows "healthy"
 .venv\Scripts\python.exe -m pytest                         # everything (needs step 3)
 .venv\Scripts\ruff.exe check .
 ```
+
+Dependencies:
+
+- **`pyproject.toml`** lists the **direct** dependencies we chose, pinned exactly. It's the intent.
+- **`requirements.lock`** lists **every** installed package, transitive ones included, at the exact versions we tested. It's the reproducible install.
+- After changing a dependency, run `pip install -e ".[dev]"`, run the full test suite, then regenerate the lock with `.venv\Scripts\python.exe -m pip freeze --exclude-editable > requirements.lock` and keep its header comment.
+- The lock does **not** yet pin hashes. Hash pinning (`--require-hashes`) is planned for Phase 7.
 
 Notes:
 

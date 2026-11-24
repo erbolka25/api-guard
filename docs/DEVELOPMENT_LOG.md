@@ -4,6 +4,30 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-24 (evening) — Phase 1: Docker-independent close-out items
+
+Docker engine still unreachable (`docker-desktop` WSL distro stopped), so the DB items are paused on the project owner's instruction. Done in the meantime:
+
+- **pip** upgraded 24.3.1 → 26.3 **inside `.venv` only**. Global pip unchanged (25.3).
+- **`requirements.lock`** added: 37 packages from `pip freeze --exclude-editable`, and `pip install --dry-run -r requirements.lock` resolves. Hashes deferred to Phase 7.
+  - Noticed `opentelemetry-api` in the lock. Traced it: it's a hard dependency of `fastapi` 0.165.0. Only the API package is installed, which does nothing without an SDK. The SDK and OTLP exporter come only with FastAPI's optional extras, which we don't install, so no telemetry is sent.
+- **Warning filter** for Starlette's `httpx` → `httpx2` TestClient message. It's scoped to the exact message and to `starlette.exceptions.StarletteDeprecationWarning`. Note that this class subclasses **`UserWarning`, not `DeprecationWarning`**, so a generic `DeprecationWarning` filter would not have matched. Checked that other Starlette warnings still show.
+
+### httpx2 provenance check (not adopted; awaiting approval)
+
+| Question | Finding | Source |
+|---|---|---|
+| Does Starlette recommend it? | **Yes, in code and package metadata.** `starlette/testclient.py` (1.10.0) imports `httpx2` first, falls back to `httpx` with this warning, and its error text says `pip install httpx2`. Its README lists `httpx2` as "Required if you want to use the TestClient" and links `https://pypi.org/project/httpx2/`. | Installed `starlette-1.10.0` source + `dist-info/METADATA` |
+| Official changelog? | 1.2.0 (May 28, 2026): "Support httpx2 in the test client" (#3291). 1.2.1: "Use httpx2 for type checking in the testclient module" (#3304). 1.3.0: "Add httpx2 to the full extra" (#3323). **The changelog does not explicitly announce the deprecation of `httpx`.** That's only in the code. | `https://starlette.dev/release-notes/` (raw: `github.com/Kludex/starlette/blob/main/docs/release-notes.md`) |
+| Who publishes it? | PyPI **provenance attestation** (built and uploaded by CI, can't be typed in by hand): published by GitHub Actions from **`pydantic/httpx2`**, workflow `publish.yml`. Starlette 1.10.0's own attestation: `Kludex/starlette`, `publish.yml`. | `pypi.org/integrity/httpx2/2.16.2/.../provenance` |
+| Metadata (self-declared, weaker) | Author: Tom Christie (same as the original `httpx`). Maintainer: Pydantic Services Inc. Links: `github.com/pydantic/httpx2`. | `pypi.org/pypi/httpx2/json` |
+| Repo | `pydantic/httpx2`: organization-owned, not a fork, created 2026-05-11, ~1.7k stars | GitHub API |
+| Release history | 24 releases from 2026-05-11 (`0.0.0` name reservation, then `2.0.0b1`, `2.0.0`) to `2.16.2` (2026-11-16). That's a fast cadence and a young project. | PyPI JSON |
+
+Assessment: the evidence is consistent with a legitimate successor fork maintained by the Pydantic organization, not a typosquat. The name is referenced by Starlette's own published code and the publish provenance ties it to a real organization's CI. Caveats: it's six months old with a fast release cadence, and `httpx` and `httpx2` are separate packages, so switching is a real dependency change. Decision left to the project owner.
+
+---
+
 ## 2026-11-24 (later) — Phase 1: secure FastAPI foundation (in progress)
 
 ### Decisions confirmed by project owner
