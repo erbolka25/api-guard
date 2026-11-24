@@ -16,9 +16,9 @@ click==8.5.1
 colorama==0.4.6
 fastapi==0.165.0
 h11==0.16.0
-httpcore==1.0.9
+httpcore2==2.16.2
 httptools==0.9.0
-httpx==0.28.1
+httpx2==2.16.2
 idna==3.20
 iniconfig==2.3.1
 Mako==1.4.3
@@ -38,6 +38,7 @@ PyYAML==6.0.4
 ruff==0.17.6
 SQLAlchemy==2.1.9
 starlette==1.10.0
+truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6

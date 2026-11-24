@@ -22,7 +22,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "httpx==0.28.1",
+    # Used by Starlette's TestClient (preferred over httpx since Starlette 1.2).
+    # Test-only. Provenance checked 2026-11-24: published from pydantic/httpx2 via GitHub
+    # Actions (see docs/DEVELOPMENT_LOG.md).
+    "httpx2==2.16.2",
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
@@ -36,15 +39,6 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "integration: needs the Docker PostgreSQL test database (docker compose up -d)",
-]
-filterwarnings = [
-    # Starlette >= 1.2 prefers `httpx2` for TestClient and warns when it falls back to
-    # `httpx`. We deliberately stay on `httpx` until the project owner approves adding a
-    # new dependency (provenance checked 2026-11-24, see docs/DEVELOPMENT_LOG.md).
-    # Scoped to this ONE message and Starlette's own warning class (a UserWarning
-    # subclass, NOT DeprecationWarning), so every other warning stays visible.
-    # TODO(phase-5): revisit: approve and switch to httpx2, or drop this filter.
-    'ignore:Using `httpx` with `starlette\.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning',
 ]
 
 # ---------------------------------------------------------------- ruff
