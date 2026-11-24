@@ -57,7 +57,14 @@ FAILED tests/integration/test_readiness.py::test_readiness_ok_against_test_datab
 1. Start Docker Desktop → `docker compose up -d` → `alembic upgrade head` (dev + test) → full `pytest`. If everything passes, mark Phase 1 done.
 2. Then Phase 2 start: `User` model + Argon2id password hashing.
 
----|---|
+---
+
+## 2026-11-24 — Phase 0: reconnaissance, skeleton, threat model
+
+### Inspected
+
+| Tool | Result |
+|---|---|
 | Python | `python` → **3.13.2**. The `py` launcher also has **3.14.7** (launcher default) |
 | pip | 25.3 (bound to Python 3.13) |
 | PostgreSQL | **Not installed natively.** `psql` not on PATH, no `postgres*` Windows service |
@@ -104,10 +111,3 @@ Phase 1, step 1: create a Python 3.13 virtualenv and a `pyproject.toml` with pin
 **Why stack traces in responses are an information-disclosure risk.** A traceback shows file paths, framework and library versions, SQL statements, table and column names, and sometimes values. That is a free map for an attacker choosing which known CVE or injection point to try. We return a generic message plus a `request_id`, and the full traceback stays in server logs, where we can still debug by searching for that id.
 
 **Why the DB port is bound to 127.0.0.1.** `"5432:5432"` in Compose means `0.0.0.0:5432`, which makes the database reachable from every network the laptop joins, such as café Wi-Fi or a university LAN. Docker inserts its own firewall rules, so the host firewall often doesn't protect it. Binding to `127.0.0.1` means only processes on this machine can connect, and that leaves only one way in to secure: local access.
-
-## 2026-11-24 — Phase 0: reconnaissance, skeleton, threat model
-
-### Inspected
-
-| Tool | Result |
-|
