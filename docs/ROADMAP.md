@@ -10,7 +10,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 
 ---
 
-## Phase 0 — Learning & threat model 🟡 In progress
+## Phase 0 — Learning & threat model ✅ Done (2026-11-24)
 
 **Deliverable:** Repo skeleton, `THREAT_MODEL.md`, `OWASP_MAPPING.md`, this roadmap, development log, Phase 1 architecture proposal.
 
@@ -18,19 +18,20 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Environment inspected and gaps recorded
 - [x] Threat model covers assets, trust boundaries, actors, API1–API10, scope
 - [x] Every API Top 10 risk has a planned control + test, or a stated reason it's out of scope
-- [ ] Open questions (DB path, Python version, admin role semantics, branch name) answered by the project owner
+- [x] Open questions (DB path, Python version, admin role semantics, branch name) answered by the project owner
 - [x] Skeleton committed
 
-## Phase 1 — FastAPI foundation ⚪
+## Phase 1 — FastAPI foundation 🟡 In progress (blocked on Docker engine)
 
-**Deliverable:** App factory (`app/main.py`), `pydantic-settings` config, structured logging, SQLAlchemy 2.x + Alembic wired to PostgreSQL, `GET /api/v1/health`, Docker Compose for the DB (bound to `127.0.0.1`), pytest setup, Ruff linting, pinned dependencies.
+**Deliverable:** App factory (`app/main.py`), `pydantic-settings` config, structured logging, SQLAlchemy 2.x + Alembic wired to PostgreSQL, `GET /api/v1/health` + `/health/ready`, Docker Compose for the DB (bound to `127.0.0.1`), pytest setup, Ruff linting, pinned dependencies.
 
 **DoD:**
-- `docker compose up` starts PostgreSQL. `alembic upgrade head` runs cleanly on an empty DB.
-- `/api/v1/health` returns 200. A test covers it.
-- App refuses to start in `production` with a placeholder `SECRET_KEY` (test proves it)
-- No secrets in the repo (`git grep` check). `.env` ignored.
-- Ruff + pytest pass locally
+- [ ] `docker compose up` starts PostgreSQL. `alembic upgrade head` runs cleanly on an empty DB. *(Not run: Docker engine unavailable. Compose file validated with `docker compose config`.)*
+- [x] `/api/v1/health` returns 200. A test covers it.
+- [x] App refuses to start in `production` with a placeholder/short/missing `SECRET_KEY`, `DEBUG=true` or CORS `*` (tests prove it, and the secret isn't echoed)
+- [x] No secrets in the repo (`git grep` of all history for the local `.env` values: no matches). `.env` ignored.
+- [x] Ruff passes. 27/27 unit tests pass.
+- [ ] Integration tests pass: readiness 503 test passes; **readiness 200 against the test DB not yet passing** (needs Docker)
 
 ## Phase 2 — Authentication ⚪
 
@@ -40,6 +41,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - Tests: tampered, expired, `alg:none` and missing-claim tokens → 401
 - Login error for unknown email and for wrong password is identical
 - `password_hash` never appears in any response (schema test)
+- `is_platform_admin` is in no input schema. Sending it on signup/profile update → 422, flag unchanged (decision D2). It's settable only via a local management script that writes an audit event.
 - Audit event written on login success and failure
 
 ## Phase 3 — Authorization ⚪

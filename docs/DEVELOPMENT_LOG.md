@@ -4,12 +4,60 @@ Newest entries at the top.
 
 ---
 
-## 2026-11-24 — Phase 0: reconnaissance, skeleton, threat model
+## 2026-11-24 (later) — Phase 1: secure FastAPI foundation (in progress)
 
-### Inspected
+### Decisions confirmed by project owner
 
-| Tool | Result |
-|---|---|
+- PostgreSQL via Docker Compose. Python 3.13. Branch renamed `master` → `main`. ASVS 5.0 numbering.
+- **D1:** `owner`/`admin`/`member` are workspace-scoped only.
+- **D2:** `User.is_platform_admin` (default false) guards `/api/v1/admin/*`. It is never settable through the API, only via a local management script. Recorded in THREAT_MODEL (T3.4, T5.4, T5.5) and OWASP_MAPPING (API3, API5). Not implemented yet.
+
+### Built
+
+- `pyproject.toml` with exact pins: fastapi 0.165.0, uvicorn[standard] 0.54.0, pydantic 2.14.4, pydantic-settings 2.16.3, sqlalchemy 2.1.9, alembic 1.20.1, psycopg[binary] 3.3.9. Dev: httpx 0.28.1, pytest 9.2.0, ruff 0.17.6. `pip check`: no broken requirements.
+- Root `docker-compose.yml`: `postgres:18-alpine`, `127.0.0.1:5432` only, credentials from `.env` (`:?` = refuse if missing), named volume, `pg_isready` healthcheck, init script creating `apiguard_test`.
+- `app/`: `create_app()` factory. `Settings` with production fail-fast. JSON logging with redaction + request id. Request-id middleware (validates client ids). Generic error handlers (500, 404, 422 without input echo). Engine with `hide_parameters=True` and a 3 s connect timeout. `/api/v1/health` + `/health/ready`. Docs disabled in production.
+- Alembic: URL from Settings (not `alembic.ini`), `-x db=test` for the test DB, empty `0001_baseline`.
+- Ruff with the `S` (bandit) rule set.
+
+### Test results (real output)
+
+Unit (`pytest -m "not integration"`):
+```
+tests\unit\test_config.py ............                                   [ 44%]
+tests\unit\test_docs_exposure.py ......                                  [ 66%]
+tests\unit\test_errors.py ....                                           [ 81%]
+tests\unit\test_health.py .                                              [ 85%]
+tests\unit\test_logging.py ....                                          [100%]
+================= 27 passed, 2 deselected, 1 warning in 0.96s =================
+```
+Integration (`pytest -m integration`), **Docker engine not running**:
+```
+FAILED tests/integration/test_readiness.py::test_readiness_ok_against_test_database
+============ 1 failed, 1 passed, 27 deselected, 1 warning in 6.85s ============
+```
+- `test_readiness_503_when_database_unreachable` **passed**. It doesn't need Docker.
+- `test_readiness_ok_against_test_database` **failed: 503 instead of 200**, because no PostgreSQL is running. This is an environment failure, not a code fix, but it is **not** a pass until re-run with Docker up.
+- Warning: `StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated; install httpx2 instead.`
+
+`ruff check .` → `All checks passed!`
+
+### Problems found and fixed during the phase
+
+- **pytest leaked the test DB password.** On failure, pytest printed the fixture value (the full DB URL including the password). Fixed by returning `SecretStr` from the fixture, so output now shows `SecretStr('**********')`. The local password was rotated because it had been printed.
+- **Pydantic validation errors echo input.** A `ValueError` in a settings validator would print `input_value=...` including `SECRET_KEY`. Fixed with a dedicated `InsecureConfigurationError(RuntimeError)`, which pydantic doesn't wrap, plus `hide_input_in_errors=True`. Tests assert the secret is absent from the message.
+
+### Environment issue
+
+- The project owner reported Docker Desktop as running, but `docker info` could not reach `npipe:////./pipe/dockerDesktopLinuxEngine` and no Docker Desktop process was found. `docker compose config` validated the file offline (port bound to `127.0.0.1`).
+- Not yet run: `docker compose up`, `alembic upgrade head` (dev + test), readiness-200 integration test, and a check of the postgres:18 volume layout.
+
+### Next task
+
+1. Start Docker Desktop → `docker compose up -d` → `alembic upgrade head` (dev + test) → full `pytest`. If everything passes, mark Phase 1 done.
+2. Then Phase 2 start: `User` model + Argon2id password hashing.
+
+---|---|
 | Python | `python` → **3.13.2**. The `py` launcher also has **3.14.7** (launcher default) |
 | pip | 25.3 (bound to Python 3.13) |
 | PostgreSQL | **Not installed natively.** `psql` not on PATH, no `postgres*` Windows service |
@@ -44,3 +92,22 @@ Newest entries at the top.
 ### Next task
 
 Phase 1, step 1: create a Python 3.13 virtualenv and a `pyproject.toml` with pinned core dependencies (fastapi, uvicorn, pydantic-settings, sqlalchemy, alembic, psycopg, pytest, ruff), then commit. No app code beyond that.
+
+---
+
+## Concepts from Phase 1
+
+**Why fail-fast config validation is a security control (ASVS V13 / API8).** Most insecure deployments come from correct code running with the wrong configuration, such as a default signing key, debug mode left on, or CORS open to everyone. If the app refuses to start when that happens, the mistake becomes a loud deploy failure instead of a silent vulnerability that runs for months. It also has to fail *without printing the secret*, because startup errors end up in CI logs and orchestrator events.
+
+**Why liveness and readiness are separate.** Liveness asks "is this process stuck?" and a failure gets the container restarted. Readiness asks "can it serve requests right now?" and a failure only takes it out of the load balancer. If liveness checked the database, a short DB outage would make every app instance restart repeatedly, which delays recovery and turns one incident into two.
+
+**Why stack traces in responses are an information-disclosure risk.** A traceback shows file paths, framework and library versions, SQL statements, table and column names, and sometimes values. That is a free map for an attacker choosing which known CVE or injection point to try. We return a generic message plus a `request_id`, and the full traceback stays in server logs, where we can still debug by searching for that id.
+
+**Why the DB port is bound to 127.0.0.1.** `"5432:5432"` in Compose means `0.0.0.0:5432`, which makes the database reachable from every network the laptop joins, such as café Wi-Fi or a university LAN. Docker inserts its own firewall rules, so the host firewall often doesn't protect it. Binding to `127.0.0.1` means only processes on this machine can connect, and that leaves only one way in to secure: local access.
+
+## 2026-11-24 — Phase 0: reconnaissance, skeleton, threat model
+
+### Inspected
+
+| Tool | Result |
+|

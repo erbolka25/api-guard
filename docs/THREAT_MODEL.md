@@ -1,6 +1,6 @@
 # Threat Model — API Guard Notes API
 
-- **Version:** 0.1 (Phase 0)
+- **Version:** 0.2 (Phase 1: added decisions D1/D2, T3.4, T5.4, T5.5)
 - **Date:** 2026-11-24
 - **Status:** Draft. Revisit at the end of Phases 2, 3, 4 and 7.
 
@@ -20,7 +20,14 @@ A multi-tenant REST API (FastAPI + PostgreSQL). **Users** sign up and authentica
 | `admin` | Everything `member` can, plus edit/delete **any** note in the workspace, invite/remove `member`s, read the workspace audit log |
 | `owner` | Everything `admin` can, plus change roles (including promoting to `admin`), transfer ownership, delete the workspace. Exactly one per workspace. |
 
-> Design decision: in the MVP, `admin` is a **workspace-scoped** role, not a global superuser. A user who is `admin` in workspace A has **no** privileges in workspace B. A platform-wide operator role is out of scope (see §6).
+> **Design decision D1 (confirmed 2026-11-24): workspace roles are workspace-scoped only.** `owner`, `admin` and `member` live on the Membership row. A user who is `admin` in workspace A has **no** privileges in workspace B.
+
+> **Design decision D2 (confirmed 2026-11-24): platform administration is a separate boolean, `User.is_platform_admin`.**
+> - Default `false`. It guards **only** routes under `/api/v1/admin/*`.
+> - It is **never settable through any API request**. No create, update or PATCH schema contains the field, and input schemas use `extra="forbid"`, so sending it gives a 422 and does not silently drop the field.
+> - It can be set **only by a local management script** run on the server (e.g. `python -m app.cli.grant_platform_admin <email>`), which writes an audit event.
+> - It does **not** grant workspace roles. A platform admin is not a member of a workspace and gets no access to its notes through `/api/v1/workspaces/*`. Any future platform-admin capability over tenant data must be an explicit `/api/v1/admin/*` route with its own audit event.
+> - Why: privilege escalation needs a path from the API to the flag. Keeping it out of every API schema and every service method that handles request data removes that path entirely, instead of guarding it with a role check that someone could get wrong.
 
 ### Entities
 
@@ -99,6 +106,7 @@ TB5 is the boundary this project is mostly about. Shared-table multi-tenancy is 
 | **Authenticated member** | Valid token, `member` role in ≥1 workspace | Edit/delete others' notes, self-promote, read the audit log | A1, A3, A5 |
 | **Workspace owner** | `owner` role in their workspace | Usually benign. Risks: removing themselves leaving zero owners, or reaching beyond their own workspace | A3 (integrity) |
 | **Workspace admin** | `admin` role | Promote self to owner, demote the owner, remove other admins, tamper with the audit log | A3, A5 |
+| **Platform admin** | `is_platform_admin = true` (set only via local script) | Usually benign. Risks: a compromised platform-admin account. Assume `/admin/*` routes are the most attractive target. | A3, A5, A6 |
 | **Attacker with a valid account** ⚠️ | Can sign up freely, **owns their own workspace**, valid token | Read/modify **another tenant's** notes by changing IDs (BOLA), mass-assign `role`/`workspace_id`/`author_id`, scrape at scale | **A1**, A3, A6, A7 |
 
 The attacker with a valid account is the most important actor. Signup is open, so "authenticated" says almost nothing about trust. Nearly every serious API breach in OWASP's data comes from this actor, not from the anonymous one.
@@ -126,6 +134,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 ### API3:2023 — Broken Object Property Level Authorization
 - **T3.1 Mass assignment:** `PATCH /notes/{id}` with body `{"workspace_id": "...", "author_id": "..."}` moves a note into another tenant or forges authorship. → A1, A3
 - **T3.2** `PATCH /memberships/{id}` by a `member` with `{"role": "owner"}`. → A3
+- **T3.4 Platform-admin escalation by mass assignment:** signup (`POST /auth/signup`) or profile update (`PATCH /users/me`) with `{"is_platform_admin": true}`. If any input schema or `model_dump()` → ORM update path accepts it, any user becomes a platform admin. → A3 (all tenants). Prevented by decision D2.
 - **T3.3 Excessive data exposure:** `GET /users/me` or the member list returns `password_hash`, internal flags, or other members' emails to people who should not see them. → A2, A6
 
 ### API4:2023 — Unrestricted Resource Consumption
@@ -137,6 +146,8 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. → A3, A5
 - **T5.2** An `admin` calls owner-only functions: `POST /workspaces/{ws}/transfer-ownership`, `DELETE /workspaces/{ws}`, or promotes someone to `owner`. → A3
 - **T5.3** An `admin` demotes or removes the `owner`. → A3
+- **T5.4** A non-platform-admin (including a workspace `owner`) calls `/api/v1/admin/*`. Also: a workspace role check gets reused for `/admin/*` by mistake, so a workspace owner passes as a platform admin. → A3, A6
+- **T5.5** A platform admin reaches tenant notes through ordinary `/api/v1/workspaces/*` routes because the service layer short-circuits on `is_platform_admin`. → A1
 
 ### API6:2023 — Unrestricted Access to Sensitive Business Flows
 - **T6.1** Automated mass signup to create many workspaces/accounts (spam, enumeration staging). → A6, A7
@@ -180,9 +191,9 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 |---|---|
 | **API1** (T1.1–T1.4) | Core purpose of the project. Tenant isolation is the highest-impact risk. |
 | **API2** (T2.1–T2.4) | Can't do authorization without trustworthy authentication. |
-| **API3** (T3.1–T3.3) | Mass assignment of `role`/`workspace_id` is a direct path to escalation and cross-tenant writes. |
+| **API3** (T3.1–T3.4) | Mass assignment of `role`/`workspace_id`/`is_platform_admin` is a direct path to escalation and cross-tenant writes. |
 | **API4** (T4.1, T4.2) | Cheap to fix with pagination caps and body-size limits. Easy to test. |
-| **API5** (T5.1–T5.3) | Three roles means a real role matrix to enforce and test. |
+| **API5** (T5.1–T5.5) | Three workspace roles plus a platform flag means a real role matrix to enforce and test. |
 | **API8** (T8.1–T8.6) | Config is code here. Easy to get wrong, easy to check automatically. |
 | **API9** (T9.1–T9.3) | Single versioned prefix + a route/role inventory doc and test. |
 | **T2.5 / T4.3** basic rate limiting on auth endpoints | Defensive control. Implemented as a simple in-process limiter for the MVP (see out-of-scope note on distributed limiting). |
@@ -195,7 +206,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 | **API6** business-flow abuse (CAPTCHA, bot detection, invite quotas) | No high-value business flow. Basic rate limiting covers the MVP. Revisit if invites ship. |
 | **API7** SSRF | No feature fetches URLs. Becomes in scope the moment one is proposed. |
 | **API10** Unsafe consumption | No third-party API integrations in the MVP. |
-| Platform-wide superuser / operator role | Adds a whole extra privilege tier and attack surface. Roles are workspace-scoped only. |
+| Platform admin with implicit access to all tenant data ("god mode") | `is_platform_admin` (D2) guards `/api/v1/admin/*` only and does not bypass workspace authorization (T5.5). Granting it via the API, self-service, or any UI is permanently out of scope. |
 | Distributed / Redis-backed rate limiting, WAF, DDoS protection | Infrastructure concerns. A single-process limiter is enough to learn and test the control. Volumetric DoS is not something we test (project rule: no DoS). |
 | TLS termination, certificates, HSTS preload | Deployment concern. The lab is localhost only. Documented as a production requirement, not implemented. |
 | MFA, OAuth/OIDC login, password reset via email | Valuable, but each is a project in itself. Password reset in particular needs an email channel. |

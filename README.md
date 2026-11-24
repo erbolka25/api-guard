@@ -2,7 +2,7 @@
 
 A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, bounded security-testing CLI that checks it for OWASP API Top 10 issues.
 
-> **Status: work in progress** (Phase 0 — threat model and planning). See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: work in progress** (Phase 1 — secure foundation). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What this project is (and is not)
 
@@ -13,6 +13,48 @@ It is **not** a penetration-testing service or a general-purpose scanner:
 - The CLI only targets `localhost` or the isolated Docker lab in [`lab/`](lab/README.md).
 - It has no brute-force, password spraying, DoS, evasion, persistence or exfiltration features, and none will be added.
 - Passing its checks does **not** mean an application is "secure". It means the specific checks it runs did not find the specific issues they look for.
+
+## Setup (Windows PowerShell, from a clean clone)
+
+Requirements: Python 3.13, Docker Desktop (running), Git.
+
+```powershell
+git clone <repo-url> api-guard
+cd api-guard
+
+# 1. Virtual environment. Calling the venv's python.exe directly means you don't need
+#    Activate.ps1, so there's no need to change your PowerShell execution policy.
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[dev]"
+
+# 2. Local config. Copy the template, then replace EVERY CHANGE_ME value.
+Copy-Item .env.example .env
+.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(24))"   # -> POSTGRES_PASSWORD (also put it in both *_DATABASE_URL lines)
+.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(64))"   # -> SECRET_KEY
+notepad .env
+
+# 3. Database (PostgreSQL on 127.0.0.1 only; also creates the separate *_test database)
+docker compose up -d
+docker compose ps        # wait until the db service shows "healthy"
+
+# 4. Migrations (dev DB, then test DB)
+.venv\Scripts\alembic.exe upgrade head
+.venv\Scripts\alembic.exe -x db=test upgrade head
+
+# 5. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
+.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
+
+# 6. Tests and lint
+.venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
+.venv\Scripts\python.exe -m pytest                         # everything (needs step 3)
+.venv\Scripts\ruff.exe check .
+```
+
+Notes:
+
+- The test database is created by `docker/postgres/init/01-create-test-db.sh` **only when the volume is first created**. If you change `POSTGRES_TEST_DB` later, recreate the volume with `docker compose down -v`. That **deletes all dev data**.
+- Integration tests refuse to run unless `TEST_DATABASE_URL` points to a database whose name ends in `_test` and differs from the dev database.
+- `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, or `CORS_ORIGINS` containing `*`.
 
 ## Docs
 
