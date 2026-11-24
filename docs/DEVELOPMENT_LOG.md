@@ -4,6 +4,32 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-24 (night) — Decision: switch the test client to httpx2
+
+**Decision (project owner):** replace `httpx` with `httpx2==2.16.2` in the `dev` extra.
+
+**Reasoning:**
+- PyPI's provenance attestation ties the release to `pydantic/httpx2` via GitHub Actions (`publish.yml`).
+- Starlette's own `testclient` prefers it.
+- It's a dev/test-only dependency, so the blast radius is limited: it's never installed in a production image.
+
+**Checks done:**
+- Plain `httpx` is **not** kept. Nothing in `app/`, `api_guard/`, `tests/` or `alembic/` imports it. The only installed packages declaring it are optional extras we don't install (`fastapi[standard]`, `starlette[full]`). `httpcore` was required only by `httpx`, so it was removed too.
+- New transitive packages, both provenance-checked:
+  - `httpcore2==2.16.2`: attestation → `pydantic/httpx2`, `publish.yml`.
+  - `truststore==0.10.5`: attestation → `sethmlarson/truststore`, `deploy.yml`.
+- `requirements.lock` regenerated: −`httpx`, −`httpcore`, +`httpx2`, +`httpcore2`, +`truststore` (38 packages). `pip install --dry-run -r requirements.lock` resolves.
+- The scoped warning filter and its TODO were removed from `pyproject.toml`.
+
+**Results (real output):**
+- `pytest -m "not integration"` → `27 passed, 2 deselected in 1.42s`, with no warnings summary.
+- `pytest -m "not integration" -W error` (any warning fails the run) → `27 passed, 2 deselected in 0.81s`.
+- `ruff check .` → `All checks passed!`
+
+**Deferred:** the HTTP client for the API Guard CLI (Phase 6) is a separate decision. See ROADMAP.
+
+---
+
 ## 2026-11-24 (evening) — Phase 1: Docker-independent close-out items
 
 Docker engine still unreachable (`docker-desktop` WSL distro stopped), so the DB items are paused on the project owner's instruction. Done in the meantime:

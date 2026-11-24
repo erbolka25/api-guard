@@ -74,6 +74,8 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 
 ## Phase 6 — API Guard CLI ⚪
 
+**Open decision:** Choose the HTTP client for the API Guard CLI (httpx vs httpx2). Decide then, not now. (`httpx2` is currently a dev/test-only dependency for Starlette's TestClient. Shipping it in the CLI would make it a runtime dependency, which is a separate risk decision.)
+
 **Deliverable:** `api_guard` CLI with bounded, read-mostly checks (BOLA replay with two supplied test accounts, BFLA replay, headers, CORS, docs exposure, token handling). Report output to `reports/` (JSON + Markdown).
 
 **DoD:**
