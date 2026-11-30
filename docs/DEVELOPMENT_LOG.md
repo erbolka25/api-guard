@@ -4,7 +4,424 @@ Newest entries at the top.
 
 ---
 
-## 2026-11-30 (latest) — Phase 2b: login, JWT access tokens, `get_current_user` ✅
+## 2026-11-30 (latest) — Phase 2c-1: refresh tokens, rotation, reuse detection, logout ✅
+
+Four owner decisions landed first, one commit each, then 2c-1.
+
+### Owner decisions, implemented before any 2c-1 code
+
+**1. Advisory URLs, and a correction to my own count** (`65b437e`). Every python-jose and
+`ecdsa` advisory now carries its URL, grouped by underlying issue rather than listed flat.
+Collecting them turned up an error in the 2b entry: it said anyone pinning 3.3.0 "carried **7
+OSV advisories**". OSV does return 7 IDs for `python-jose==3.3.0` — but four are aliases of one
+another, and one of the remaining three is a **withdrawn duplicate** (`GHSA-h4pw-wxh7-4vjj`:
+*"withdrawn because it is a duplicate of GHSA-cjwg-qfpm-7377"*). The honest figure is **2
+distinct underlying issues**, one still unfixed in 3.5.0.
+
+Two issues — one an authentication bypass unfixed four years on — is already sufficient grounds.
+Inflating it to seven made the argument *look* stronger while making it easier to dismiss, and
+the project's own rule is that a finding needs checkable evidence. The generalisable lesson is
+recorded with it: **an advisory count from a vulnerability database counts rows, not bugs**, and
+quoting one without collapsing aliases reports the database's indexing scheme rather than the
+software's security.
+
+**2. Decisions D3–D6 written into `CLAUDE.md`** (`e7e5e16`), each with its reasoning rather than
+just its verdict: the Argon2 floor applies everywhere including tests (an escape hatch for tests
+is the same hatch someone reaches for in production, and a floor with a documented bypass is a
+suggestion); the dummy hash is never derived from `SECRET_KEY` (that would give the signing key
+a second job, run it through a different algorithm, and make the dummy hash a weak oracle on the
+key); refresh tokens will be opaque digests; and auth failures stay byte-identical to the client
+while the internal log distinguishes every reason.
+
+**3. `REFRESH_TOKEN_EXPIRE_DAYS` and a single token-policy block** (`70736a7`). Default 7, floor
+1, ceiling 30. The two lifetimes sit together because they are *one policy* and only mean
+anything against each other — scattered, a deployment ends up with a 60-minute access token and
+a 30-day refresh token and nobody notices that the pair gives away most of what the short access
+lifetime was for. Each bound is a refusal with a reason, and each is asserted by a test:
+
+- **access ceiling 60 min** — above it the refresh mechanism is pointless, because the access
+  token outlives the window in which revoking anything would matter;
+- **refresh floor 1 day** — below it the pair is *worse* than useless: users re-login constantly
+  **and** there is a second credential to steal;
+- **refresh ceiling 30 days** — a stolen refresh token that is **never used** cannot be caught
+  by reuse detection, because nothing is reused. Expiry is the only thing that eventually closes
+  that door.
+
+**4. Deleted vs deactivated, distinguished internally** (`495aef6`). `get_active_user()` now
+returns `User | SubjectNotServable` rather than `User | None`. An enum, not a boolean, because it
+is what stops a future caller re-conflating the two with `if user is None`, and its values double
+as the log's `reason` field so adding a case cannot silently log nothing. The response stays
+byte-identical, asserted **including headers** with a shared `X-Request-ID`.
+
+### Why opaque refresh tokens rather than JWTs
+
+The purpose of a refresh token is to be the half of the pair we **can** take back. A JWT
+validates itself, which is its selling point — and the moment revocation is required, the
+database has to be consulted on every use anyway, at which point the JWT's advantage is gone and
+we are still paying for it:
+
+- a JWT payload is base64, not encryption, so a thief who finds one in a log learns the user id,
+  the issue time and the expiry. An opaque token is **43 characters of noise**: it says nothing
+  about whose it is or what it opens;
+- a JWT has an `alg` header, so it has an `alg: none` and an algorithm-confusion story. A random
+  string has no parser to attack and no claim validation to get wrong;
+- rotation and family tracking need server-side rows regardless (`family_id`, `replaced_by_id`),
+  so there is no statelessness left to preserve.
+
+### Why SHA-256 here, when passwords get Argon2id
+
+This looks inconsistent with `app/core/security.py` two hundred lines above, and it is worth
+being precise about why it is not. **The two hash functions are solving different problems.**
+
+Argon2's slowness compensates for **low entropy**. A human-chosen password carries maybe 20–40
+bits of real entropy, so an attacker holding the hash can enumerate the *plausible* space —
+wordlists, mutations, previous breaches. Making each attempt cost ~24 ms and 19 MiB multiplies
+that enumeration cost into something uneconomic. The slowness is not protecting the hash
+function; it is protecting a weak secret.
+
+A refresh token has no weak secret to protect. `secrets.token_urlsafe(32)` is 32 bytes from the
+OS CSPRNG: **2^256 equally likely values, no structure, no human pattern, nothing to guess
+*at***. There is no plausible subspace to enumerate, so brute force is infeasible whether an
+attempt costs 24 ms or 24 nanoseconds. Argon2 would multiply a cost that is already effectively
+infinite and buy exactly nothing.
+
+What it *would* cost is concrete, which is what makes this a decision rather than a shortcut:
+
+1. every refresh request would pay ~24 ms of CPU and 19 MiB of RAM, on an endpoint clients call
+   automatically and repeatedly — so the "stronger" choice is also a self-inflicted
+   denial-of-service lever (T4.2);
+2. **decisively:** Argon2 salts every hash with fresh randomness by design, which makes the
+   digest **non-deterministic**. `WHERE token_hash = :hash` cannot work. Looking a token up
+   would mean loading every unexpired row and running a 24 ms verify against each one — a lookup
+   that scales with the number of live sessions, on an unauthenticated endpoint. That is a
+   *worse* security property than the one being bought.
+
+A deterministic digest is a **requirement** of the lookup, not a convenience.
+
+Why hash at all, then? Preimage resistance, for one specific threat: a database leak — a backup,
+a read-only SQL injection, an over-broad analytics grant, a curious DBA — must not yield usable
+credentials. SHA-256 gives exactly that and nothing we do not need. **No pepper either**: a
+keyed digest defends against precomputation, and there is no precomputation to defend against.
+Rainbow tables exist for passwords because the input space is small; nobody has a table of 2^256
+random strings. A key would be a second secret to manage, rotate and lose, for no threat we face.
+
+### Rotation: the atomicity decision, which is the whole correctness story
+
+Claiming a refresh token is a **single conditional statement**:
+
+```sql
+UPDATE refresh_tokens SET revoked_at = now()
+ WHERE token_hash = :hash AND revoked_at IS NULL
+RETURNING id, user_id, family_id, expires_at
+```
+
+Two requests presenting the same token both run it. The first matches a row and locks it. The
+second **blocks** — PostgreSQL cannot answer yet, because the first may still roll back. When
+the first commits, the second re-evaluates its `WHERE` clause against the *new row version*
+(PostgreSQL's EvalPlanQual behaviour for `UPDATE`), `revoked_at IS NULL` is now false, and it
+matches **zero** rows. Exactly one caller can ever claim a given token, and the arbiter is the
+database rather than a lucky interleaving.
+
+**Why not `SELECT ... FOR UPDATE` then `UPDATE`.** It is also correct, and it is *two
+statements*: the check and the set are separated by application code, so correctness depends on
+a developer remembering `FOR UPDATE` — and dropping it in a later refactor reintroduces the race
+**silently, with every test still passing**, because a race does not fail until it is raced.
+Here the correctness lives inside the SQL: there is no window to forget about, and no
+read-then-write at all. Probe C below shows what removing the condition actually does.
+
+**Deliberately not in that `WHERE` clause: `expires_at > now()`.** Filtering on it would make an
+expired token match zero rows and land it in the "could not claim" branch beside genuine reuse —
+where, being un-revoked, it would be indistinguishable from an anomaly. An expired token is
+claimed and *then* rejected instead, which also revokes it on the way out.
+
+### Reuse detection, and the theft it catches
+
+A failed claim is triaged three ways: **no such row** (unknown — nothing to revoke), **row
+already revoked** (reuse — revoke the entire family), **row live but unclaimable** (unreachable;
+logged as the anomaly it would be rather than treated as reuse, because revoking a family for a
+reason we do not understand is worse than a generic 401).
+
+The scenario: an attacker steals refresh token `R1` — from a log file, a backup, a compromised
+device, a leaked crash dump.
+
+- **The attacker uses it first.** They get `R2` and access. Later the legitimate client presents
+  `R1`, because that is still the token it holds, and `R1` is already revoked. That can only
+  mean somebody else used it. The **entire family** dies, killing the attacker's `R2` too, and
+  the user is forced to log in again — so they notice.
+- **The legitimate client uses it first.** It gets `R2`. The attacker presents `R1`, which is now
+  revoked, and the same thing happens.
+
+The crucial property is that **there is no ordering in which the theft stays quiet.** Without
+rotation, a stolen refresh token is valid for its whole lifetime and nothing distinguishes the
+thief's use from the owner's — the theft is undetectable *by construction*. Rotation converts
+"an attacker shares the session indefinitely" into "the next refresh by either party ends the
+session for both", and reuse detection performs that conversion.
+
+Revoking only the replayed link would leave the thief holding the one that still works, which is
+the opposite of the intended effect. That is why the test asserts the family's **newest** token
+also stops working, not merely that the replay returned 401.
+
+**The cost, named rather than buried (accepted risk R2).** A client that legitimately refreshes
+twice with the same token — two tabs, a retry whose response was in fact delivered — is
+byte-for-byte indistinguishable from a thief and loses its family. The alternative is a grace
+window in which a replayed token is honoured, which is precisely the interval an attacker wants:
+the one where a stolen token works *and* the theft goes unreported. Any heuristic narrowing it
+(same IP, same user agent, within N seconds) is bypassable by an attacker who controls those
+signals and a false-negative generator against mobile clients that change IP routinely. The
+OAuth 2.0 Security BCP recommends family revocation for the same reason. **The trade-off in one
+line: we prefer an occasional unexpected logout to an interval in which a stolen refresh token
+is silently valid.** The fix belongs in the client — serialise refreshes behind one in-flight
+lock — and that is written into the threat model rather than left for a support ticket.
+
+### Absolute session lifetime: expiry is inherited, not extended
+
+A rotated token keeps the expiry of the token it replaced, so `REFRESH_TOKEN_EXPIRE_DAYS` is an
+**absolute maximum session lifetime**, not a sliding window. A sliding window is more convenient
+and is what most implementations do, but it means an attacker who keeps a stolen family alive by
+refreshing it **never faces an expiry at all** — and the only other thing that would stop them,
+reuse detection, requires the victim to also present a token. A session that renews itself
+forever has no outer bound. The price is that active users log in again every 7 days, which is a
+price we can state.
+
+### Logout: both halves, or it is a lie
+
+Logout revokes the refresh family **and** the access token's `jti`. Leaving either out makes
+"logged out" false in a different way:
+
+- **refresh only** — the current access token keeps opening every endpoint for up to 15 more
+  minutes, so the user is told they are logged out while their credential still works;
+- **access only** — the refresh token mints a replacement immediately, so the logout lasts
+  exactly as long as the client chooses to honour it.
+
+One commit for both, because a partial logout is the worse failure mode: the user believes the
+session is over and the attacker can mint a new access token.
+
+**Another user's refresh token: always 200, nothing changed.** The ownership test is in the
+service's `WHERE` clause, so such a token is never *found* — there is no code path on which it
+could be acted upon. The alternative (fetch by digest, then compare `user_id`) is **one
+forgotten comparison away** from letting any authenticated caller log out anyone by digest,
+which is the shape of bug OWASP API1 is about. The uniform 200 also keeps the endpoint from
+being an oracle for whether a token found in a log is still live.
+
+The caller's **own** access token is still revoked in that case, because they did authenticate
+with it and did ask to be logged out; honouring the half of the request that is unambiguously
+theirs beats refusing both.
+
+### The deny-list, and why not an allow-list
+
+`revoked_access_tokens` uses the `jti` **as its primary key** — no surrogate id, so the same
+jti cannot be denied twice, and the hot path (a read on every authenticated request) is the PK
+index. An *allow-list* of issued tokens would be a row per minted access token, one per refresh
+per client per 15 minutes, and would make the access token stateful — removing the reason it is
+a JWT at all. A deny-list holds only what somebody actually revoked, so it is small, and it is
+bounded for free: a row is deletable as soon as the token it names would have expired anyway,
+because after that ordinary `exp` verification refuses the token unaided.
+
+The cost, plainly: **one extra primary-key lookup on every authenticated request**, on top of
+the user lookup. That is the price of immediate revocation, and it is the same trade 2b already
+made for `is_active`.
+
+### Index decisions, including the one not taken
+
+- `uq_refresh_tokens_token_hash` — a *correctness* guarantee, not only an index: two rows sharing
+  a digest would make rotation ambiguous about which row to revoke.
+- `ix_refresh_tokens_family_id` — revoking a family is not a rare administrative action. It runs
+  on every logout **and every reuse detection**, i.e. exactly when the system is under attack
+  and least wants a sequential scan.
+- `ix_refresh_tokens_user_id` — PostgreSQL does **not** index a foreign key column
+  automatically. Without it, deleting a user requires a sequential scan of this table to find
+  the rows to cascade.
+- **No index on either `expires_at`.** The only query filtering on it is the cleanup `DELETE`,
+  which removes a large fraction of the table when it runs; PostgreSQL picks a sequential scan
+  for that regardless, so an index would add write cost to every token issued and buy no read.
+  This is the one index call here that could go either way, and it is recorded as such rather
+  than quietly guessed.
+
+`ON DELETE CASCADE` on `user_id`, so deleting a user cannot be blocked by — or leave behind —
+their live sessions. `ON DELETE SET NULL` on the self-referential `replaced_by_id`, so cleaning
+up an old link never cascades into deleting a newer, live token.
+
+### Data minimisation, as an asserted property
+
+Neither table stores an IP address or a user agent, although both are trivial to capture here
+and would make an incident investigation richer. Omitted on purpose:
+
+- an IP address is personal data in the GDPR sense and a user agent is a fingerprinting surface;
+  collecting either means a retention policy, a subject-access answer and a breach consequence,
+  per row;
+- they would not improve any control we implement — reuse detection keys off the **token**, not
+  its origin. "Alert if the refresh IP changed" sounds useful and is mostly a false-positive
+  generator: mobile clients change IP constantly, and an attacker behind the same NAT or VPN
+  exit looks identical to the user;
+- the honest version: this is a learning project with no incident-response process, so the data
+  would be collected for a use that does not exist.
+
+It is a **test** (`test_no_ip_or_user_agent_is_recorded`) and not a comment, because a column
+added later "just in case" is exactly the quiet scope creep this project is supposed to notice.
+
+### Problems found during this session
+
+**The redaction filter caught my own log field — and the fix was to rename the field, not the
+filter.** `revoke_family()` logged `extra={"tokens_revoked": 2}`, and the assertion came back:
+
+```
+>       assert log_events[0]["tokens_revoked"] == 2
+E       AssertionError: assert '[REDACTED]' == 2
+```
+
+`app/core/logging.py` matches any `extra=` field whose **name** contains `token`
+(case-insensitive substring) and replaces the value. A *count* is not a credential, so the
+filter over-matched. The tempting fix is to narrow the regex — and it is the wrong one: the
+substring match is deliberately broad **because a filter that under-matches leaks**, and the
+cost of over-matching is a renamed metadata field. So the fields became `revoked_count`,
+`revoked_session_count`, `refresh_rows_deleted`, `denylist_rows_deleted`, and a note went into
+`revoke_family()`'s docstring so the next person does not "fix" the filter instead.
+
+**A wrong assertion of mine, corrected rather than coerced.** I had asserted
+`revoked_count == 2` on reuse detection. It is **1**: `revoke_family` only touches rows that are
+still live, and `R1` was already consumed by the rotation. The count means "live tokens killed
+by this detection", which is the number an operator actually wants — *how many working
+credentials did this take away*. That the whole family is dead afterwards is a different claim,
+and it is asserted against the database in a different test. The code was right; the expectation
+was not.
+
+**A test-suite refactor that was overdue.** `test_login.py` and `test_refresh.py` test two
+halves of one flow and must agree about it, and my first draft of `test_refresh.py` tried to
+*import fixtures by name* from `test_login.py` — which looks like it works and then fails lint
+as 41 redefinition errors. The real problem underneath was that each file would have owned its
+own `EMAIL` and its own `_login()`, so the day the login contract changed only one would be
+updated and the other would keep asserting the old contract against a passing test. Constants
+and helpers moved to `tests/integration/auth_helpers.py`; the shared fixtures moved to
+`conftest.py` (pytest only collects fixtures from conftest files).
+
+### Non-vacuity evidence (real output)
+
+```
+PROBE A   reuse detection disabled (revoke only the replayed token, not the family)
+          -> 2 failed
+            test_reusing_a_rotated_token_revokes_the_entire_family
+              AssertionError: [('53533ddb-...', None), ('1b3ac4b3-...', datetime(...))]
+              - the family's newest token is still live
+            test_reuse_detection_logs_the_user_and_the_family
+
+PROBE B   deny-list check removed from get_current_user
+          -> 3 failed
+            test_logout_revokes_both_the_access_token_and_the_refresh_family
+            test_logout_still_revokes_the_callers_own_access_token_when_the_refresh_token_is_not_theirs
+            test_the_deny_list_only_affects_the_revoked_token
+              AssertionError: assert 200 == 401   <- the "logged out" token still works
+
+PROBE C   rotation UPDATE made unconditional (WHERE revoked_at IS NULL removed)
+          -> 1 failed
+            test_two_simultaneous_refreshes_of_one_token_yield_exactly_one_success
+              At index 0 diff: 'rotated' != 'rejected'
+              - BOTH threads succeeded: the race, reintroduced exactly as predicted
+```
+
+Probe C is the most informative of the three: it shows that the single conditional `UPDATE` is
+not stylistic. Remove the predicate and two concurrent refreshes of one token both succeed,
+which is precisely the duplicate-session bug the statement exists to prevent.
+
+`git status --short` was empty after restoring, so no probe was left in the tree.
+
+### Concurrency test (real output)
+
+```
+> for i in 1..20: pytest -q tests/integration/test_refresh_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+```
+
+Two tests, no `time.sleep` anywhere, every wait timed out so a deadlock fails instead of hanging
+the suite.
+
+**Test 1 — two threads on a `threading.Barrier`.** Asserts exactly one `rotated` and one
+`rejected`, which holds under **every** interleaving: whichever transaction's `UPDATE` matches
+first wins, and the other either blocks and then matches zero rows, or matches zero rows
+immediately. There is no ordering in which both succeed. It also asserts the accepted
+consequence rather than glossing over it — the loser's failed claim reads as reuse, so the
+family dies, *including the winner's brand-new token*.
+
+**Test 2 — two sessions, interleaving constructed by hand.** This is the one that proves the
+*mechanism*, because test 1 cannot control which path produced its outcome:
+
+1. session A runs the conditional `UPDATE`, matches the row, and does **not** commit;
+2. session B is asserted to still see `revoked_at IS NULL` — **this is the whole argument for
+   one statement instead of two**: a pre-check `SELECT` provably cannot see the conflict it
+   exists to prevent, because A's write is invisible outside A's transaction;
+3. B runs the same `UPDATE` and PostgreSQL makes it **wait**. `SET LOCAL lock_timeout = '2s'`
+   turns that wait into an observable error, which is the evidence B was blocked rather than
+   merely slow;
+4. A commits. B's retry matches **zero** rows, because the predicate is re-evaluated against the
+   new row version — which is the step that makes a single conditional `UPDATE` sufficient.
+
+`SET LOCAL`, not `SET`, so both settings die with B's transaction and cannot leak back through
+the connection pool into a later test.
+
+### Test results (real output)
+
+```
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+
+> .venv\Scripts\python.exe -m pytest -v
+============================ 229 passed in 29.42s =============================
+```
+
+229 = 186 before this phase + 43 new (41 in `test_refresh.py`, 2 concurrency). No skips, no
+deselections.
+
+### Dependency audit (real output)
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+EXIT: 0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+EXIT: 0
+```
+
+No dependency was added in this phase — `secrets`, `hashlib` and SQLAlchemy cover all of it.
+
+### What was NOT checked
+
+- **Nothing limits request rates.** `/auth/refresh` is unauthenticated and performs a database
+  **write** on every call. Guessing a token is guessing at 2^256, so that is not the weak point;
+  the unbounded write is (T4.3). Phase 2c-2.
+- **No audit table.** 2c-1 emits structured *log* events, not append-only audit rows. A log can
+  be rotated away or dropped by a filter; an audit trail is supposed to be evidence. Phase 2c-2.
+- **Cleanup is not scheduled** (accepted risk R3). Both tables grow with use, and
+  `revoked_access_tokens` is on the hot path. Also means reuse detection has a horizon equal to
+  the retention period: a replay of a purged token reports as *unknown*, not *reuse*.
+- **The reuse-detection notification path does not exist.** Detection revokes and logs. Nobody
+  is told — no email, no "your session was ended for security reasons". The user sees an
+  unexplained logout, which is also what R2's false positive looks like, so the two are
+  indistinguishable *to the user*.
+- **No concurrency test for two *different* tokens of the same family**, nor for a refresh
+  racing a logout. Both are reasoned to be safe (every write goes through a conditional
+  `UPDATE`) but neither is proved, and 2a taught that reasoned-not-proved is exactly where the
+  gap hides.
+- **No test for more than two concurrent contenders**, and nothing under load. Two contenders is
+  not contention at scale; measuring that would be load testing, permanently out of scope.
+- **Only PostgreSQL's default READ COMMITTED** was exercised. The EvalPlanQual re-check that
+  test 2 depends on is specific to it; the tests would need rewriting to say anything about
+  REPEATABLE READ or SERIALIZABLE.
+- **Rotation storms are not bounded.** A client in a refresh loop can mint unlimited rows in one
+  family; nothing caps family length or depth. Rate limiting is the intended answer.
+- **No HTTPS.** A refresh token over plain HTTP is readable in transit, and it is the
+  longer-lived of the two credentials. TLS is a deployment concern (threat model §6).
+- **Cookie transport is designed but not built.** The threat model records what moving refresh
+  tokens to `HttpOnly; Secure; SameSite` cookies would buy and what it would cost (CSRF enters
+  scope, and with reuse detection a forced rotation becomes a logout-on-demand primitive).
+
+### Next task
+
+**Phase 2c-2 — rate limiting on the auth routes.** Not started.
+
+---
+
+## 2026-11-30 (phase 2b) — Phase 2b: login, JWT access tokens, `get_current_user` ✅
 
 Four decisions from the project owner landed first, each as its own commit, then Phase 2b.
 

@@ -36,9 +36,9 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a, 2b done; 2c/2d not started)
+## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 done; 2c-2/2d not started)
 
-**Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, `get_current_user` dependency, `GET /api/v1/users/me`.
+**Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, refresh tokens with rotation and revocation, `get_current_user` dependency, `GET /api/v1/users/me`.
 
 Split into slices so each one ships with its own tests. **2d (GitHub push + CI) was moved
 here from Phase 9** by the project owner on 2026-11-30: the secret scan of git history has
@@ -98,10 +98,54 @@ retrofitted into it. Nothing else was renumbered.
       enumeration leak by another route. Accepted risk **R1**, THREAT_MODEL §8; 2c is the
       mitigation.
 
-### Phase 2c — Rate limiting on auth routes ⚪
+### Phase 2c-1 — Refresh tokens, rotation, reuse detection, logout, revocation ✅ Done (2026-11-30)
+
+**Deliverable:** migration `0003` (`refresh_tokens`, `revoked_access_tokens`),
+`app/services/token_service.py`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, a
+`jti` deny-list checked by `get_current_user`, and `REFRESH_TOKEN_EXPIRE_DAYS`.
 
 **DoD:**
-- Per-IP limit on `/auth/register` and `/auth/login`; N+1th attempt in the window → 429
+- [x] Refresh tokens are **opaque** (`secrets.token_urlsafe(32)`), returned once, stored only as
+      a SHA-256 digest. A test scans **every column** of the row for the plaintext, not just the
+      one it should be in.
+- [x] Rotation is **atomic in SQL**: a single `UPDATE ... WHERE revoked_at IS NULL RETURNING`,
+      so two concurrent refreshes of one token resolve to exactly one winner in the database
+      rather than in application code.
+- [x] **Reuse detection:** presenting an already-rotated token revokes the **entire family**,
+      returns 401, and logs `refresh_token_reuse_detected` with user and family ids. Asserted
+      against the database *and* by checking that the newest token in the family — the one a
+      thief would hold — also stops working.
+- [x] Unknown / expired / malformed / cross-type tokens → 401. All four failure bodies compared
+      **byte-for-byte including headers**, with a shared `X-Request-ID`.
+- [x] A deactivated or deleted user cannot refresh, and the family is revoked.
+- [x] **Logout** revokes the refresh family **and** the current access token's `jti`; the access
+      token is refused on the very next request, not 15 minutes later.
+- [x] Another user's refresh token is **not revocable**: generic 200, nothing changed, asserted
+      by the victim's own client still working. The ownership check is in the `WHERE` clause, so
+      there is no code path on which it could be acted upon.
+- [x] `purge_expired_tokens()` deletes only expired rows (both directions tested), and
+      specifically **keeps** revoked-but-unexpired rows, which are what make a replay report as
+      reuse rather than unknown.
+- [x] Logs contain no refresh token, no access token (each JWT **segment** checked separately)
+      and no SHA-256 digest.
+- [x] **Concurrency proved, not argued: 20/20 clean runs.** Two tests — a two-thread barrier
+      race, and a hand-sequenced pair of sessions that demonstrates the blocking path and that
+      a pre-check `SELECT` provably cannot see the conflict.
+- [x] `ruff check .` clean. **229/229 tests pass** (186 before + 43 new).
+- [x] Verified non-vacuous: disabling family revocation → 2 tests fail; removing the deny-list
+      check → 3 fail; making the rotation `UPDATE` unconditional → the race test fails with
+      **both** threads succeeding.
+- [ ] **Accepted cost (R2):** a client that refreshes twice concurrently with the same token is
+      indistinguishable from a thief and loses its family. THREAT_MODEL R2.
+- [ ] **Open (R3):** cleanup is **not scheduled** — no scheduler exists in this project. Both
+      tables grow with use. THREAT_MODEL R3.
+
+### Phase 2c-2 — Rate limiting on auth routes ⚪
+
+**DoD:**
+- Per-IP limit on `/auth/register`, `/auth/login` **and `/auth/refresh`** (an unauthenticated
+  endpoint that performs a database write on every call)
+- N+1th attempt in the window → 429
 - Audit event written on login success and failure
 - Bounds accepted risk **R1** (registration enumeration, THREAT_MODEL §8)
 

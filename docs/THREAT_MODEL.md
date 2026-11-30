@@ -130,6 +130,9 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T2.3** Long-lived tokens with no expiry → a stolen token works indefinitely. → A4
 - **T2.4** Login errors that differ between "no such user" and "wrong password" (in message or timing) → user enumeration. → A6
 - **T2.5** No throttling on `/auth/login` → online password guessing by others. *(We defend against this. We never build it.)* → A2
+- **T2.6** A stolen **refresh token** is replayed indefinitely and undetectably, because nothing distinguishes the thief's use from the owner's → a permanent shadow session. *(Addressed in 2c-1: single-use rotation + reuse detection revoking the family. See R2 for the accepted cost.)* → A4
+- **T2.7** "Log out" does not log out: the access token keeps working until it expires, or the refresh token mints a replacement immediately. → A4
+- **T2.8** Refresh tokens stored in plaintext, so a database leak (backup, read-only SQLi, over-broad grant) yields directly replayable long-lived credentials. *(Addressed: only a SHA-256 digest is stored.)* → A2/A4
 
 ### API3:2023 — Broken Object Property Level Authorization
 - **T3.1 Mass assignment:** `PATCH /notes/{id}` with body `{"workspace_id": "...", "author_id": "..."}` moves a note into another tenant or forges authorship. → A1, A3
@@ -226,7 +229,10 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 
 ## 8. Known residual risks (accepted for MVP)
 
-- Access tokens can't be revoked before expiry. We limit this with short expiry (15 min default).
+- ~~Access tokens can't be revoked before expiry.~~ **Closed in Phase 2c-1:** logout adds the
+  token's `jti` to a deny-list that `get_current_user` checks on every request, so revocation
+  is immediate. Short expiry (15 min) is still what bounds a token that is leaked *without* a
+  logout, since nothing tells us to deny a token nobody reported.
 - In-process rate limiting resets on restart and doesn't share state across workers.
 - Tenant isolation depends on application code applying the workspace filter (no PostgreSQL Row-Level Security yet). RLS is a candidate hardening item for Phase 7.
 
@@ -263,3 +269,124 @@ enumeration of a handful of specific addresses, which we accept for a learning p
 
 **Revisit when:** an email channel is added (then implement the 202 + confirmation flow), or
 the project moves beyond a localhost lab.
+
+### Refresh-token transport, and what a browser frontend would change (Phase 2c-1)
+
+**Today: the JSON response body.** `POST /auth/login` and `POST /auth/refresh` return the
+refresh token in the body, and the client sends it back in the body of the next refresh. The
+API has no browser frontend — the clients are `curl`, the test suite and (from Phase 6) the
+local CLI — so there is no JavaScript context to protect it from and no ambient-credential
+problem to solve. The body is the simplest thing that works and adds no attack surface of its
+own.
+
+What this already avoids, and deliberately:
+
+- **Never in a URL.** A token in a query string lands in web-server access logs, browser
+  history, `Referer` headers sent to third parties, and bookmarks the user shares. Neither
+  endpoint accepts a token as a query parameter, and none is ever placed in a redirect.
+- **Never in a cookie, today.** A cookie is sent *automatically* by the browser, which is
+  exactly what makes CSRF possible — see below.
+- **Never logged.** Asserted by tests over both the plaintexts and the SHA-256 digests.
+
+**If a browser frontend is ever added, the refresh token should move to a cookie.** The reason
+is that body/`localStorage` transport has one weakness a cookie does not: any JavaScript running
+on the page can read it. A single XSS — in our code, in a dependency, in an ad tag, in a browser
+extension — hands the attacker the long-lived half of the credential pair, and with it a session
+they can keep alive by rotating it. The cookie attributes that matter:
+
+| Attribute | What it buys |
+|---|---|
+| `HttpOnly` | JavaScript cannot read the cookie at all, so XSS can no longer **exfiltrate** the refresh token. It can still *use* the session while the page is open, but it cannot steal a credential that outlives the tab. |
+| `Secure` | The cookie is only sent over HTTPS, so it is not readable by a network observer on a plaintext hop. |
+| `SameSite=Strict` (or `Lax`) | The browser withholds the cookie on cross-site requests, which is the primary CSRF defence. |
+| `Path=/api/v1/auth/refresh` | The cookie is not attached to any other endpoint, so the number of requests that carry it at all is minimised. |
+
+**And that change brings CSRF into scope, which it currently is not.** CSRF exists precisely
+because cookies are *ambient*: the browser attaches them to a request regardless of which site
+caused it. Today an attacker's page cannot make a victim's browser refresh our tokens, because
+the refresh token is not attached automatically — the attacker would have to *know* it, and if
+they know it they do not need the victim's browser. A cookie removes that property. An
+attacker's page could then POST to `/auth/refresh`, the browser would attach the cookie, and
+the rotation would happen without the user's involvement.
+
+Note what that does and does not achieve, because the answer is unusual here: the attacker
+**cannot read the response** (the same-origin policy stops that), so they do not learn the new
+tokens. What they can do is force a rotation. Combined with our reuse detection, that is a
+**denial-of-service primitive**: the victim's client still holds the pre-rotation token, so its
+next refresh looks like reuse, the family is revoked, and the user is logged out. An attacker
+who can log a user out on demand from any page they visit is a real, if unglamorous, problem.
+
+So moving to cookies would require, in the same change:
+
+1. `SameSite=Strict` on the cookie (the main defence; most CSRF simply stops working);
+2. an anti-CSRF token for the refresh endpoint — double-submit cookie or a synchroniser token —
+   because `SameSite` is a browser behaviour and not a server-enforced check, and older or
+   unusual clients may not honour it;
+3. an `Origin`/`Sec-Fetch-Site` check on state-changing requests, as a server-side backstop
+   that does not depend on the browser volunteering anything;
+4. a tightened CORS allow-list (already explicit, never `*` in production) — and note CORS is
+   **not** a CSRF defence: it governs who may *read* a response, not who may *cause* a request.
+
+**Decision: not now.** Adding cookie transport without a browser frontend would add the CSRF
+attack surface and the three mitigations above while protecting against an XSS risk that cannot
+exist, because there is no page. The access token stays in the `Authorization` header in either
+design — it is not ambient, so it is not a CSRF vector, and a 15-minute lifetime bounds its
+theft.
+
+**Revisit when:** a browser frontend is proposed. The threat model is to be updated *before*
+that frontend ships, not after.
+
+### R2 — Concurrent refresh by a legitimate client logs it out (ACCEPTED, Phase 2c-1)
+
+**The risk.** Refresh tokens are single-use and rotated, and presenting an already-rotated
+token revokes the whole family (see `app/services/token_service.py`). A legitimate client that
+refreshes **twice with the same token** — two browser tabs waking at once, a retry after a
+timeout whose response was in fact delivered, an app resuming on two threads — is byte-for-byte
+indistinguishable from a thief replaying a stolen token. Its family is revoked and the user is
+logged out.
+
+**Why we accept it.** Distinguishing "racing client" from "replaying attacker" requires a grace
+window in which a replayed token is honoured, and that window is exactly what an attacker wants:
+it is the interval in which a stolen token works *and* the theft goes unreported. Any heuristic
+narrowing it (same IP, same user agent, within N seconds) is both bypassable by an attacker who
+controls those signals and a false-negative generator against mobile clients that change IP
+routinely. The OAuth 2.0 Security BCP recommends revoking the family for the same reason.
+
+**The trade-off in one line:** we prefer an occasional unexpected logout to an interval in which
+a stolen refresh token is silently valid.
+
+**What we did do.** The failure mode is benign and recoverable — the user logs in again — and
+the event is logged as `refresh_token_reuse_detected` with the user and family ids, so a
+*pattern* of these is visible and distinguishable from a one-off. The fix belongs in the client:
+serialise refreshes behind a single in-flight promise or lock. That is documented here rather
+than left for someone to discover from a support ticket.
+
+**Revisit when:** the logs show these firing routinely rather than rarely, which would mean a
+client is racing by design and should be fixed — or, if a client genuinely cannot serialise,
+when we are willing to design a *bounded, audited* grace window with its own threat analysis.
+
+### R3 — Token cleanup is not scheduled (ACCEPTED, Phase 2c-1)
+
+**The risk.** `purge_expired_tokens()` exists and is tested, but nothing calls it on a timer:
+this project has no scheduler (no cron, no Celery, no APScheduler), and introducing one is a
+deployment decision rather than a code one. Until it is scheduled, `refresh_tokens` and
+`revoked_access_tokens` grow monotonically with use.
+
+**Why this is a performance risk and not a security one.** Neither table growing changes any
+*answer*: an expired refresh token is refused by the expiry check whether or not its row
+exists, and a deny-list row past its `expires_at` names a token that ordinary `exp` verification
+already rejects. Nothing becomes *permitted* by the absence of cleanup.
+
+**The part that does matter.** `revoked_access_tokens` is read on **every authenticated
+request**. It is a primary-key lookup, so it degrades slowly, but it is unbounded growth on the
+hot path, and the table is only written on logout — so the growth rate is "one row per logout,
+forever". `refresh_tokens` grows once per login and once per refresh, which is considerably
+faster, and is the one that would be noticed first.
+
+**Also a small, honest consequence:** a very old replayed refresh token whose row has been
+purged reports as `refresh_token_unknown` rather than `refresh_token_reuse_detected`. Both are a
+401, and keeping rows forever to improve a log message is not a trade worth making — but it does
+mean reuse detection has a horizon, and the horizon is the retention period.
+
+**Revisit when:** the deployment story is decided (Phase 7/8), or either table passes a size
+worth measuring. Scheduling it is a one-line change wherever the scheduler lives.
