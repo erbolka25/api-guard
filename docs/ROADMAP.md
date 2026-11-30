@@ -36,11 +36,14 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a done, 2b/2c not started)
+## Phase 2 — Authentication 🟡 In progress (2a done, 2b/2c/2d not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, `get_current_user` dependency, `GET /api/v1/users/me`.
 
-Split into three slices so each one ships with its own tests.
+Split into slices so each one ships with its own tests. **2d (GitHub push + CI) was moved
+here from Phase 9** by the project owner on 2026-11-30: the secret scan of git history has
+to precede the first push, and every later phase is then written under CI rather than
+retrofitted into it. Nothing else was renumbered.
 
 ### Phase 2a — User model, Argon2id hashing, registration ✅ Done (2026-11-30)
 
@@ -58,7 +61,7 @@ Split into three slices so each one ships with its own tests.
 - [x] Migration `0002` applied to dev **and** test. `ruff check .` clean. **76/76 tests pass.**
 - [x] Verified non-vacuous: temporarily changing `extra="forbid"` → `"ignore"` makes 8 tests fail.
 - [x] **Concurrency proved, not just argued** (added as a follow-up, 2026-11-30): two simultaneous registrations of the same mailbox in different cases create exactly one user. A second test pins down the blocking path itself — session B cannot see A's uncommitted row, so a pre-check `SELECT` provably cannot see the conflict it exists to prevent. 20/20 clean runs.
-- [x] **Dependency vulnerability scan** (added as a follow-up, 2026-11-30): `pip-audit` → `No known vulnerabilities found` on `requirements.lock`. Tool verified non-vacuous (18 findings on a deliberately old `urllib3==1.26.5`). Scanner isolated in `.venv-audit`; CI'd in **Phase 9**.
+- [x] **Dependency vulnerability scan** (added as a follow-up, 2026-11-30): `pip-audit` → `No known vulnerabilities found` on `requirements.lock`. Tool verified non-vacuous (18 findings on a deliberately old `urllib3==1.26.5`). Scanner isolated in `.venv-audit`; CI'd in **Phase 2d** (was Phase 9 until 2026-11-30).
 - [ ] **Open gap:** no breached-password check (ASVS 6.2.4 L1 / 6.2.12 L2). Recorded, not scheduled.
 
 ### Phase 2b — Login + JWT access token ⚪
@@ -75,6 +78,41 @@ Split into three slices so each one ships with its own tests.
 - Per-IP limit on `/auth/register` and `/auth/login`; N+1th attempt in the window → 429
 - Audit event written on login success and failure
 - Bounds accepted risk **R1** (registration enumeration, THREAT_MODEL §8)
+
+### Phase 2d — GitHub push + CI ⚪
+
+**Deliverable:** The project leaves this laptop. A secret scan of the **full git history**, then
+the first push to GitHub, then a GitHub Actions pipeline that runs on every push and pull
+request: `ruff check .`, the unit suite, the integration suite against a PostgreSQL service
+container, and **`pip-audit` from its own isolated lock**.
+
+**Moved here from Phase 9 (2026-11-30, owner's decision).** Three reasons it belongs early
+rather than last. First, the secret scan has to happen *before* the first push, not after: once
+history is on a remote, a secret in an old commit is not removable by deleting a file — it has to
+be rotated, and possibly rotated after it has already been cloned or indexed. The scan is cheap
+now and irreversible to skip. Second, every phase after this one is written under CI instead of
+being retrofitted into it, so "it passes on my machine" never becomes the standard. Third,
+`pip-audit` only becomes a standing control once something runs it without being asked.
+
+Why `pip-audit` belongs in CI and not only on a laptop: a dependency that is clean today becomes
+vulnerable the day an advisory is published, with no change to our code and no commit to trigger
+a local run. A scheduled CI job turns "we audited once in Phase 2a" into a standing check. This
+is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs is not a control.
+
+**DoD:**
+- **Full git history** scanned for secrets (every commit, not just the working tree) and the
+  result recorded. Any hit is rotated, not merely deleted, and the rotation is stated in the log
+- Repository pushed to GitHub, `.env` confirmed absent from history and from the remote
+- `ruff check .` and the unit suite run on every push and pull request
+- `pip-audit` runs from its **own pinned environment** (`requirements-audit.lock`), not from the
+  app's, so the scanner's 27-package tree never enters the environment under test
+- A new advisory against a pinned dependency **fails the build** (verified by temporarily
+  pinning a known-vulnerable version in a scratch branch, the way it was verified locally in
+  Phase 2a — 18 findings on `urllib3==1.26.5`)
+- Integration tests run against a service container, with `TEST_DATABASE_URL` pointing at a
+  `*_test` database, so the existing guard still applies in CI
+- A scheduled (cron) run exists, so advisories published between commits are still caught
+- No secrets in workflow logs; the workflow uses no credentials beyond a repository token
 
 ## Phase 3 — Authorization ⚪
 
@@ -135,25 +173,3 @@ Split into three slices so each one ships with its own tests.
 - A new developer can clone the repo, run the lab, and run all tests by following the README alone
 - Each security decision is explained with the threat it addresses and its trade-off
 - Known limitations and residual risks are stated plainly
-
-## Phase 9 — CI (GitHub Actions) ⚪
-
-**Deliverable:** A pipeline that runs on every push and pull request: `ruff check .`, the unit
-suite, the integration suite against a PostgreSQL service container, and **`pip-audit` against
-`requirements.lock`**.
-
-Why `pip-audit` belongs in CI and not only on a laptop: a dependency that is clean today becomes
-vulnerable the day an advisory is published, with no change to our code and no commit to trigger
-a local run. A scheduled CI job turns "we audited once in Phase 2a" into a standing check. This
-is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs is not a control.
-
-**DoD:**
-- `pip-audit` runs from its **own pinned environment** (`requirements-audit.lock`), not from the
-  app's, so the scanner's 27-package tree never enters the environment under test
-- A new advisory against a pinned dependency **fails the build** (verified by temporarily
-  pinning a known-vulnerable version in a scratch branch, the way it was verified locally in
-  Phase 2a — 18 findings on `urllib3==1.26.5`)
-- Integration tests run against a service container, with `TEST_DATABASE_URL` pointing at a
-  `*_test` database, so the existing guard still applies in CI
-- A scheduled (cron) run exists, so advisories published between commits are still caught
-- No secrets in workflow logs; the workflow uses no credentials beyond a repository token
