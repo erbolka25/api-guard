@@ -7,9 +7,7 @@ import socket
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy.engine import make_url
 
-from app.core.config import Settings
 from app.main import create_app
 from tests.conftest import make_settings
 
@@ -17,24 +15,8 @@ pytestmark = pytest.mark.integration
 
 READY_PATH = "/api/v1/health/ready"
 
-
-@pytest.fixture(scope="module")
-def test_database_url() -> SecretStr:
-    """TEST_DATABASE_URL from .env, with guards so tests can never hit the dev DB.
-
-    Returned as SecretStr: pytest prints fixture values in failure reports, and a plain
-    string would put the DB password into terminal/CI logs.
-    """
-    settings = Settings()  # type: ignore[call-arg]  # reads .env
-    if settings.test_database_url is None:
-        pytest.fail("TEST_DATABASE_URL is not set in .env (see .env.example)")
-    test_url = make_url(settings.test_database_url.get_secret_value())
-    dev_url = make_url(settings.database_url.get_secret_value())
-    assert test_url.database and test_url.database.endswith("_test"), (
-        "TEST_DATABASE_URL must point to a database whose name ends in _test"
-    )
-    assert test_url.database != dev_url.database, "test and dev databases must differ"
-    return SecretStr(test_url.render_as_string(hide_password=False))
+# The guarded `test_database_url` fixture lives in tests/integration/conftest.py, shared with
+# the registration tests.
 
 
 def _closed_port() -> int:
