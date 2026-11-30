@@ -120,7 +120,7 @@ def _events(stream: io.StringIO) -> list[dict]:
 # =========================================================================== login success
 
 
-def test_login_returns_a_bearer_token_with_the_expected_shape(
+def test_login_returns_a_token_pair_with_the_expected_shape(
     client: TestClient, user: User
 ) -> None:
     response = _login(client)
@@ -128,10 +128,15 @@ def test_login_returns_a_bearer_token_with_the_expected_shape(
     assert response.status_code == 200
     body = response.json()
     # Exact field set: a login response that grew a "user" object or an "is_admin" flag would
-    # be a second, unversioned view of the user resource that nobody keeps in sync.
-    assert set(body) == {"access_token", "token_type", "expires_in"}
+    # be a second, unversioned view of the user resource that nobody keeps in sync. From 2c
+    # the set includes refresh_token - and `expires_in` still describes the ACCESS token only,
+    # which is why it is still 15 minutes and not 7 days.
+    assert set(body) == {"access_token", "refresh_token", "token_type", "expires_in"}
     assert body["token_type"] == "bearer"
     assert body["expires_in"] == 15 * 60
+    # The refresh token's own lifetime is deliberately not reported: a client can do nothing
+    # with it, and it would tell a thief how long a found token is worth keeping.
+    assert "refresh_expires_in" not in body
 
 
 def test_the_minted_token_carries_the_right_claims_for_this_user(

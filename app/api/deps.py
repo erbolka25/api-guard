@@ -10,6 +10,7 @@ planned for Phase 5 checks that property mechanically.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
@@ -17,10 +18,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from sqlalchemy.orm import Session
 
-from app.core.security import TokenConfig, decode_access_token
+from app.core.security import AccessTokenClaims, TokenConfig, decode_access_token
 from app.db.session import get_db
 from app.models.user import User
 from app.services.auth_service import SubjectNotServable, get_active_user
+from app.services.token_service import is_access_token_revoked
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +67,26 @@ def get_token_config(request: Request) -> TokenConfig:
     return config
 
 
-def get_current_user(
+@dataclass(frozen=True)
+class AuthenticatedCaller:
+    """A verified caller: who they are, **and** the token they presented.
+
+    Most routes want only ``user``, and get it through :func:`get_current_user`. Logout is the
+    exception: it has to revoke *the access token used to make this very request*, which means
+    it needs that token's ``jti`` and ``exp``. Carrying the claims in a dedicated type keeps
+    that from being done by re-parsing the ``Authorization`` header inside the route - a second
+    decode path is a second place to get verification wrong.
+    """
+
+    user: User
+    claims: AccessTokenClaims
+
+
+def get_current_caller(
     db: Annotated[Session, Depends(get_db)],
     token_config: Annotated[TokenConfig, Depends(get_token_config)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
-) -> User:
+) -> AuthenticatedCaller:
     """Authenticate the caller, or raise 401. The only source of caller identity in the API.
 
     Every rejection returns the same status, the same body and the same headers. What is logged
@@ -94,6 +111,17 @@ def get_current_user(
         logger.warning("token_rejected", extra={"error_type": type(exc).__name__})
         raise _unauthenticated() from None
 
+    if is_access_token_revoked(db, claims.jti):
+        # Explicitly revoked by a logout (phase 2c). This is the check that makes "log out
+        # now" true rather than "log out in up to 15 minutes": the token is cryptographically
+        # perfect and unexpired, and we refuse it anyway. It runs BEFORE the user lookup only
+        # because a revoked token needs no further questions asked - not for timing reasons,
+        # since every outcome here is the same 401.
+        logger.warning(
+            "access_token_revoked", extra={"user_id": str(claims.subject), "jti": claims.jti}
+        )
+        raise _unauthenticated() from None
+
     user = get_active_user(db, claims.subject)
     if isinstance(user, SubjectNotServable):
         # Deleted or deactivated after the token was signed, and the log says WHICH (decision
@@ -109,7 +137,20 @@ def get_current_user(
         )
         raise _unauthenticated() from None
 
-    return user
+    return AuthenticatedCaller(user=user, claims=claims)
+
+
+def get_current_user(
+    caller: Annotated[AuthenticatedCaller, Depends(get_current_caller)],
+) -> User:
+    """The caller's ``User``, for the routes that need nothing else.
+
+    A thin wrapper rather than two independent dependencies: FastAPI caches a dependency's
+    result per request, so a route depending on both this and ``get_current_caller`` still
+    authenticates exactly once. Two separate implementations would eventually disagree.
+    """
+    return caller.user
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentCaller = Annotated[AuthenticatedCaller, Depends(get_current_caller)]
