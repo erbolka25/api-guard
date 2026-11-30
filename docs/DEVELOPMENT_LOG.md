@@ -4,6 +4,222 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-30 (later still) — Phase 2a follow-ups: concurrency proof + first dependency audit ✅
+
+Two gaps the Phase 2a report had flagged against itself, both now closed, plus a process rule
+earned the hard way.
+
+### Process rule added first
+
+Phase 2a was written across 19 files and committed in **none** of them before the session hit a
+usage limit. The work survived, but nothing about it was reviewable: no history, no per-step diff,
+nothing to roll back to, and this session had to re-read and re-verify every file before it could
+trust any of it. `CLAUDE.md` now requires committing after each logical step (model, service,
+route, tests, docs) and says explicitly not to leave a phase sitting in the working tree.
+Committed before any other work, so the rule governed the session that created it.
+
+### 1. The duplicate-registration race: proved, not just argued
+
+Phase 2a reasoned that check-then-insert is a time-of-check-to-time-of-use race and that only the
+UNIQUE constraint is atomic. That reasoning had no test behind it, which the report listed as its
+single weakest point. Two tests now attack it from opposite ends, both with **no `time.sleep`**
+anywhere and both with timeouts, so a deadlock fails the test instead of hanging the suite.
+
+**Test 1 — two threads on a `threading.Barrier`.** Both register the same mailbox, one as
+`concurrent@example.com` and one as `CONCURRENT@Example.COM`, through the real `register_user()`.
+Asserts exactly one `created`, exactly one translated conflict, exactly one row. Note *why* this is
+deterministic rather than lucky: the assertion holds under **every** interleaving, because there is
+no ordering in which both succeed. Hashing stays inside the critical section on purpose — both
+threads burn the same ~24 ms there after the barrier releases, which widens the overlap.
+
+**Test 2 — two sessions, no threads, interleaving constructed by hand.** This is the one that
+proves the *mechanism*:
+
+1. session A inserts and flushes, but does **not** commit;
+2. session B is asserted to see **zero** rows — this is the time-of-check half of the race, and it
+   is the whole argument in one assertion: *a pre-check `SELECT` cannot see the conflict it exists
+   to prevent*, because A's row is invisible outside A's transaction;
+3. B then tries to insert, and PostgreSQL makes it **wait** on A's transaction (it cannot answer
+   "duplicate" — A may still roll back — and it cannot answer "fine" either).
+   `SET LOCAL lock_timeout = '2s'` turns that wait into an observable error;
+4. A commits, and B's retry gets a plain unique violation.
+
+`SET LOCAL`, not `SET`, so both settings die with B's transaction and cannot leak back through the
+connection pool into a later test. Step 4 asserts the error names **`uq_users_email`**, because
+`register_user()` keys its 409 translation off that constraint name — if the name is ever changed
+the service would silently re-raise as a 500, and this assertion is what would catch it.
+
+**Why these two cannot use the shared `db_session` fixture.** Every other integration test runs
+inside one transaction that is rolled back, which is how they leave no rows behind. A race between
+two transactions is *invisible* from inside a single one: uncommitted work is not visible across
+connections, so a second session on the same connection would simply see the first session's row
+and never contend for the constraint at all. These tests open genuinely separate sessions and
+really commit, and the `clean_slate` fixture purges before and after and then **asserts zero
+leftover rows** — so if their cleanup ever regresses, they are the tests that say so, instead of
+some unrelated test failing later with a mysterious duplicate.
+
+**Flakiness: 20/20 clean runs.**
+
+```
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+```
+
+**Non-vacuity.** Commenting out A's `flush()` should remove the thing B blocks on:
+
+```
+>           with pytest.raises(OperationalError) as blocked:
+E           Failed: DID NOT RAISE OperationalError
+1 failed, 1 passed in 0.69s
+```
+
+Runtime fell from **2.43 s to 0.69 s** — the ~2 s lock wait disappearing. That delta is the
+evidence that the error comes from A's held index entry and not from something incidental.
+
+**What these tests prove, and what they do not** (the honest version). They prove that the UNIQUE
+constraint is the only thing arbitrating two genuinely concurrent registrations, that a pre-check
+`SELECT` provably cannot see the conflicting row, and that our `IntegrityError` → 409 translation
+survives real contention rather than only a sequential duplicate. They do **not** prove anything
+about more than two simultaneous contenders, nor anything under a different isolation level — we
+only ever run PostgreSQL's default READ COMMITTED, and the tests would need rewriting to say
+anything about REPEATABLE READ or SERIALIZABLE. Test 1 in particular cannot control *which*
+interleaving occurs; that is exactly why its assertion is written to hold under all of them, and
+it is test 2, not test 1, that pins the blocking path down. Neither test says anything about
+behaviour under *load* — two contenders is not contention at scale, and measuring that would be
+load testing, which is permanently out of scope here.
+
+### 2. First dependency vulnerability scan (`pip-audit`)
+
+**Provenance check.** Same method as before: PyPI publish attestation first, then self-declared
+metadata, then the repository.
+
+| Field | Finding |
+|---|---|
+| Version | `2.10.1`, uploaded 2026-06-10 |
+| PyPI attestation | ✅ on **both** the wheel and the sdist (HTTP 200 from the integrity API) |
+| Publisher | `kind: GitHub`, `repository: pypa/pip-audit`, `workflow: release.yml`, `environment: release` |
+| Certificate | issuer `token.actions.githubusercontent.com`; claim `repo:pypa/pip-audit:environment:release`; Rekor log index `1784337214` (wheel) |
+| Predicate | `https://docs.pypi.org/attestations/publish/v1`, in-toto Statement v1 |
+| Owners | `di` (Dustin Ingram) and `woodruffw` (William Woodruff), org **`pypa`** |
+| Repo / licence | `github.com/pypa/pip-audit`, Apache-2.0, `requires-python >=3.10` |
+
+**This is the strongest provenance of any dependency in the project.** Published by the Python
+Packaging Authority itself, with both artifacts cryptographically tied to a named repository, a
+named workflow file *and* a named deployment environment. Stronger than `argon2-cffi` (attested,
+but from a personal account) and far stronger than `email-validator` (no attestation at all).
+
+**Decision: isolated environment, not the `dev` extra.** `pip-audit` resolves to **27 packages**
+(`requests`, `urllib3`, `rich`, `cyclonedx-python-lib`, `defusedxml`, `boolean.py`, …) against the
+app's 44. Two reasons to keep it out: a scanner has no business sharing an environment with the
+application or with the process that reads `.env`, and the app's `requirements.lock` stays small
+enough to review line by line — the same reviewability argument that made the stray UTF-8 BOM worth
+fixing. It lives in `.venv-audit`, pinned in `requirements-audit.lock`, and `requirements.lock` was
+verified **byte-identical** afterwards (`git diff --stat` empty).
+
+Pinning the scanner matters for a reason that is easy to miss: an unpinned scanner changes its own
+version and its advisory-matching behaviour silently between runs, which makes "nothing found" a
+weaker claim than it appears.
+
+**The argument that cut the other way, recorded because it did.** `pytest`, `ruff` and `httpx2` are
+already in the main lock, so project convention would have permitted the `dev` extra. The isolation
+won on its own merits, not on consistency — the convention here was evidence *against* the decision
+taken, and saying so is the difference between a reasoned choice and a rationalised one.
+
+**Audit result (real output).**
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+EXIT CODE: 0
+```
+
+Also clean with `--no-deps` (which audits exactly the pinned set rather than re-resolving), and
+clean when pointed at the scanner's own `requirements-audit.lock`. **Nothing was reported, so
+nothing was upgraded and no pin was touched.**
+
+**Non-vacuity — the result that makes the clean one worth anything.** A scanner that silently
+no-ops also reports "no known vulnerabilities". Pointed at a deliberately old pin:
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r <scratch file: urllib3==1.26.5> --no-deps
+Found 18 known vulnerabilities in 1 package
+Name    Version ID              Fix Versions
+------- ------- --------------- -------------
+urllib3 1.26.5  PYSEC-2026-1995 1.26.19,2.2.2
+urllib3 1.26.5  PYSEC-2023-192  1.26.17,2.0.6
+urllib3 1.26.5  PYSEC-2023-212  1.26.18,2.0.7
+...  (18 rows total)
+EXIT CODE: 1
+```
+
+So the clean result on our lock is a real negative, and a non-zero exit really does signal
+findings — which is what Phase 9 will depend on to fail a build.
+
+**pip-audit argues Phase 7's case for us.** Every `--no-deps` run prints:
+
+```
+WARNING:pip_audit._cli:--no-deps is supported, but users are encouraged to fully hash their pinned dependencies
+```
+
+That is exactly the deferred `--require-hashes` work. Worth stating precisely what each control
+does: pip-audit catches a *known-vulnerable version*; hash pinning catches a *tampered artifact at
+the same version number*. Neither substitutes for the other, and today we have only the first. This
+is also the live mitigation gap for `email-validator`, which has no attestation.
+
+**Outbound traffic, declared.** `pip-audit` sends the dependency list to an external advisory
+service. Every name and version in it is a public PyPI package, so nothing sensitive leaves the
+machine, but it *is* outbound traffic and this project documents such things rather than letting
+them pass unremarked. It is the tool's normal operation and not host scanning, so it does not touch
+the localhost-only rule, which governs **testing targets**.
+
+### Problems found and fixed during this session
+
+- **A `.gitignore` rule that would have ignored nothing.** I first wrote
+  `.venv-audit/   # isolated pip-audit environment`. `.gitignore` only treats `#` as a comment at
+  the **start** of a line, so the comment would have become part of the pattern and matched no real
+  path — and `.venv/` does **not** match `.venv-audit/`, since that rule matches an exact directory
+  name. A 27-package virtualenv would have sat untracked, one `git add -A` away from being
+  committed. Fixed by putting the comment on its own line and then *verifying* instead of assuming:
+  `git check-ignore -v .venv-audit/probe.txt` → `.gitignore:12:.venv-audit/`.
+- **An isolation flaw in my own documentation.** The install comment initially read
+  `pip install -e ".[audit]"`, which installs *the project* and would therefore pull FastAPI,
+  SQLAlchemy, psycopg and the rest into the scanner's venv — undoing the whole point of isolating
+  it. The `audit` extra is a pinned declaration of intent; the documented install reads from
+  `requirements-audit.lock` instead.
+
+### Test results (real output)
+
+```
+> .venv\Scripts\python.exe -m pytest -v
+============================= 78 passed in 10.89s =============================
+
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+```
+
+78 = 76 from Phase 2a + the 2 new concurrency tests. No skips, no deselections.
+
+### Decisions recorded
+
+- **Argon2id parameters: unchanged.** `t=2, m=19456 KiB, p=1` stands. Raising them toward
+  argon2-cffi's own defaults is **deferred, not resolved** — still an open decision.
+- `pip-audit` goes into CI in **Phase 9** (new), and Phase 7's deliverable was corrected: it had
+  read as though pip-audit were introduced there.
+
+### Open gaps carried forward
+
+- **No breached-password check** (ASVS 6.2.4 L1 / 6.2.12 L2). Unchanged from Phase 2a.
+- **No hash pinning** (Phase 7). pip-audit warns about this on every run, and it is the mitigation
+  the `email-validator` attestation gap is waiting on.
+- **The audit is a point-in-time result.** It is true for the advisory database as of today and
+  says nothing about tomorrow. That is precisely what Phase 9's scheduled run is for.
+- **R1 registration enumeration** still accepted; rate limiting is Phase 2c.
+
+### Next task
+
+**Phase 2b — login + JWT access token.** Not started.
+
+---
+
 ## 2026-11-30 (later) — Phase 2a: User model, Argon2id hashing, registration ✅
 
 ### Dependency provenance checks
