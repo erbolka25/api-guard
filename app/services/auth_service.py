@@ -1,14 +1,29 @@
-"""Authentication services. Phase 2a: registration only (no login, no tokens yet)."""
+"""Authentication services: registration (2a) and login (2b).
+
+Token *minting* deliberately does not live here. This module answers "are these credentials
+valid, and who do they belong to", which is a question about the database; turning that answer
+into a bearer token is a question about HTTP. Keeping them apart is what lets a management
+script authenticate a user without a web framework in scope, and it keeps the signing key out
+of every function that only needed to look a user up.
+"""
 
 from __future__ import annotations
 
 import logging
+import uuid
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.security import hash_password
-from app.models.user import User
+from app.core.security import (
+    dummy_password_hash,
+    hash_password,
+    needs_rehash,
+    verify_password,
+)
+from app.models.user import User, normalize_email
+from app.schemas.auth import LoginRequest
 from app.schemas.user import UserCreate
 
 logger = logging.getLogger(__name__)
@@ -65,4 +80,118 @@ def register_user(db: Session, payload: UserCreate) -> User:
     # the password obviously never appears. The id is enough to correlate with later events,
     # and the redaction filter is a safety net, not an excuse to log sensitive values.
     logger.info("user_registered", extra={"user_id": str(user.id)})
+    return user
+
+
+class InvalidCredentialsError(Exception):
+    """Authentication failed. Carries **no** reason, by design.
+
+    The caller cannot accidentally leak *why* a login failed, because this exception does not
+    know. The reason is logged at the point it is discovered, where the full context is
+    available and the output goes to a server-side log rather than to the client.
+    """
+
+
+def authenticate_user(db: Session, payload: LoginRequest) -> User:
+    """Return the user if these credentials are valid, else raise ``InvalidCredentialsError``.
+
+    Three failure modes - unknown address, wrong password, deactivated account - and all three
+    raise the same exception, so the route cannot tell them apart and therefore cannot leak
+    which one happened (T2.4, OWASP API2). The internal log records the real reason, with the
+    user id where one is known and **never** the email or the password.
+
+    The ORDER of the checks is a security decision, not an accident
+    ----------------------------------------------------------------
+    The password is verified *before* ``is_active`` is consulted, even though checking a
+    boolean is far cheaper than a ~24 ms Argon2 verify. Doing the cheap check first would
+    return early for a deactivated account, so a deactivated account would answer
+    measurably faster than an active one with a wrong password - handing an attacker a way to
+    enumerate suspended accounts (often the interesting ones) purely from response time. The
+    same reasoning drives the dummy verify on the unknown-address path.
+
+    Why the hash is upgraded here
+    -----------------------------
+    A successful verification is the only moment the plaintext password is legitimately in
+    hand, so it is the only moment a stored hash can be re-made with stronger parameters. That
+    is what makes raising the Argon2 cost a deployment setting rather than a mass password
+    reset: each user's hash is upgraded the next time they log in. The upgrade is deliberately
+    *not* fatal if it cannot be persisted - see the comment at that call site.
+    """
+    email = normalize_email(payload.email)
+    user = db.scalar(select(User).where(User.email == email))
+
+    if user is None:
+        # Spend the same work as a real verify, so the response time does not reveal that the
+        # address is unknown. The result is discarded: the dummy hash is of a random secret,
+        # so it cannot match, and nothing here depends on the outcome.
+        verify_password(dummy_password_hash(), payload.password)
+        # No user id exists to log, and the email must not be logged (it would make this line
+        # a directory of attempted addresses, and failed logins are exactly where typo'd real
+        # addresses show up). So the event records only that it happened and why.
+        logger.warning("login_failed", extra={"reason": "unknown_email"})
+        raise InvalidCredentialsError
+
+    if not verify_password(user.password_hash, payload.password):
+        logger.warning(
+            "login_failed", extra={"reason": "bad_password", "user_id": str(user.id)}
+        )
+        raise InvalidCredentialsError
+
+    if not user.is_active:
+        logger.warning(
+            "login_failed", extra={"reason": "inactive_user", "user_id": str(user.id)}
+        )
+        raise InvalidCredentialsError
+
+    if needs_rehash(user.password_hash):
+        try:
+            user.password_hash = hash_password(payload.password)
+            db.commit()
+        except SQLAlchemyError as exc:
+            # The upgrade is an improvement, not the point of the request: this caller has
+            # already proved who they are. Failing the login because a *successful*
+            # authentication could not be written back would convert a storage hiccup into an
+            # outage of the login endpoint, and would do it only for users whose hash happens
+            # to be out of date. So roll back and carry on with the old hash, which is still a
+            # valid credential - and log the error TYPE (never the driver message, which can
+            # carry host names and usernames) so a rollout that is silently failing to persist
+            # is visible rather than merely slow.
+            db.rollback()
+            logger.warning(
+                "password_hash_upgrade_failed",
+                extra={"user_id": str(user.id), "error_type": type(exc).__name__},
+            )
+        else:
+            # The password itself is never logged; this records that a credential was re-made,
+            # so a parameter rollout can be observed finishing (the count falls to zero as
+            # users return) instead of being assumed.
+            logger.info("password_hash_upgraded", extra={"user_id": str(user.id)})
+
+    logger.info("login_succeeded", extra={"user_id": str(user.id)})
+    return user
+
+
+def get_active_user(db: Session, user_id: uuid.UUID) -> User | None:
+    """Load a user for an authenticated request, or None if they may no longer be served.
+
+    Why this reads the database on **every** request instead of trusting the token's claims.
+    A signed token proves only what was true when it was signed. Everything that can change
+    afterwards - the account being deactivated, deleted, locked, or (from Phase 3) losing a
+    membership - is invisible to a token minted before the change, and a self-contained token
+    cannot be un-issued. Trusting the token alone would mean a deactivated user keeps full
+    access for the remainder of the token's lifetime, so "deactivate this account" would be a
+    request that takes effect up to 15 minutes later. For an account that is being locked
+    *because* of abuse, those minutes are exactly the ones that matter.
+
+    The cost is one indexed primary-key lookup per request, which is the cheapest query the
+    database can do and which the session is already open for. That is the trade-off, stated
+    plainly: we give up part of the statelessness that makes JWTs attractive in exchange for
+    deactivation that is immediate. A deployment that cannot afford the lookup would need a
+    short deny-list instead (Phase 2c builds one for revocation) - but it would still be a
+    weaker control, because a deny-list has to be told about each change while a fresh read
+    cannot be out of date.
+    """
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        return None
     return user

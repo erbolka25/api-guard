@@ -55,6 +55,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.settings = settings
+    # Per-app rather than read from process-wide settings at request time, so a test can build
+    # an app with a different signing key or issuer and prove those checks are real.
+    app.state.token_config = settings.token_config
     app.state.engine = engine
     app.state.session_factory = build_session_factory(engine)
 

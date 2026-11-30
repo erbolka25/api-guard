@@ -1,0 +1,109 @@
+"""Shared request dependencies: authentication of the caller.
+
+This module is the single place where a bearer token becomes a ``User``. Having exactly one
+such place is the control, not a tidiness preference: an endpoint that authenticates "its own
+way" is how a route ends up trusting an unverified claim, and a route that forgets to depend
+on this is visibly missing a parameter rather than quietly public. The route inventory test
+planned for Phase 5 checks that property mechanically.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jwt import InvalidTokenError
+from sqlalchemy.orm import Session
+
+from app.core.security import TokenConfig, decode_access_token
+from app.db.session import get_db
+from app.models.user import User
+from app.services.auth_service import get_active_user
+
+logger = logging.getLogger(__name__)
+
+# One message for every way authentication can fail. RFC 6750 defines richer
+# `WWW-Authenticate` error codes (`invalid_token`, `invalid_request`, …) and we deliberately do
+# not send them: they narrate to an attacker which of expiry, signature, audience or token
+# type they got wrong, which turns a single 401 into a tutorial for crafting the next attempt.
+# A legitimate client does not need to know either - its only correct response to any of them
+# is "get a new token".
+_UNAUTHENTICATED_DETAIL = "Could not validate credentials"
+
+# auto_error=False, so this class never raises on its own. FastAPI's HTTPBearer answers a
+# missing header with **403 Forbidden**, which is the wrong status: 403 means "I know who you
+# are and you still may not", while the truth here is "I do not know who you are" - 401, and
+# RFC 9110 requires a `WWW-Authenticate` header with it so the client is told *how* to
+# authenticate. We produce that ourselves below. Keeping the class is still worth it: it is
+# what puts the "Authorize" button in /docs and the padlock on protected routes in the OpenAPI
+# schema, so manual exploration in development works.
+bearer_scheme = HTTPBearer(
+    scheme_name="Bearer",
+    description="Paste the access_token returned by POST /api/v1/auth/login.",
+    auto_error=False,
+)
+
+
+def _unauthenticated() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=_UNAUTHENTICATED_DETAIL,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def get_token_config(request: Request) -> TokenConfig:
+    """The signing material, taken from the app rather than from module-level settings.
+
+    Each app instance carries its own, so a test can build an app with a different key (or a
+    different issuer) without touching process-wide state - which is exactly what the
+    wrong-secret and wrong-issuer tests need.
+    """
+    config: TokenConfig = request.app.state.token_config
+    return config
+
+
+def get_current_user(
+    db: Annotated[Session, Depends(get_db)],
+    token_config: Annotated[TokenConfig, Depends(get_token_config)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
+) -> User:
+    """Authenticate the caller, or raise 401. The only source of caller identity in the API.
+
+    Every rejection returns the same status, the same body and the same headers. What is logged
+    differs - because the server needs to know - and what is logged is only the *type* of the
+    failure, never the token: a token is a live credential for its remaining lifetime, so a log
+    line containing one is a log line that grants access, and logs are copied to places with
+    far weaker access control than the database (TX.3).
+    """
+    if credentials is None or not credentials.credentials:
+        # Covers both a missing Authorization header and a non-Bearer scheme (Basic, Digest, a
+        # bare token with no scheme): HTTPBearer with auto_error=False returns None for all of
+        # them. No log entry - an anonymous request to a protected route is normal traffic,
+        # and logging every one of them is how a log becomes unreadable at the moment it
+        # matters.
+        raise _unauthenticated()
+
+    try:
+        claims = decode_access_token(token_config, credentials.credentials)
+    except InvalidTokenError as exc:
+        # The type alone distinguishes an expired token (routine) from a bad signature
+        # (someone is forging), which is the operationally useful difference.
+        logger.warning("token_rejected", extra={"error_type": type(exc).__name__})
+        raise _unauthenticated() from None
+
+    user = get_active_user(db, claims.subject)
+    if user is None:
+        # Deleted or deactivated after the token was signed. See get_active_user() for why the
+        # database is consulted on every request instead of trusting the token's claims.
+        logger.warning(
+            "token_subject_not_servable", extra={"user_id": str(claims.subject)}
+        )
+        raise _unauthenticated() from None
+
+    return user
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
