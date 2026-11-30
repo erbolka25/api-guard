@@ -17,7 +17,7 @@ crashed test poisons every test after it.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi import FastAPI
@@ -27,6 +27,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import Session
 
+from app.core import security
 from app.core.config import Settings
 from app.db.session import get_db
 from app.main import create_app
@@ -83,6 +84,36 @@ def db_session(connection: Connection) -> Iterator[Session]:
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture
+def app_factory(
+    test_database_url: SecretStr, db_session: Session
+) -> Iterator[Callable[..., FastAPI]]:
+    """Build an app with arbitrary settings overrides, still inside the test's transaction.
+
+    A few tests need an app configured differently from the default - a different signing key,
+    a different issuer, raised Argon2 parameters - and the point of those tests is that the
+    *setting* is what changes the behaviour. Reaching into module state instead would prove
+    something weaker.
+
+    ``create_app()`` installs process-wide Argon2 parameters, so this fixture restores them
+    afterwards: otherwise an app built with raised parameters would leave every later test in
+    the session hashing at a cost it did not ask for.
+    """
+    original_params = security.current_params()
+
+    def build(**overrides: object) -> FastAPI:
+        application = create_app(
+            make_settings(database_url=test_database_url.get_secret_value(), **overrides)
+        )
+        application.dependency_overrides[get_db] = lambda: db_session
+        return application
+
+    try:
+        yield build
+    finally:
+        security.configure_password_hashing(original_params)
 
 
 @pytest.fixture
