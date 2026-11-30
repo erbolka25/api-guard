@@ -21,6 +21,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
+from app.core.security import configure_password_hashing
 from app.db.session import build_engine, build_session_factory
 
 
@@ -29,6 +30,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # starts listening.
     settings = settings or get_settings()
     configure_logging(settings.log_level)
+    # Settings has already refused to start if these are below the OWASP floor, so by the
+    # time this runs the parameters are known-valid. Hashing cost is process-wide (see the
+    # note in app/core/security.py), so it is installed once here rather than per request.
+    configure_password_hashing(settings.argon2_params)
 
     engine = build_engine(settings)  # lazy: no connection is opened yet
 
