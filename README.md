@@ -2,7 +2,7 @@
 
 A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, bounded security-testing CLI that checks it for OWASP API Top 10 issues.
 
-> **Status: work in progress** (Phase 1 — secure foundation). See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: work in progress.** Phase 1 (secure foundation) is done; Phase 2 (authentication) is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What this project is (and is not)
 
