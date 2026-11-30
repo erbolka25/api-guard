@@ -1,0 +1,10 @@
+"""ORM models.
+
+Imported here so that ``Base.metadata`` is fully populated by the time Alembic's env.py
+reads it. A model that is never imported is invisible to autogenerate, which silently
+produces an empty migration.
+"""
+
+from app.models.user import User
+
+__all__ = ["User"]

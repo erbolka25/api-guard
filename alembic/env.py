@@ -19,7 +19,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Models register themselves on Base.metadata. Imported here for autogenerate (Phase 2+).
+# Models register themselves on Base.metadata by being imported. Without this import
+# autogenerate sees an empty schema and happily writes a migration that drops everything.
+import app.models  # noqa: E402,F401  (import for side effect: model registration)
+
 target_metadata = Base.metadata
 
 
