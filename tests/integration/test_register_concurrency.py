@@ -36,7 +36,9 @@ from app.models.user import User, normalize_email
 from app.schemas.user import UserCreate
 from app.services.auth_service import EmailAlreadyRegisteredError, register_user
 
-pytestmark = pytest.mark.integration
+# writes_committed: unlike every other integration test, these two really commit. The marker
+# makes that selectable (`-m "not writes_committed"`) and flags it for review; see pyproject.toml.
+pytestmark = [pytest.mark.integration, pytest.mark.writes_committed]
 
 # Deliberately not the address used by the rolled-back tests in test_register.py. These tests
 # really commit, so an overlapping address would couple two files together through the database.

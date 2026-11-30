@@ -64,6 +64,15 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "integration: needs the Docker PostgreSQL test database (docker compose up -d)",
+    # Almost every integration test runs inside one transaction that is rolled back, so it
+    # leaves the database byte-for-byte unchanged. A few tests CANNOT work that way - a race
+    # between two transactions is invisible from inside a single one - so they really commit
+    # and clean up after themselves. Marking them makes that visible and selectable:
+    #   -m "not writes_committed"   skip them (e.g. when a shared DB must stay untouched)
+    #   -m writes_committed         run only them (e.g. to check their cleanup in isolation)
+    # Naming them is also a review signal: this marker should stay rare, and a new test
+    # wearing it needs a reason that the rollback fixture genuinely cannot serve.
+    "writes_committed: really commits rows (not rolled back); cleans up and asserts it did",
 ]
 
 # ---------------------------------------------------------------- ruff
