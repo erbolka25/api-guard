@@ -4,6 +4,152 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-30 — Phase 1 closed: Docker database verified end to end ✅
+
+Docker Desktop was running this session (`docker info` → server 29.9.2, `ServerErrors=[]`), so the
+items that had been paused on the engine were all completed. Added `CLAUDE.md` at the repo root so
+future sessions load the project rules and settled decisions automatically.
+
+### Database brought up
+
+`docker compose up -d` pulled `postgres:18-alpine` and created the volume **fresh**
+(`Volume api-guard_pgdata Created`), which matters: the init script that creates the test DB runs
+**only** on first volume initialisation. Container reached `healthy`.
+
+### Port binding (real output)
+
+```
+NAME             IMAGE                SERVICE   STATUS                   PORTS
+api-guard-db-1   postgres:18-alpine   db        Up 4 minutes (healthy)   127.0.0.1:5432->5432/tcp
+
+> netstat -ano | findstr 5432
+  TCP    127.0.0.1:5432         0.0.0.0:0              LISTENING       11764
+```
+
+One listener, bound to the loopback address only. No `0.0.0.0:5432` and no `[::]:5432`, so the
+database is unreachable from any other network this laptop joins (T8.6).
+
+### Persistence check (postgres:18 volume layout)
+
+The postgres 18 images moved the data directory: `PGDATA=/var/lib/postgresql/18/docker`, not
+`/var/lib/postgresql/data`. Our compose file mounts the volume on the **parent** directory
+(`/var/lib/postgresql`), so the versioned subdirectory lives inside the volume. Verified:
+
+```
+PGDATA=/var/lib/postgresql/18/docker
+/var/lib/postgresql:  drwxr-xr-x  3 root  root  4096  18        <- inside the named volume
+```
+
+Then an actual round trip: created `persistence_probe` in the **dev** DB with one row, ran
+`docker compose down` (container and network removed, `api-guard_pgdata` retained), `docker compose up -d`,
+and the row was still there:
+
+```
+ id |            note
+----+-----------------------------
+  1 | written before compose down
+```
+
+Probe table dropped afterwards; dev `public` schema back to `(none)` tables. Had the volume been
+mounted on the wrong path, this check would have silently lost the data instead.
+
+### Test database is separate
+
+```
+  oid  |    datname    | enc
+-------+---------------+------
+ 16384 | apiguard      | UTF8
+ 16385 | apiguard_test | UTF8
+```
+
+Distinct databases, not schemas. Proven functionally as well: a table created in `apiguard_test`
+was visible there (`1`) and invisible from `apiguard` (`0`). The fixture guard in
+`tests/integration/test_readiness.py` additionally refuses to run unless `TEST_DATABASE_URL` names
+a database ending in `_test` that differs from the dev database, so a mistyped `.env` fails loudly
+rather than wiping dev data.
+
+### Migrations (real output)
+
+```
+> .venv\Scripts\alembic.exe upgrade head
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, baseline
+
+> .venv\Scripts\alembic.exe -x db=test upgrade head
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, baseline
+
+> .venv\Scripts\alembic.exe current
+0001 (head)
+```
+
+`alembic_version` reads `0001` in both `apiguard` and `apiguard_test`.
+
+### Test results (real output)
+
+```
+============================= 29 passed in 5.86s ==============================
+```
+
+29 = 27 unit + 2 integration. The previously blocked
+`test_readiness_ok_against_test_database` now **passes** against the real test database, which was
+the last open Phase 1 DoD item. `ruff check .` → `All checks passed!`
+
+### Secret-leak check
+
+A passing run prints almost nothing, so grepping it proves little. The original leak happened in a
+pytest **failure report**, so the failure condition was reproduced deliberately: `docker compose stop`,
+then re-run the integration tests. The fixture value now renders masked:
+
+```
+test_database_url = SecretStr('**********')
+...
+{"level": "WARNING", "logger": "app.api.v1.health", "msg": "readiness check failed",
+ "request_id": "...", "error_type": "OperationalError"}
+```
+
+The failure log line carries only `error_type`, not the connection URL. Grepping both captured runs
+for the real `.env` values (match counts only, values never printed):
+
+| Captured run | `POSTGRES_PASSWORD` hits | `SECRET_KEY` hits |
+|---|---|---|
+| full passing suite | 0 | 0 |
+| forced failure report | 0 | 0 |
+
+Git history re-checked rather than assumed: `git grep -F` for both values over `git rev-list --all`
+→ no matches in any commit. `.env` is untracked and ignored (`.gitignore:15`). DB restarted
+afterwards and the full suite re-run → `29 passed in 4.43s`.
+
+### Security note — incident report: test DB password printed by pytest
+
+- **What leaked.** The local development PostgreSQL password, as part of the full SQLAlchemy
+  connection URL (`postgresql+psycopg://apiguard:<password>@...`).
+- **Where.** Terminal output only. The module-scoped `test_database_url` fixture returned a plain
+  `str`, and pytest prints fixture values in the failure report of any test that uses them. The
+  integration test was failing at the time because Docker was down, so every run printed it.
+- **Blast radius.** Local terminal and anything that would have captured it — scrollback, a pasted
+  log, or CI output had this run in CI. The secret only ever existed in the gitignored `.env`, so it
+  never reached the repository.
+- **How it was detected.** Reading the failure output during Phase 1 rather than only the summary
+  line. Nothing flagged it automatically; that is the uncomfortable part.
+- **Fix.** The fixture now returns `pydantic.SecretStr`, whose `__repr__` is `SecretStr('**********')`,
+  so pytest has nothing to print. The test calls `.get_secret_value()` only where it is needed.
+  Verified above by forcing the same failure again.
+- **Rotation.** The local DB password was rotated after the exposure, on the rule that a printed
+  secret is a burned secret regardless of how likely anyone else saw it.
+- **History.** `.env` has been gitignored and untracked since the first commit, and a `git grep` of
+  all commits for the current values finds nothing.
+- **Lesson.** Secrets leak through *diagnostics*, not just through code. Test fixtures, error
+  messages, log lines and crash reports are all output channels, and the type system is the cheapest
+  place to close them: wrap a secret in a type that cannot print itself and every one of those
+  channels is fixed at once. The sibling fix in Phase 1 was the same lesson — pydantic validation
+  errors echo `input_value`, so settings validation raises `InsecureConfigurationError` with
+  `hide_input_in_errors=True`.
+
+### Next task
+
+**Phase 2 — Authentication:** `User` model + migration, Argon2id password hashing. Not started.
+
+---
+
 ## 2026-11-24 (night) — Decision: switch the test client to httpx2
 
 **Decision (project owner):** replace `httpx` with `httpx2==2.16.2` in the `dev` extra.
