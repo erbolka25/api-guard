@@ -235,7 +235,9 @@ def rotate_refresh_token(db: Session, presented: str, config: TokenConfig) -> Is
                 "user_id": str(claimed.user_id),
                 "family_id": str(claimed.family_id),
                 "reason": user.value,
-                "tokens_revoked": revoked,
+                # NOT "tokens_revoked": the redaction filter matches any field name containing
+                # "token" and would replace this COUNT with [REDACTED]. See revoke_family().
+                "revoked_count": revoked,
             },
         )
         raise InvalidRefreshTokenError
@@ -290,7 +292,7 @@ def _handle_unclaimable_token(db: Session, token_hash: str) -> None:
             extra={
                 "user_id": str(existing.user_id),
                 "family_id": str(existing.family_id),
-                "tokens_revoked": revoked,
+                "revoked_count": revoked,
             },
         )
         return
@@ -310,6 +312,14 @@ def _handle_unclaimable_token(db: Session, token_hash: str) -> None:
 
 def revoke_family(db: Session, family_id: uuid.UUID) -> int:
     """Revoke every live token in a family. Returns how many rows changed. Does not commit.
+
+    A note on the field names used when callers log this count. The redaction filter in
+    ``app/core/logging.py`` matches any ``extra=`` field whose NAME contains "token", so a field
+    called ``tokens_revoked`` has its value replaced with ``[REDACTED]`` - even though a count is
+    not a credential. That over-matching is correct and deliberate (a filter that under-matches
+    leaks), so the right response is to name the metadata ``revoked_count`` rather than to narrow
+    the filter. Discovered by a test, which is recorded here so the next person does not
+    "fix" the filter instead.
 
     ``revoked_at IS NULL`` in the predicate makes this idempotent: revoking an
     already-revoked family changes nothing and reports 0, so a double logout, or a reuse
@@ -415,8 +425,8 @@ def purge_expired_tokens(db: Session, now: datetime | None = None) -> PurgeCount
     logger.info(
         "expired_tokens_purged",
         extra={
-            "refresh_tokens_deleted": refresh_deleted,
-            "revoked_access_tokens_deleted": denied_deleted,
+            "refresh_rows_deleted": refresh_deleted,
+            "denylist_rows_deleted": denied_deleted,
         },
     )
     return PurgeCounts(

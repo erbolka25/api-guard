@@ -1,23 +1,25 @@
 """POST /api/v1/auth/login and GET /api/v1/users/me against the real database.
 
 Covers OWASP API2 (broken authentication: identical failures, token validation, immediate
-deactivation), API3 (the response is still a three-field allow-list) and TX.3 (no credential
-of any kind in the logs).
+deactivation), API3 (the response is still a three-field allow-list) and TX.3 (no credential of
+any kind in the logs).
 
 The adversarial *token* cases live in tests/unit/test_tokens.py, where they need no database.
 What is tested here is the part that only exists end to end: that a forged token is refused by
 the real dependency on a real route, that the database is consulted on every request, and that
 three different login failures are indistinguishable on the wire.
+
+Refresh rotation, reuse detection and logout are in test_refresh.py. Constants and helpers are
+shared through tests/integration/auth_helpers.py so the two files cannot drift apart about what
+the login contract is; the fixtures they share are in conftest.py.
 """
 
 from __future__ import annotations
 
-import base64
 import io
 import json
-import logging
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import jwt
@@ -27,7 +29,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.logging import build_handler
 from app.core.security import (
     ACCESS_TOKEN_TYPE,
     JWT_ALGORITHM,
@@ -36,85 +37,30 @@ from app.core.security import (
     verify_password,
 )
 from app.models.user import User
+from tests.integration.auth_helpers import (
+    AUTH_FAILURE_DETAIL,
+    EMAIL,
+    LOGIN_FAILURE_DETAIL,
+    LOGIN_PATH,
+    ME_PATH,
+    PASSWORD,
+    REGISTER_PATH,
+    UNKNOWN_EMAIL,
+    WRONG_PASSWORD,
+    auth,
+    b64url,
+    events,
+    login,
+    unverified_claims,
+)
 
 pytestmark = pytest.mark.integration
 
-REGISTER_PATH = "/api/v1/auth/register"
-LOGIN_PATH = "/api/v1/auth/login"
-ME_PATH = "/api/v1/users/me"
-
-EMAIL = "login@example.com"
-UNKNOWN_EMAIL = "nobody@example.com"
-PASSWORD = "correct horse battery staple"
-WRONG_PASSWORD = "incorrect horse battery staple"
-
-# The one 401 body every login failure must produce.
-LOGIN_FAILURE_DETAIL = "Invalid email or password"
-# The one 401 body every authentication failure on a protected route must produce.
-AUTH_FAILURE_DETAIL = "Could not validate credentials"
-
-
-# --------------------------------------------------------------------------- helpers
-
-
-@pytest.fixture
-def user(client: TestClient, db_session: Session) -> User:
-    """A real, active, registered user - created through the API, not injected.
-
-    Going through POST /auth/register means the stored hash is whatever registration really
-    produces. A fixture that inserted a hand-made hash could pass while the two halves of the
-    system disagreed about the format.
-    """
-    response = client.post(REGISTER_PATH, json={"email": EMAIL, "password": PASSWORD})
-    assert response.status_code == 201, response.text
-    row = db_session.scalar(select(User).where(User.email == EMAIL))
-    assert row is not None
-    return row
-
-
-def _login(client: TestClient, email: str = EMAIL, password: str = PASSWORD, **kwargs: object):
-    return client.post(LOGIN_PATH, json={"email": email, "password": password}, **kwargs)
-
 
 def _token_of(client: TestClient, email: str = EMAIL, password: str = PASSWORD) -> str:
-    response = _login(client, email, password)
+    response = login(client, email, password)
     assert response.status_code == 200, response.text
     return response.json()["access_token"]
-
-
-def _auth(token: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def _unverified_claims(token: str) -> dict:
-    segment = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
-
-
-@pytest.fixture
-def captured_logs() -> Iterator[io.StringIO]:
-    """Route every log record through our real handler into a buffer.
-
-    The production handler, not a stub: its redaction filter is part of what is being tested,
-    so replacing it with something simpler would make the assertions meaningless.
-    """
-    stream = io.StringIO()
-    root = logging.getLogger()
-    previous_handlers, previous_level = root.handlers, root.level
-    root.handlers = [build_handler(stream)]
-    root.setLevel(logging.DEBUG)
-    try:
-        yield stream
-    finally:
-        root.handlers, root.level = previous_handlers, previous_level
-
-
-def _events(stream: io.StringIO) -> list[dict]:
-    return [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
 
 
 # =========================================================================== login success
@@ -123,7 +69,7 @@ def _events(stream: io.StringIO) -> list[dict]:
 def test_login_returns_a_token_pair_with_the_expected_shape(
     client: TestClient, user: User
 ) -> None:
-    response = _login(client)
+    response = login(client)
 
     assert response.status_code == 200
     body = response.json()
@@ -177,7 +123,7 @@ def test_login_is_case_insensitive_in_the_email(client: TestClient, user: User) 
     and the user would be told their password was wrong, which is the worst possible version
     of that bug to debug.
     """
-    assert _login(client, email="LOGIN@Example.COM").status_code == 200
+    assert login(client, email="LOGIN@Example.COM").status_code == 200
 
 
 # =========================================================================== login failures
@@ -193,7 +139,7 @@ def test_login_is_case_insensitive_in_the_email(client: TestClient, user: User) 
 def test_each_failure_mode_returns_401(
     client: TestClient, user: User, label: str, email: str, password: str
 ) -> None:
-    response = _login(client, email, password)
+    response = login(client, email, password)
 
     assert response.status_code == 401, label
     assert response.json()["detail"] == LOGIN_FAILURE_DETAIL
@@ -205,7 +151,7 @@ def test_an_inactive_user_cannot_log_in(
     user.is_active = False
     db_session.commit()
 
-    response = _login(client)
+    response = login(client)
 
     assert response.status_code == 401
     assert response.json()["detail"] == LOGIN_FAILURE_DETAIL
@@ -226,12 +172,12 @@ def test_the_three_failure_responses_are_byte_identical(
     """
     shared = {"X-Request-ID": "identical-request-id"}
 
-    unknown = _login(client, email=UNKNOWN_EMAIL, headers=shared)
-    wrong_password = _login(client, password=WRONG_PASSWORD, headers=shared)
+    unknown = login(client, email=UNKNOWN_EMAIL, headers=shared)
+    wrong_password = login(client, password=WRONG_PASSWORD, headers=shared)
 
     user.is_active = False
     db_session.commit()
-    inactive = _login(client, headers=shared)
+    inactive = login(client, headers=shared)
 
     responses = {"unknown": unknown, "wrong_password": wrong_password, "inactive": inactive}
     for label, response in responses.items():
@@ -273,7 +219,7 @@ def test_the_unknown_email_path_still_performs_a_password_verification(
     # patching app.core.security.verify_password would leave the service's reference untouched.
     monkeypatch.setattr("app.services.auth_service.verify_password", spy)
 
-    assert _login(client, email=UNKNOWN_EMAIL).status_code == 401
+    assert login(client, email=UNKNOWN_EMAIL).status_code == 401
 
     assert len(calls) == 1, "no verification happened on the unknown-email path"
     verified_hash = calls[0]
@@ -296,7 +242,7 @@ def test_a_password_above_the_maximum_length_is_rejected_before_hashing(
     client can demand (T4.2). The 422 says nothing about the account, so it is not an
     enumeration oracle.
     """
-    response = _login(client, password="p" * 129)
+    response = login(client, password="p" * 129)
 
     assert response.status_code == 422
     assert "p" * 129 not in response.text  # and the body still does not echo the password
@@ -310,7 +256,7 @@ def test_a_short_password_is_a_401_and_not_a_422(client: TestClient, user: User)
     *prove*), and a 422 for a short guess versus a 401 for a long one would hand an attacker a
     free bit about the policy while breaking the identical-response rule.
     """
-    response = _login(client, password="short")
+    response = login(client, password="short")
 
     assert response.status_code == 401
     assert response.json()["detail"] == LOGIN_FAILURE_DETAIL
@@ -353,7 +299,7 @@ def test_login_upgrades_a_hash_made_with_weaker_parameters(
 
     raised = app_factory(argon2_time_cost=3, argon2_memory_kib=20480)
     with TestClient(raised) as client:
-        assert _login(client).status_code == 200
+        assert login(client).status_code == 200
 
     db_session.expire_all()
     stored = db_session.scalar(select(User).where(User.email == EMAIL))
@@ -370,7 +316,7 @@ def test_login_does_not_rewrite_a_hash_that_is_already_current(
     """The other half: no needless write, and no gratuitous row churn on every single login."""
     before = user.password_hash
 
-    assert _login(client).status_code == 200
+    assert login(client).status_code == 200
 
     db_session.expire_all()
     stored = db_session.scalar(select(User).where(User.email == EMAIL))
@@ -382,7 +328,7 @@ def test_login_does_not_rewrite_a_hash_that_is_already_current(
 
 
 def test_me_returns_exactly_the_allowed_fields(client: TestClient, user: User) -> None:
-    response = client.get(ME_PATH, headers=_auth(_token_of(client)))
+    response = client.get(ME_PATH, headers=auth(_token_of(client)))
 
     assert response.status_code == 200
     body = response.json()
@@ -405,7 +351,7 @@ def test_me_never_exposes_the_hash_or_the_platform_admin_flag(
     user.is_platform_admin = True
     db_session.commit()
 
-    response = client.get(ME_PATH, headers=_auth(_token_of(client)))
+    response = client.get(ME_PATH, headers=auth(_token_of(client)))
 
     assert response.status_code == 200
     raw = response.text
@@ -452,7 +398,7 @@ def test_a_malformed_authorization_header_is_401(client: TestClient, header: str
 
 
 def test_a_valid_token_is_accepted_on_a_protected_route(client: TestClient, user: User) -> None:
-    assert client.get(ME_PATH, headers=_auth(_token_of(client))).status_code == 200
+    assert client.get(ME_PATH, headers=auth(_token_of(client))).status_code == 200
 
 
 def test_an_expired_token_is_refused_by_the_real_route(
@@ -480,7 +426,7 @@ def test_an_expired_token_is_refused_by_the_real_route(
         algorithm=JWT_ALGORITHM,
     )
 
-    response = client.get(ME_PATH, headers=_auth(expired))
+    response = client.get(ME_PATH, headers=auth(expired))
 
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
@@ -497,9 +443,9 @@ def test_a_token_signed_with_a_different_secret_is_refused(
 
     verifying_app = app_factory()
     with TestClient(verifying_app) as verifying_client:
-        response = verifying_client.get(ME_PATH, headers=_auth(foreign_token))
+        response = verifying_client.get(ME_PATH, headers=auth(foreign_token))
 
-    assert _unverified_claims(foreign_token)["sub"] == str(user.id)
+    assert unverified_claims(foreign_token)["sub"] == str(user.id)
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
 
@@ -514,8 +460,8 @@ def test_a_token_with_alg_none_is_refused_by_the_real_route(
     """
     config = app.state.token_config
     now = int(datetime.now(tz=UTC).timestamp())
-    header = _b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode())
-    payload = _b64url(
+    header = b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+    payload = b64url(
         json.dumps(
             {
                 "sub": str(user.id),
@@ -530,7 +476,7 @@ def test_a_token_with_alg_none_is_refused_by_the_real_route(
     )
     unsigned = f"{header}.{payload}."
 
-    response = client.get(ME_PATH, headers=_auth(unsigned))
+    response = client.get(ME_PATH, headers=auth(unsigned))
 
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
@@ -550,11 +496,11 @@ def test_a_tampered_subject_with_the_original_signature_is_refused(
 
     token = _token_of(client)
     header, payload, signature = token.split(".")
-    claims = _unverified_claims(token)
+    claims = unverified_claims(token)
     claims["sub"] = str(victim.id)
-    tampered = f"{header}.{_b64url(json.dumps(claims).encode())}.{signature}"
+    tampered = f"{header}.{b64url(json.dumps(claims).encode())}.{signature}"
 
-    response = client.get(ME_PATH, headers=_auth(tampered))
+    response = client.get(ME_PATH, headers=auth(tampered))
 
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
@@ -600,7 +546,7 @@ def test_a_perfectly_signed_token_with_bad_claims_is_refused(
         claims, config.secret_key.get_secret_value(), algorithm=JWT_ALGORITHM
     )
 
-    response = client.get(ME_PATH, headers=_auth(token))
+    response = client.get(ME_PATH, headers=auth(token))
 
     assert response.status_code == 401, label
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
@@ -623,12 +569,12 @@ def test_a_token_stops_working_the_moment_the_user_is_deactivated(
     unrelated reason would make the second assertion pass for the wrong reason.
     """
     token = _token_of(client)
-    assert client.get(ME_PATH, headers=_auth(token)).status_code == 200
+    assert client.get(ME_PATH, headers=auth(token)).status_code == 200
 
     user.is_active = False
     db_session.commit()
 
-    response = client.get(ME_PATH, headers=_auth(token))
+    response = client.get(ME_PATH, headers=auth(token))
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
 
@@ -646,7 +592,7 @@ def test_a_token_for_a_deleted_user_is_refused(
     db_session.delete(user)
     db_session.commit()
 
-    response = client.get(ME_PATH, headers=_auth(token))
+    response = client.get(ME_PATH, headers=auth(token))
 
     assert response.status_code == 401
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
@@ -673,7 +619,7 @@ def test_a_token_for_a_user_who_never_existed_is_refused(
         algorithm=JWT_ALGORITHM,
     )
 
-    assert client.get(ME_PATH, headers=_auth(token)).status_code == 401
+    assert client.get(ME_PATH, headers=auth(token)).status_code == 401
 
 
 # =========================================================================== logging (TX.3)
@@ -691,7 +637,7 @@ def test_logs_from_a_successful_login_contain_no_credential(
     """
     with TestClient(app) as client:
         token = _token_of(client)
-        assert client.get(ME_PATH, headers=_auth(token)).status_code == 200
+        assert client.get(ME_PATH, headers=auth(token)).status_code == 200
 
     output = captured_logs.getvalue()
     assert output, "no logs were captured - the test would pass vacuously"
@@ -707,8 +653,8 @@ def test_logs_from_a_successful_login_contain_no_credential(
 
     # The event is still there and still useful: the user id is what correlates it with the
     # rest of the request's log lines.
-    events = _events(captured_logs)
-    succeeded = [e for e in events if e.get("msg") == "login_succeeded"]
+    log_events = events(captured_logs)
+    succeeded = [e for e in log_events if e.get("msg") == "login_succeeded"]
     assert len(succeeded) == 1
     assert succeeded[0]["user_id"] == str(user.id)
 
@@ -737,20 +683,20 @@ def test_a_failed_login_logs_the_real_reason_without_the_credential(
     would turn a log of failed logins into a directory of attempted (and often real) addresses.
     """
     with TestClient(app) as client:
-        assert _login(client, email, password).status_code == 401
+        assert login(client, email, password).status_code == 401
 
     output = captured_logs.getvalue()
     assert password not in output
     assert email not in output
 
-    events = [e for e in _events(captured_logs) if e.get("msg") == "login_failed"]
-    assert len(events) == 1, label
-    assert events[0]["reason"] == expected_reason
+    log_events = [e for e in events(captured_logs) if e.get("msg") == "login_failed"]
+    assert len(log_events) == 1, label
+    assert log_events[0]["reason"] == expected_reason
     if expected_reason == "unknown_email":
         # No id exists, so none is invented - and the address is not substituted for it.
-        assert "user_id" not in events[0]
+        assert "user_id" not in log_events[0]
     else:
-        assert events[0]["user_id"] == str(user.id)
+        assert log_events[0]["user_id"] == str(user.id)
 
 
 def test_an_inactive_login_logs_its_own_distinct_reason(
@@ -760,12 +706,12 @@ def test_an_inactive_login_logs_its_own_distinct_reason(
     db_session.commit()
 
     with TestClient(app) as client:
-        assert _login(client).status_code == 401
+        assert login(client).status_code == 401
 
-    events = [e for e in _events(captured_logs) if e.get("msg") == "login_failed"]
-    assert len(events) == 1
-    assert events[0]["reason"] == "inactive_user"
-    assert events[0]["user_id"] == str(user.id)
+    log_events = [e for e in events(captured_logs) if e.get("msg") == "login_failed"]
+    assert len(log_events) == 1
+    assert log_events[0]["reason"] == "inactive_user"
+    assert log_events[0]["user_id"] == str(user.id)
 
 
 def test_a_rejected_token_logs_only_its_error_type(
@@ -781,18 +727,18 @@ def test_a_rejected_token_logs_only_its_error_type(
         token = _token_of(client)
         header, payload, signature = token.split(".")
         forged = f"{header}.{payload}.{'A' * len(signature)}"
-        assert client.get(ME_PATH, headers=_auth(forged)).status_code == 401
+        assert client.get(ME_PATH, headers=auth(forged)).status_code == 401
 
     output = captured_logs.getvalue()
     for segment in (header, payload, signature):
         assert segment not in output
     assert forged not in output
 
-    events = [e for e in _events(captured_logs) if e.get("msg") == "token_rejected"]
-    assert len(events) == 1
+    log_events = [e for e in events(captured_logs) if e.get("msg") == "token_rejected"]
+    assert len(log_events) == 1
     # The type is the operationally useful part: it distinguishes a routine expiry from
     # somebody forging signatures.
-    assert events[0]["error_type"] == "InvalidSignatureError"
+    assert log_events[0]["error_type"] == "InvalidSignatureError"
 
 
 def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_identically(
@@ -821,7 +767,7 @@ def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_id
         row.is_active = False
         db_session.commit()
         deactivated_response = client.get(
-            ME_PATH, headers={**_auth(deactivated_token), **shared}
+            ME_PATH, headers={**auth(deactivated_token), **shared}
         )
 
         deleted = client.post(
@@ -834,7 +780,7 @@ def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_id
         deleted_id = str(gone.id)
         db_session.delete(gone)
         db_session.commit()
-        deleted_response = client.get(ME_PATH, headers={**_auth(deleted_token), **shared})
+        deleted_response = client.get(ME_PATH, headers={**auth(deleted_token), **shared})
 
     assert deactivated_response.status_code == deleted_response.status_code == 401
     # Indistinguishable to the client: body AND headers.
@@ -842,10 +788,10 @@ def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_id
     assert dict(deactivated_response.headers) == dict(deleted_response.headers)
 
     # Distinguishable to us.
-    events = [
-        e for e in _events(captured_logs) if e.get("msg") == "token_subject_not_servable"
+    log_events = [
+        e for e in events(captured_logs) if e.get("msg") == "token_subject_not_servable"
     ]
-    reasons = {e["reason"]: e["user_id"] for e in events}
+    reasons = {e["reason"]: e["user_id"] for e in log_events}
     assert reasons.keys() == {"subject_deactivated", "subject_deleted"}
     assert reasons["subject_deleted"] == deleted_id
     assert str(row.id) == reasons["subject_deactivated"]

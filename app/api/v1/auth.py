@@ -240,7 +240,9 @@ def logout(
         "logout",
         extra={
             "user_id": str(caller.user.id),
-            "refresh_tokens_revoked": revoked_refresh_tokens,
+            # Not "..._tokens_revoked": the log redaction filter matches any field name
+            # containing "token" and would redact this count. See revoke_family().
+            "revoked_session_count": revoked_refresh_tokens,
         },
     )
     return {"detail": "Logged out"}

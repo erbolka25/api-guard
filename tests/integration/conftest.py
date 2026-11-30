@@ -17,21 +17,26 @@ crashed test poisons every test after it.
 
 from __future__ import annotations
 
+import io
+import logging
 from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import Session
 
 from app.core import security
 from app.core.config import Settings
+from app.core.logging import build_handler
 from app.db.session import get_db
 from app.main import create_app
+from app.models.user import User
 from tests.conftest import make_settings
+from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTER_PATH
 
 
 @pytest.fixture(scope="session")
@@ -135,3 +140,52 @@ def app(test_database_url: SecretStr, db_session: Session) -> FastAPI:
 def client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as test_client:
         yield test_client
+
+
+# ------------------------------------------------------------------ auth test fixtures
+# Shared by test_login.py and test_refresh.py, which test two halves of one flow. Fixtures have
+# to live in a conftest: importing one by name from another test module looks like it works and
+# then fails lint as a redefinition. The plain helpers live in tests/integration/auth_helpers.py.
+
+
+@pytest.fixture
+def captured_logs() -> Iterator[io.StringIO]:
+    """Route every log record through the real handler into a buffer.
+
+    The production handler, not a stub: its redaction filter is part of what these tests are
+    checking, so replacing it with something simpler would make the assertions meaningless.
+    """
+    stream = io.StringIO()
+    root = logging.getLogger()
+    previous_handlers, previous_level = root.handlers, root.level
+    root.handlers = [build_handler(stream)]
+    root.setLevel(logging.DEBUG)
+    try:
+        yield stream
+    finally:
+        root.handlers, root.level = previous_handlers, previous_level
+
+
+@pytest.fixture
+def user(client: TestClient, db_session: Session) -> User:
+    """A real, active, registered user - created through the API, not injected.
+
+    Going through POST /auth/register means the stored hash is whatever registration really
+    produces. A fixture that inserted a hand-made hash could pass while the two halves of the
+    system disagreed about the format.
+    """
+    return register(client, db_session, EMAIL)
+
+
+@pytest.fixture
+def other_user(client: TestClient, db_session: Session) -> User:
+    """A second registered user, for the cross-user tests."""
+    return register(client, db_session, OTHER_EMAIL)
+
+
+def register(client: TestClient, db_session: Session, email: str) -> User:
+    response = client.post(REGISTER_PATH, json={"email": email, "password": PASSWORD})
+    assert response.status_code == 201, response.text
+    row = db_session.scalar(select(User).where(User.email == email))
+    assert row is not None
+    return row
