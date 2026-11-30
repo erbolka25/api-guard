@@ -26,6 +26,15 @@ dependencies = [
     # Provenance checked 2026-11-30: NO PyPI attestation on any recent release (accepted risk,
     # recorded in docs/DEVELOPMENT_LOG.md).
     "email-validator==2.4.0",
+    # JWT encode/decode. Chosen over python-jose, which has an UNFIXED algorithm-confusion
+    # advisory in its latest release (GHSA-3qf3-8w2g-rqmx, last_affected 3.5.0) - see
+    # docs/DEVELOPMENT_LOG.md. Zero runtime dependencies on Python 3.13 (the only requirement,
+    # typing_extensions, is gated on python_version < "3.11"); the `crypto` extra is NOT
+    # installed, because HS256 needs no asymmetric backend.
+    # Provenance checked 2026-11-30: PyPI attestation on BOTH wheel and sdist -> GitHub
+    # `jpadilla/pyjwt`, workflow `pypi-package.yml`, environment `release-pypi`; the wheel we
+    # installed hashes to the attested subject digest.
+    "pyjwt==2.15.1",
 ]
 
 [project.optional-dependencies]
