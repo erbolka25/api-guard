@@ -36,7 +36,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a done, 2b/2c/2d not started)
+## Phase 2 — Authentication 🟡 In progress (2a, 2b done; 2c/2d not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, `get_current_user` dependency, `GET /api/v1/users/me`.
 
@@ -64,13 +64,39 @@ retrofitted into it. Nothing else was renumbered.
 - [x] **Dependency vulnerability scan** (added as a follow-up, 2026-11-30): `pip-audit` → `No known vulnerabilities found` on `requirements.lock`. Tool verified non-vacuous (18 findings on a deliberately old `urllib3==1.26.5`). Scanner isolated in `.venv-audit`; CI'd in **Phase 2d** (was Phase 9 until 2026-11-30).
 - [ ] **Open gap:** no breached-password check (ASVS 6.2.4 L1 / 6.2.12 L2). Recorded, not scheduled.
 
-### Phase 2b — Login + JWT access token ⚪
+### Phase 2b — Login + JWT access token ✅ Done (2026-11-30)
+
+**Deliverable:** `PyJWT 2.15.1` (provenance checked), HS256 token minting/verification in
+`app/core/security.py`, `POST /api/v1/auth/login`, `app/api/deps.py::get_current_user`,
+`GET /api/v1/users/me`.
 
 **DoD:**
-- Tests: tampered, expired, `alg:none` and missing-claim tokens → 401
-- Login error for unknown email and for wrong password is identical (body **and** status)
-- Successful login re-hashes the stored password when `needs_rehash()` is true
-- `get_current_user` dependency + `GET /api/v1/users/me` returning `UserRead` only
+- [x] Tests: tampered (`sub` edited, original signature), expired, `alg:none` (hand-crafted),
+      wrong secret, wrong `iss`, wrong `aud`, `type="refresh"` and every missing required claim
+      → 401. 8 malformed-header cases and 8 garbage-token cases too. **75 new tests.**
+- [x] Login error for unknown email, wrong password **and** deactivated account is identical in
+      status, body **and headers** — compared byte-for-byte with a shared `X-Request-ID`, so the
+      one field designed to differ is held constant instead of being normalised away.
+- [x] Timing half of the same leak closed: unknown email still pays a full Argon2 verify against
+      a precomputed dummy hash with the current parameters (proved by spying on
+      `verify_password`, not by timing), and `is_active` is checked **after** the password so a
+      deactivated account does not answer faster than a wrong password.
+- [x] Successful login re-hashes when `needs_rehash()` is true: hash in the DB changes, carries
+      the new parameters, and the original password still verifies against it. A hash already
+      current is not rewritten.
+- [x] `get_current_user` loads the user from the database on **every** request: deactivation and
+      deletion take effect immediately on a token that is otherwise still valid.
+- [x] `GET /api/v1/users/me` returns `UserRead` only — exact 3-field set asserted, with
+      `is_platform_admin=True` on the user so its absence means something.
+- [x] Captured logs contain no password, no email, no stored hash and no token — each token
+      **segment** checked separately. Failure reason and user id are logged internally.
+- [x] `ruff check .` clean. **179/179 tests pass** (104 before + 75 new).
+- [x] Verified non-vacuous: `verify_signature: False` → 6 tests fail; dropping the `aud` check
+      → 2 fail. The probe on `options["require"]` found a **real bug** (missing `jti` became a
+      `KeyError`/500 instead of a 401), now fixed with an independent presence check.
+- [ ] **Open gap (unchanged):** register still answers 409 for a known address — the same
+      enumeration leak by another route. Accepted risk **R1**, THREAT_MODEL §8; 2c is the
+      mitigation.
 
 ### Phase 2c — Rate limiting on auth routes ⚪
 

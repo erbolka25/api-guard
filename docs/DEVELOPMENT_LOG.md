@@ -4,6 +4,361 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-30 (latest) — Phase 2b: login, JWT access tokens, `get_current_user` ✅
+
+Four decisions from the project owner landed first, each as its own commit, then Phase 2b.
+
+### Owner decisions, implemented before any Phase 2b code
+
+**1. CI moved from Phase 9 to Phase 2d** (`a1cebd4`). The block moved verbatim and gained two
+DoD items. The reason it matters *where* it sits: the secret scan has to run **before** the
+first push, because after a push a leaked secret is no longer removable by deleting a file — it
+has to be rotated, possibly after it has already been cloned or indexed by a mirror. Everything
+after 2c is then written under CI instead of retrofitted into it. Nothing else was renumbered,
+so there is no Phase 9 any more and Phases 3–8 keep their numbers.
+
+**2. `writes_committed` marker** (`face94c`). `--strict-markers` is on, so the marker had to be
+declared in `pyproject.toml` to be usable at all. It earns its place because the integration
+suite's isolation story is "one transaction per test, always rolled back", and the two
+concurrency tests are the only ones that break it — a race between two transactions is
+invisible from inside a single one. Naming the exception makes it selectable and turns it into a
+review signal: the marker should stay rare, and a new test wearing it needs a reason the
+rollback fixture cannot serve. Verified both ways: `-m writes_committed` → 2 selected,
+`-m "not writes_committed"` → 76.
+
+**3. `pip-audit` in the end-of-session checklist** (`f853f15`). It is the one check whose result
+changes without the code changing: a pinned dependency that was clean yesterday is vulnerable
+the day an advisory lands, and nothing in the workflow would trigger a re-run. Written into
+`CLAUDE.md` **as a stopgap**, with an explicit instruction to delete the item once Phase 2d runs
+it on a schedule — a control that depends on a human remembering is the weakest kind, and
+leaving the line in afterwards would imply more coverage than it gives.
+
+**4. Argon2 parameters configurable, with a floor** (`00b606f`). `ARGON2_TIME_COST`,
+`ARGON2_MEMORY_KIB` and `ARGON2_PARALLELISM` are now settings; the defaults are byte-identical
+to what 2a shipped, and a test asserts that, because the roadmap DoD rests on a 24.34 ms
+measurement taken at exactly those values.
+
+*Why configurable.* The right cost is a property of the **machine**, not of the code. The
+ceiling is roughly (RAM available to the app) / (concurrent logins being hashed), because each
+in-flight hash really allocates `ARGON2_MEMORY_KIB` — 19 MiB × 50 concurrent logins is ~1 GiB
+resident. So the parameter that is "stronger" on paper is also a self-inflicted
+denial-of-service lever (T4.2/T4.3), which is why it belongs in deployment config rather than in
+a constant somebody raises on a hunch.
+
+*Why a floor, enforced at startup in **every** environment.* Cost parameters are the entire
+strength of the control; there is no other mechanism making a leaked hash table expensive. The
+realistic failure is not malice but tuning under pressure — logins feel slow, someone halves the
+memory cost, and the system drops below what the threat model assumes with nothing to say so.
+Note this is a *different* rule from `SECRET_KEY`/`DEBUG`/`CORS`, which fail only in production:
+those are things a developer genuinely needs locally, so gating them on the environment costs
+nothing. Weak hashing buys a developer nothing except a faster test run, and the value comes
+from the environment — which is exactly what differs between a laptop and a server.
+
+*The floor is a curve, not a point.* ASVS 5.0 Appendix C publishes t=1→47104, t=2→19456,
+t=3→12288, t=4→9216, t=5→7168 KiB, all with p=1. Above t=5 we hold the t=5 memory floor rather
+than extrapolating: extrapolating a *weakening* curve is precisely the kind of guess a floor
+exists to prevent, and more passes at the same memory is strictly stronger anyway. Upper field
+bounds catch the opposite typo — `194560000` would try to allocate ~185 GiB per login, which
+fails closed in the worst way (the process starts, then every login dies on a memory error).
+
+*Migration needs no password reset.* Every stored PHC string carries the parameters it was made
+with, so old hashes keep verifying and each is re-made on its owner's next successful login via
+`needs_rehash()`. Lowering the cost is the unsafe direction, and that is what the floor blocks.
+
+Hashing state is process-wide, which is a documented trade-off rather than an accident: cost is
+a property of the process, so threading a hasher through route → service → `hash_password()`
+would add a parameter to every call site to give callers a choice nobody should make per call.
+The price is that a test changing it must restore it, so the `argon2_params` fixture does that in
+a `finally` block and a test asserts the restore happened.
+
+Verified non-vacuous: making `argon2_parameter_problems()` return `[]` early turns **16** of the
+26 new tests red, including every `Settings`-refusal case.
+
+### Provenance: PyJWT 2.15.1
+
+Same method as `argon2-cffi` and `pip-audit` — attestation first, then self-declared metadata,
+then the repository — with one step added at the end.
+
+| Field | Finding |
+|---|---|
+| Version | `2.15.1`, uploaded 2026-09-28 |
+| PyPI attestation | ✅ on **both** the wheel and the sdist (HTTP 200 from the integrity API) |
+| Publisher | `kind: GitHub`, `repository: jpadilla/pyjwt`, `workflow: pypi-package.yml`, `environment: release-pypi` |
+| Certificate | issuer `token.actions.githubusercontent.com`; SAN `…/pypi-package.yml@refs/tags/2.15.1`; commit `7d5ef55e42ce42221f58dc49943e92ccad1fa66a`; runner `github-hosted` |
+| Rekor | log index `2986019386` (wheel), `2986019285` (sdist) |
+| Predicate | `https://docs.pypi.org/attestations/publish/v1`, in-toto Statement v1 |
+| **Artifact digest** | the wheel we installed hashes to the attested subject digest `42d59d63…e5e193` ✅ |
+| Owner / licence | `jpadilla`, MIT, 5.7k stars, repo pushed 2026-11-26 |
+| OSV | **0 advisories** for 2.15.1 |
+| Dependencies | **none** on 3.13 (`typing_extensions` is gated on `python_version < "3.11"`); the `crypto` extra deliberately not installed — HS256 needs no asymmetric backend |
+
+The last step is new and worth keeping: every earlier provenance check in this project stopped at
+"an attestation exists". This one compared the SHA-256 of the artifact actually downloaded
+against the digest inside the signed in-toto statement. Without that comparison, an attestation
+proves a *different* file was built in CI — which is a claim about PyPI, not about the bytes on
+this disk.
+
+### Why not python-jose — the evidence, not a preference
+
+`python-jose` is what most FastAPI tutorials use, so rejecting it needs a reason better than
+taste. It has a **live, unfixed advisory in its newest release**:
+
+```
+GHSA-3qf3-8w2g-rqmx / PYSEC-2026-4298  (aliases CVE-2024-33663, CVE-2026-85394)
+  summary:  python-jose algorithm confusion guard bypassed by DER-encoded public keys
+  affected: introduced 0, last_affected 3.5.0   <- no `fixed` event: unfixed today
+  CVSS 4.0: AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H
+  details:  "...accepting DER-encoded public keys that lack PEM armor or SSH prefixes.
+             Attackers holding the service's public key can forge HS256 tokens that pass
+             verification when algorithms are not explicitly restricted. This is an
+             incomplete fix for CVE-2024-33663."
+```
+
+That is **algorithm confusion** — the exact attack class this phase has to defend against —
+present in the library that would have been doing the defending. Three further findings, each
+independently sufficient:
+
+- **A 3.7-year release gap**: 3.3.0 (2021-06-05) → 3.4.0 (2025-02-18), with known CVEs open
+  throughout. Anyone who pinned 3.3.0 carried 7 OSV advisories for most of four years.
+- **No PyPI attestation at all** (HTTP 404 on the integrity API), so there is nothing tying its
+  artifacts to a repository.
+- **It drags in `ecdsa`**, which carries an unfixed Minerva timing-attack advisory
+  (GHSA-wj6h-64fc-37mp, also no `fixed` event). PyJWT's dependency count on 3.13 is zero.
+
+Note the advisory's own wording: the bypass bites "when algorithms are not explicitly
+restricted". Our decoder restricts them explicitly — but a library whose safety depends on every
+caller remembering one argument is a worse starting point than one that has no such hole.
+
+### The two attacks, and the line that stops each
+
+**`"alg": "none"`.** The JWT spec includes an algorithm literally called `none`, meaning
+unsigned. A decoder that reads `alg` out of the token's own header — attacker-controlled data —
+accepts a token with an **empty signature** and whatever `sub` the attacker wrote. No key
+needed: complete authentication bypass by typing base64.
+
+**Algorithm confusion (RS256 → HS256).** Against a service verifying with an *asymmetric* key,
+the attacker takes the public key (it is public), rewrites the header to `HS256`, and signs with
+that public key as the HMAC secret. A decoder choosing its mode from the header then verifies an
+HMAC under a key the attacker also holds, and the forgery checks out.
+
+Both are stopped by the same line, `algorithms=[JWT_ALGORITHM]` in
+`decode_access_token`: the header's `alg` is an *assertion by the attacker*, not an instruction,
+and anything outside the allow-list is refused before the signature is examined. We are
+symmetric and so not the primary target of the RS256 variant, but pinning costs one argument and
+removes the class — including the day someone adds an RS256 key.
+
+A related line matters as much and is easier to miss: `options={"require": [...]}`. **Requiring
+a claim is not the same as verifying it.** PyJWT validates `exp` when present and ignores its
+absence, so without the require list a token carrying no `exp` at all would be a token that
+never expires.
+
+### Design decisions
+
+**Claims: `sub`, `iat`, `exp`, `jti`, `iss`, `aud`, `type`.** `sub` is the user's UUID as a
+string (RFC 7519 defines it as StringOrURI, and PyJWT ≥ 2.10 rejects a non-string `sub`); a UUID
+rather than an email, so changing an address neither invalidates a token nor re-points it.
+`jti` is minted now although nothing in 2b reads it — revocation in 2c needs a handle, and a
+claim cannot be added retroactively to tokens already in circulation, so minting it today means
+2c does not inherit a population of unrevocable tokens. `iss`/`aud` turn "the signature is
+valid" from *someone holding the key made this* into *we made this, for this API* — keys get
+copied between environments far more often than anyone admits. `type` exists before refresh
+tokens do, because a refresh token will share this signature and this claim shape, and without
+it a long-lived refresh token would pass as an access token, silently cancelling the short
+access lifetime that is the entire point of the pair.
+
+The payload is asserted to contain **exactly** those seven claims. A JWT payload is base64, not
+encryption, so anything in it is readable by whoever holds the token; the absence of email, role
+and `is_platform_admin` is a confidentiality control, and that assertion is what stops a future
+"just put the email in the token, it saves a lookup".
+
+**Expiry: 15 minutes, hard ceiling 60.** A self-contained token cannot be un-issued, so the
+lifetime *is* the blast radius of a leak. The ceiling exists because "just make it 24 h, users
+complain" is the most common way this control is removed in practice; 2c's refresh tokens are
+what make a short access lifetime stop being a usability cost.
+
+**Why the user is loaded from the database on every request.** A signed token proves only what
+was true when it was signed. Deactivation, deletion, and (from Phase 3) losing a membership are
+invisible to a token minted beforehand. Trusting the token alone would mean "deactivate this
+account" takes effect **up to 15 minutes later** — and for an account being locked *because* of
+abuse, those are the minutes that matter. The cost is one primary-key lookup on a session the
+request already has open. Stated as the trade-off it is: part of JWT statelessness given up for
+deactivation that is immediate. A deployment that could not afford the lookup would need a
+deny-list instead (2c builds one for revocation), but that is strictly weaker — a deny-list has
+to be *told* about each change, while a fresh read cannot be out of date.
+
+**One response for three login failures.** Unknown address, wrong password and deactivated
+account return the same 401, the same body and the same headers. The response-*time* half of the
+same leak is closed in the service, two ways: the unknown-address path still pays a full Argon2
+verify against a precomputed dummy hash, and `is_active` is checked **after** the password —
+checking the cheap boolean first would return early for a deactivated account, making it
+measurably faster than an active account with a wrong password, which enumerates suspended
+accounts (often the interesting ones).
+
+The dummy hash is built **eagerly** and rebuilt when parameters change. A lazily built one would
+make the very first unknown-email login pay hash+verify while every later one pays only verify —
+a timing signal introduced by the mitigation for a timing signal.
+
+**No `WWW-Authenticate` on the login 401**, unlike the protected routes. That header invites a
+retry of the same request with HTTP authentication and pops the browser's native basic-auth
+dialog; credentials here arrive in a JSON body. Protected routes **do** send it (RFC 9110
+requires it with a 401) but deliberately omit RFC 6750's error codes — `invalid_token`,
+`invalid_request` and friends narrate which of expiry, signature, audience or token type the
+attacker got wrong, and a legitimate client's only correct response to any of them is "get a new
+token".
+
+**`HTTPBearer(auto_error=False)`** because FastAPI's `auto_error` answers a missing header with
+**403**, which is the wrong status: 403 is "I know who you are and you still may not", while the
+truth is "I do not know who you are". We raise the 401 ourselves. The scheme is kept because it
+is what puts the Authorize button in `/docs` during development.
+
+**`LoginRequest` has `max_length` but deliberately no `min_length`.** The maximum is a resource
+bound: Argon2's cost scales with its input and the verify runs *before* the caller is
+authenticated, so unbounded input is unbounded work an anonymous client can demand. A *minimum*
+would lock out every user whose password predates the current policy — the policy governs what
+we let people **choose**, not what we let them **prove** — and would turn a short guess into a
+422 while a wrong guess of legal length returns 401, handing over a free bit about the policy and
+breaking the identical-response rule.
+
+**Token minting deliberately does not live in the service layer.** `auth_service` answers "are
+these credentials valid and whose are they", which is a question about the database; turning that
+into a bearer token is a question about HTTP. Keeping them apart lets a management script
+authenticate a user with no web framework in scope, and keeps the signing key out of every
+function that only needed to look a user up.
+
+**`SECRET_KEY` is now required in every environment.** It signs tokens, so a process without one
+cannot authenticate anybody, and the alternative to failing at startup is failing at the first
+login — as a 500, in whatever environment nobody tested. Its *quality* checks (placeholder, ≥ 32
+chars) stay production-only, because `.env.example` ships `CHANGE_ME` and a developer copying it
+must still be able to boot. `make_settings()` now supplies a fresh random key per call, so no
+fake secret lives in the repo and two tests cannot share a signing key.
+
+### The bug the non-vacuity probes found
+
+This is the part worth reading. Probing `options["require"]` by emptying it did **not** turn the
+missing-claim tests into 401s — it turned them into a `KeyError`:
+
+```
+>       claims = decode_access_token(config, token)
+E       KeyError: 'jti'
+app\core\security.py:410: KeyError
+
+FAILED tests/unit/test_tokens.py::test_a_token_missing_any_required_claim_is_rejected[jti]
+FAILED tests/integration/test_login.py::...[missing jti-overrides3]
+6 failed, 7 passed
+```
+
+The claims object was built by indexing `payload["jti"]` directly. An escaped `KeyError` is a
+**500**, and a 500 on an invalid token is both an availability bug and an oracle, because it is
+distinguishable from the 401 a merely-wrong token gets. This is exactly the failure mode the
+module's own docstring warns about, two screens above the code that had it.
+
+The code was never *wrong* — it was safe because one option in one dict was right. That is a
+single point of failure in the one function the entire API's authentication rests on. Fixed with
+an explicit presence check over `REQUIRED_CLAIMS` after the signature is verified, deliberately
+duplicating PyJWT's require list. Evidence that the duplication is not dead code:
+
+```
+require=[] before the fix  -> 6 failed  (incl. KeyError: 'jti')
+require=[] after the fix   -> 13 passed (our own check catches them)
+both mechanisms removed    -> 6 failed  (KeyError back)
+```
+
+Honest consequence, stated rather than left to be discovered: **no single weakening of the decode
+call now flips the missing-claim tests.** That is what defence in depth means, and it is also a
+small loss — those tests no longer witness the require list on their own.
+
+Worth recording that the *first* probe failed to prove anything. Widening the allow-list to
+`["HS256", "none"]` left the `alg:none` tests **passing**, because PyJWT refuses an
+`alg: none` token independently:
+
+```
+algorithms=[HS256, none], key present -> InvalidKeyError: When alg = "none", key value must be None.
+algorithms=[HS256, none], key empty   -> InvalidSignatureError: Signature verification failed
+```
+
+So PyJWT has its own guard underneath ours, and the probe that actually bites is
+`verify_signature: False` — which is also the realistic mistake, since that is the flag people
+set to "just read the claims".
+
+### Non-vacuity evidence (real output)
+
+```
+PROBE 1   algorithms=[HS256, "none"]           -> 2 passed    (no effect: PyJWT guards it too)
+PROBE 1b  "verify_signature": False            -> 6 failed
+            test_a_token_with_alg_none_is_rejected
+            test_a_token_signed_with_a_different_secret_is_rejected
+            test_a_tampered_payload_with_the_original_signature_is_rejected
+            + the three route-level equivalents in test_login.py
+PROBE 2   "verify_aud": False, audience removed -> 2 failed
+            test_a_token_for_a_different_audience_is_rejected
+            test_a_perfectly_signed_token_with_bad_claims_is_refused[wrong audience]
+PROBE 3   "require": []                        -> 6 failed, and found the KeyError bug above
+PROBE 4   both presence mechanisms removed      -> 6 failed (confirms the fix is load-bearing)
+```
+
+`git diff --stat app/core/security.py` after restoring showed only the intended +13 lines of the
+fix, so no probe was left in the tree.
+
+### Test results (real output)
+
+```
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+
+> .venv\Scripts\python.exe -m pytest -v
+============================ 179 passed in 15.11s =============================
+```
+
+179 = 104 before this phase (78 from 2a + 26 Argon2-config) + 75 new (32 unit token tests, 43
+login/`/users/me` integration tests). No skips, no deselections.
+
+### Dependency audit (real output)
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+EXIT: 0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock --no-deps
+No known vulnerabilities found
+EXIT: 0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+EXIT: 0
+```
+
+`requirements.lock` gained exactly one line (`PyJWT==2.15.1`) — no transitive dependencies.
+
+### What was NOT checked
+
+- **Nothing limits login attempts.** The identical responses and the timing equaliser resist
+  *enumeration*; they do nothing against *guessing*. There is no rate limit, no lockout and no
+  audit trail of repeated failures until 2c. This is the largest open gap in the phase.
+- **No timing measurement was taken.** The dummy-verify test asserts the mechanism, not equal
+  wall-clock time, and the residual difference (one database lookup, the response path, the
+  network) is unmeasured. A timing test would be flaky, and a flaky security test gets deleted.
+- **Register still leaks account existence** via its 409 — the same enumeration leak login now
+  closes properly. Accepted risk R1.
+- **No breached-password check** (ASVS 6.2.4 L1 / 6.2.12 L2). Unchanged open gap from 2a.
+- **Revocation does not exist.** A stolen token is valid for up to 15 minutes, full stop. `jti`
+  is minted but nothing consumes it. Deactivating the *user* is immediate; invalidating one
+  *token* is not possible.
+- **HS256 only.** No key rotation, no `kid` header, no asymmetric option. Rotating `SECRET_KEY`
+  invalidates every token at once, which is a working emergency stop but not a rotation story.
+- **No concurrency test on the rehash-on-login path.** Two simultaneous logins by the same user
+  could both decide to re-hash; the outcome is benign (last write wins, both hashes verify the
+  same password) but it is reasoned, not proved — the same gap 2a had before its concurrency
+  tests were written.
+- **No HTTPS anywhere.** A bearer token over plain HTTP is readable in transit. TLS is a
+  deployment concern (threat model §6), and the token design assumes it.
+
+### Next task
+
+**Phase 2c — refresh tokens, revocation, login rate limiting.** Not started.
+
+---
+
 ## 2026-11-30 (later still) — Phase 2a follow-ups: concurrency proof + first dependency audit ✅
 
 Two gaps the Phase 2a report had flagged against itself, both now closed, plus a process rule
