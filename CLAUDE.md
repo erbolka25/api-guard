@@ -54,6 +54,11 @@ project** for a CS student: explain the security reasoning behind decisions, not
 | Standards | OWASP API Security Top 10 (2023) + **ASVS 5.0** numbering (not 4.0.3 — a crosswalk is in `docs/OWASP_MAPPING.md`). |
 | Test client | **`httpx2`** (dev/test extra only), preferred by Starlette's TestClient. Provenance checked. The CLI's HTTP client is a **separate decision, deferred to Phase 6**. |
 | Dependencies | Exact pins in `pyproject.toml` (intent) + `requirements.lock` from `pip freeze` (reproducible install). **Hash pinning (`--require-hashes`) is deferred to Phase 7.** |
+| JWT library | **PyJWT** (pinned, provenance checked). **Not** `python-jose`: it has an unfixed algorithm-confusion advisory in its current release, no PyPI attestation, and a hard dependency on `ecdsa`. Reasoning and sources in `docs/DEVELOPMENT_LOG.md` 2026-11-30. |
+| D3 | The **Argon2 floor applies in every environment, including the test suite.** No test-only escape hatch and no "fast hashing for tests" flag. The suite therefore pays real hashing cost (~24 ms per verify). Rationale: an escape hatch for tests is the same escape hatch someone reaches for in production, and a floor with a documented bypass is a suggestion. The cost is accepted, not minimised. |
+| D4 | The login timing equaliser uses a **per-process dummy hash of a random secret**, rebuilt when parameters change. It is **never derived from `SECRET_KEY`** — deriving it would give the signing key a second job, put it through a different algorithm, and make the dummy hash a (weak) oracle on the key. Each worker building its own at startup is the accepted cost. |
+| D5 | **Refresh tokens are opaque random strings, not JWTs**, stored only as a SHA-256 hash, with rotation and reuse detection. Token lifetimes live in one "token policy" block in `Settings`. Reasoning in `docs/DEVELOPMENT_LOG.md`. |
+| D6 | An authentication failure is **byte-identical to the client** in every case, but the **internal log distinguishes every reason** (unknown email, bad password, inactive, deleted subject, deactivated subject, reuse detected). The response is for the caller; the log is for us. |
 
 ## Workflow
 
