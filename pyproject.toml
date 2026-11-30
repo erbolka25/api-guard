@@ -18,6 +18,14 @@ dependencies = [
     "sqlalchemy==2.1.9",
     "alembic==1.20.1",
     "psycopg[binary]==3.3.9",
+    # Argon2id password hashing. The reference binding, not a wrapper: no custom crypto,
+    # and salting is handled by the library. Provenance checked 2026-11-30: PyPI attestation
+    # -> GitHub hynek/argon2-cffi, workflow pypi-package.yml (see docs/DEVELOPMENT_LOG.md).
+    "argon2-cffi==25.1.0",
+    # Required by pydantic's EmailStr. Runtime dependency, because validation runs per request.
+    # Provenance checked 2026-11-30: NO PyPI attestation on any recent release (accepted risk,
+    # recorded in docs/DEVELOPMENT_LOG.md).
+    "email-validator==2.4.0",
 ]
 
 [project.optional-dependencies]
