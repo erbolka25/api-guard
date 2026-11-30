@@ -265,6 +265,11 @@ class TokenConfig:
     issuer: str
     audience: str
     access_token_expire_minutes: int
+    # Opaque refresh tokens are not signed and carry no claims, so `secret_key`, `issuer` and
+    # `audience` mean nothing to them - but their lifetime is part of the same policy as the
+    # access token's and is only meaningful next to it, so it is carried here rather than read
+    # from Settings separately at the point of use.
+    refresh_token_expire_days: int = 7
 
 
 @dataclass(frozen=True)

@@ -60,18 +60,40 @@ class Settings(BaseSettings):
     test_database_url: SecretStr | None = None
 
     secret_key: SecretStr | None = None
-    # 15 minutes, with a hard ceiling of 60. A self-contained token cannot be un-issued: once
-    # signed, it is valid until it expires, no matter what happens to the account. So the
-    # lifetime IS the blast radius of a leaked token (from a browser's storage, a proxy log, a
-    # shared curl command), and the ceiling exists because "just make it 24h, the users
-    # complain" is the single most common way this control is removed in practice. Phase 2c
-    # adds refresh tokens so a short access lifetime stops being a usability cost.
+
+    # ------------------------------------------------------------------ token policy
+    # One block, because these five values are a single policy and are only meaningful
+    # against each other. Scattering them through the settings is how a deployment ends up
+    # with a 60-minute access token and a 30-day refresh token and nobody noticing that the
+    # pair gives away most of what the short access lifetime was for.
+    #
+    # The trade-off the pair exists to resolve: a self-contained access token cannot be
+    # un-issued, so its lifetime IS the blast radius of a leak (from a browser's storage, a
+    # proxy log, a shared curl command). Short is safer. But short alone means re-entering a
+    # password every few minutes, and "just make it 24h, the users complain" is the single
+    # most common way this control is removed in practice. A refresh token moves the long
+    # lifetime onto a credential that CAN be revoked, is used once and rotated, and is
+    # checked against the database on every use - so the long-lived half is the half we can
+    # actually take back.
+    #
+    # Each bound is a deliberate refusal, not a pydantic reflex:
+    #   - access ceiling 60 min: above that the refresh mechanism is pointless, because the
+    #     access token outlives the window in which revoking anything would matter.
+    #   - refresh floor 1 day: below that the pair is worse than useless - users re-login
+    #     constantly AND there is a second credential to steal.
+    #   - refresh ceiling 30 days: a stolen refresh token that is never used is undetectable
+    #     by reuse detection (nothing is reused), so the expiry is the ONLY thing that
+    #     eventually closes that door. 30 days is the longest we are willing to leave it open.
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
-    # Who signs the token and who may accept it. These are not secrets - they travel in every
-    # token in plaintext - but they must be CHECKED, which is what makes a token minted by a
-    # staging deployment or a sibling service sharing the key unusable here. Defaults are
+    refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
+    # Who signs the access token and who may accept it. These are not secrets - they travel in
+    # every token in plaintext - but they must be CHECKED, which is what makes a token minted
+    # by a staging deployment or a sibling service sharing the key unusable here. Defaults are
     # deliberately distinct strings: if issuer and audience were equal by default, a test that
     # mixed them up would still pass.
+    #
+    # Note they apply to the ACCESS token only. Refresh tokens are opaque random strings with
+    # no claims at all (decision D5), so there is nothing in one to sign, and nothing to leak.
     jwt_issuer: str = Field(default="api-guard", min_length=1, max_length=255)
     jwt_audience: str = Field(default="api-guard-api", min_length=1, max_length=255)
 
@@ -120,6 +142,7 @@ class Settings(BaseSettings):
             issuer=self.jwt_issuer,
             audience=self.jwt_audience,
             access_token_expire_minutes=self.access_token_expire_minutes,
+            refresh_token_expire_days=self.refresh_token_expire_days,
         )
 
     @property

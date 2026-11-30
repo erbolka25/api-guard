@@ -1,6 +1,7 @@
 """Fail-fast configuration checks (ASVS 5.0 V13, OWASP API8)."""
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import InsecureConfigurationError, get_settings
 from app.main import create_app
@@ -70,3 +71,41 @@ def test_secrets_are_masked_in_repr(strong_secret: str) -> None:
     settings = make_settings(secret_key=strong_secret)
     assert strong_secret not in repr(settings)
     assert "unit:unit@" not in repr(settings)  # DATABASE_URL password
+
+
+# --------------------------------------------------------------- token policy (phase 2c)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("access_token_expire_minutes", 0),
+        ("access_token_expire_minutes", 61),
+        ("refresh_token_expire_days", 0),
+        ("refresh_token_expire_days", 31),
+    ],
+)
+def test_token_lifetimes_outside_their_bounds_are_rejected(field: str, value: int) -> None:
+    """Both lifetimes are bounded at BOTH ends, and each bound is a refusal with a reason.
+
+    The access ceiling (60 min) exists because above it the refresh mechanism is pointless -
+    the access token outlives the window in which revoking anything would matter. The refresh
+    floor (1 day) exists because below it the pair is worse than useless: users re-login
+    constantly *and* there is a second credential to steal. The refresh ceiling (30 days)
+    exists because a stolen refresh token that is never used cannot be caught by reuse
+    detection, so expiry is the only thing that eventually closes that door.
+    """
+    with pytest.raises(ValidationError):
+        make_settings(**{field: value})
+
+
+def test_token_policy_defaults() -> None:
+    settings = make_settings()
+    assert settings.access_token_expire_minutes == 15
+    assert settings.refresh_token_expire_days == 7
+
+
+def test_the_refresh_lifetime_reaches_the_token_config() -> None:
+    """A setting nothing reads is not a setting. This is what would catch the policy block
+    being extended without being wired through."""
+    assert make_settings(refresh_token_expire_days=14).token_config.refresh_token_expire_days == 14
