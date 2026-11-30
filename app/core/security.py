@@ -395,6 +395,19 @@ def decode_access_token(config: TokenConfig, token: str) -> AccessTokenClaims:
         # or an unforeseen edge case must still be a rejection, never an unhandled exception.
         raise TokenError("token could not be decoded") from exc
 
+    # Independent presence check, deliberately duplicating options["require"] above.
+    #
+    # Found by a non-vacuity probe, not by reasoning: emptying the `require` list to confirm
+    # the missing-claim tests were real turned them from 401s into a **KeyError**, because the
+    # claims object below indexes payload["jti"] directly - and an escaped KeyError is a 500,
+    # which is both an availability bug and an oracle (a 500 is distinguishable from the 401 a
+    # merely-wrong token gets). The code was safe only because one option in one dict was
+    # right. Now two independent mechanisms have to fail before a missing claim is anything
+    # other than a 401, and the construction below cannot raise a non-token exception.
+    missing = [claim for claim in REQUIRED_CLAIMS if payload.get(claim) is None]
+    if missing:
+        raise TokenError("token is missing required claims")
+
     # Checked AFTER the signature, never before: an unverified claim is attacker-controlled
     # data, and acting on one - even only to decide which check to run next - is how
     # verification ends up skipped.
