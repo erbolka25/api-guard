@@ -1,7 +1,7 @@
 # Threat Model — API Guard Notes API
 
-- **Version:** 0.2 (Phase 1: added decisions D1/D2, T3.4, T5.4, T5.5)
-- **Date:** 2026-11-24
+- **Version:** 0.3 (Phase 2a: added accepted risk R1, registration enumeration)
+- **Date:** 2026-11-30
 - **Status:** Draft. Revisit at the end of Phases 2, 3, 4 and 7.
 
 This document describes what we protect, who we protect it from, where the trust boundaries are, and which threats the MVP will address. It is a planning document. It does not show that any control works; the security test suite (Phase 5) has to show that.
@@ -229,3 +229,37 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - Access tokens can't be revoked before expiry. We limit this with short expiry (15 min default).
 - In-process rate limiting resets on restart and doesn't share state across workers.
 - Tenant isolation depends on application code applying the workspace filter (no PostgreSQL Row-Level Security yet). RLS is a candidate hardening item for Phase 7.
+
+### R1 — Account enumeration via the registration endpoint (ACCEPTED, Phase 2a)
+
+**The risk.** `POST /api/v1/auth/register` returns **409 Conflict** when the email is already
+registered, and 201 when it is not. An unauthenticated caller can therefore test any address
+and learn whether it has an account here. With a list of addresses this yields a membership
+list, which is a privacy harm on its own (A6) and useful staging for credential stuffing and
+phishing, because the attacker can target only addresses known to exist. Relates to **T2.4**.
+
+**Why we are accepting it rather than fixing it now.** Properly removing the signal means
+making the response *identical* in both cases: return the same `202 Accepted` to every
+registration, and move the "this address is already taken" decision out of the HTTP response
+and into an email that only the real mailbox owner receives. That requires an email delivery
+channel, a token-bearing confirmation flow, and expiry/replay handling for those tokens — none
+of which exist in the MVP, and email delivery is explicitly out of scope (section 6). A fake
+201 with no account created would be worse than the honest 409: the user believes they have an
+account, cannot log in, and has no way to find out why.
+
+Partial measures were considered and rejected as security theatre: returning 201 for duplicates
+while silently doing nothing still leaks through timing (the duplicate path skips the ~24 ms
+Argon2 hash), and a uniform delay that hides it is a guess we could not verify without the
+timing test infrastructure of a later phase.
+
+**What we did do.** The 409 body is generic (`{"detail": "Registration failed"}`). It does not
+say "email already registered", so the response text adds nothing to the status code, and the
+same wording can later cover other registration failures.
+
+**Planned mitigation (Phase 2c):** per-IP rate limiting on `/auth/register` and `/auth/login`.
+This does not remove the leak — it bounds its *rate*, turning "enumerate a million addresses in
+an afternoon" into something slow and visible in logs. The residual risk after that is targeted
+enumeration of a handful of specific addresses, which we accept for a learning project.
+
+**Revisit when:** an email channel is added (then implement the 202 + confirmation flow), or
+the project moves beyond a localhost lab.
