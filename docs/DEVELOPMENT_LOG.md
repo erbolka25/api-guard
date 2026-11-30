@@ -4,6 +4,275 @@ Newest entries at the top.
 
 ---
 
+## 2026-11-30 (later) — Phase 2a: User model, Argon2id hashing, registration ✅
+
+### Dependency provenance checks
+
+Same method as the `httpx2` check: PyPI publish attestation first (it is produced by CI and
+cannot be typed in by hand), then self-declared metadata, then the repository.
+
+| Package | Version | PyPI attestation | Repo | Verdict |
+|---|---|---|---|---|
+| `argon2-cffi` | 25.1.0 | ✅ GitHub → **`hynek/argon2-cffi`**, workflow `pypi-package.yml`, env `release-pypi` | user-owned, not a fork, created 2015-12-07, 743★, MIT, pushed 2026-11-13 | **Adopted.** Maintained by Hynek Schlawack (also `attrs`, `structlog`). The reference binding, not a wrapper. |
+| `argon2-cffi-bindings` | **26.2.0** | ✅ GitHub → `hynek/argon2-cffi-bindings`, workflow `wheels.yml` | same owner, 2021, MIT | Transitive. **Note: 25.1.0 has NO attestation on any file; 26.2.0 does.** pip resolved to 26.2.0, so we get the attested one. Worth re-checking if a resolver ever pins it back. |
+| `email-validator` | 2.4.0 | ❌ **none, on 2.2.0 / 2.3.0 / 2.4.0, wheel and sdist** | `JoshData/python-email-validator`, user-owned, not a fork, 2015, 1465★, Unlicense, pushed 2026-11-20 | **Adopted with a recorded gap** (see below). |
+| `dnspython` | 2.9.2 | ✅ `rthalley/dnspython`, `publish.yml` | — | Transitive of email-validator. |
+| `cffi` | 2.1.1 | ❌ none | — | Transitive. Long-standing, ubiquitous. |
+| `pycparser` | 3.12 | ❌ none | `eliben/pycparser` | Transitive of cffi. |
+
+**The `email-validator` gap, stated plainly.** It has no publish provenance, so we cannot
+cryptographically tie the artifact on PyPI to that GitHub repository's CI — only to whoever
+holds the PyPI account. Why we accepted it anyway: pydantic's `EmailStr` *is* this package (it
+is what `pydantic[email]` installs), so avoiding it means hand-rolling email validation, and a
+home-made email regex is a far more likely source of bugs than this dependency is of
+compromise. The mitigation is Phase 7's hash pinning: with `--require-hashes`, a re-uploaded or
+tampered artifact fails to install even without attestations. Absence of attestation is not
+evidence of a problem — most of PyPI predates the feature — but it is a weaker link than the
+others and is recorded as such rather than waved through.
+
+Lock regenerated: **44 packages** (was 38). `pip install --dry-run -r requirements.lock`
+resolves; `pip check` → `No broken requirements found.`
+
+### Argon2id parameters and measured cost
+
+`.venv\Scripts\python.exe` on Intel64 Family 6 Model 154 (Windows 11), 20 runs each, after a
+warm-up call:
+
+| Configuration | hash (median) | verify (median) |
+|---|---|---|
+| **Ours: t=2, m=19456 KiB (19 MiB), p=1** | 26.05 ms | **24.34 ms** |
+| argon2-cffi library default: t=3, m=65536 KiB (64 MiB), p=4 | 62.73 ms | 63.81 ms |
+
+The source for these numbers matters, because the usual citation is vague. **ASVS 5.0 Appendix C
+("Hash Functions for Password Storage")** gives Argon2id minimums as a *curve*, not one value:
+
+- `t = 1` → `m ≥ 47104` KiB (46 MiB), `p = 1`
+- `t = 2` → `m ≥ 19456` KiB (19 MiB), `p = 1`  ← we are exactly on this row
+- `t ≥ 3` → `m ≥ 12288` KiB (12 MiB), `p = 1`
+
+More time lets you use less memory and vice versa. The "19 MiB" figure quoted everywhere is
+specifically the `t=2` row, which is also what the OWASP Password Storage Cheat Sheet states.
+
+**A finding worth flagging: these approved minimums are *lower* than argon2-cffi's own
+defaults** (t=3, 64 MiB, p=4). So pinning the standard's floor is a deliberate *downgrade* from
+what the library would have given us for free. It was still the right starting point — a
+documented standard beats a library default that can change under us in a minor release — but
+24 ms of verify time is cheap, and the headroom is large. Raising it is a one-line change in
+`app/core/security.py`, and `needs_rehash()` upgrades each user's stored hash on their next
+successful login. Raised as an open question rather than changed unilaterally.
+
+### ASVS 5.0 requirements cited (looked up, not recalled)
+
+| ID | Level | What it says | What we did |
+|---|---|---|---|
+| **6.2.1** | L1 | passwords "at least 8 characters in length although a minimum of 15 characters is strongly recommended" | min **12**: above the mandatory floor, below the recommendation. Reasoned trade-off in `app/schemas/user.py`. |
+| **6.2.9** | L2 | "passwords of at least 64 characters are permitted" | max **128**, so the 64-char floor is satisfied with room to spare |
+| **6.2.5** | L1 | "passwords of any composition can be used, without rules limiting the type of characters permitted"; no minimum count of upper/lower/digits/specials | **no composition rules** |
+| **6.2.4** | L1 | check against "at least, the top 3000 passwords" | ⚪ **not implemented — open gap** |
+| **6.2.12** | L2 | check against "a set of breached passwords" | ⚪ **not implemented — open gap** |
+| **11.4.2** | L2 | passwords "stored using an approved, computationally intensive, key derivation function" with "parameter settings configured based on current guidance" | Argon2id via argon2-cffi |
+| **Appendix C** | — | lists `argon2id` (RFC 9106) as approved, status **A**, with the t/m/p minimums above | parameters taken from the `t=2` row |
+
+Two corrections to assumptions I would otherwise have carried over from ASVS 4.0.3:
+Authentication is **V6** in 5.0 (not V2), and password storage is **V11 Cryptography** +
+Appendix C (not V2.4). Also, **ASVS 5.0 sets no maximum password length at all** — our 128-char
+cap is our own decision, justified by hashing cost (an unauthenticated caller can demand that
+work before any authentication happens), not a requirement we are quoting.
+
+### Why a UUID primary key (API1)
+
+Sequential integer ids are *enumerable*. Given `/users/41` an attacker knows `40` and `42`
+exist, can walk the whole table, and reads the row count and rough signup order off the id
+itself. A random UUID removes the ability to **guess** an identifier you were never shown.
+
+The important caveat, which is the actual interview answer: **this is defence in depth, not an
+access control.** An attacker who legitimately learns a UUID — from a shared link, a log line,
+a referrer header, a response body — must still be refused by the authorization check. UUIDs
+mean a *missing* authorization check is not simultaneously an instant full-table dump. Treating
+unguessable ids as the access control is how BOLA bugs survive code review.
+
+### Why insert-then-catch, not check-then-insert
+
+```python
+# WRONG: a time-of-check-to-time-of-use race
+if db.scalar(select(User).where(User.email == email)):   # (1) both requests see "free"
+    raise EmailAlreadyRegisteredError
+db.add(User(email=email, ...))                           # (2) both insert
+```
+
+Nothing holds a lock between (1) and (2), so two concurrent registrations both pass the check.
+With no DB constraint that creates two accounts for one mailbox; with a constraint it raises
+anyway — so the pre-check never removes the need to handle the error, it only makes the bug
+rare and hard to reproduce. The UNIQUE index is the only atomic arbiter, because the database
+serialises writes to it. We let the database decide and translate `IntegrityError` → 409.
+
+Defence in depth on the same invariant: `ck_users_email_normalized` enforces
+`email = lower(btrim(email))` **in the database**, so uniqueness cannot be defeated by a write
+path (a management script, a migration, a fixture) that forgot to normalise first.
+
+### Schema layout verified in the database
+
+```
+ Column            | Type                     | Nullable | Default
+-------------------+--------------------------+----------+---------
+ id                | uuid                     | not null |
+ email             | character varying(254)   | not null |
+ password_hash     | character varying(255)   | not null |
+ is_active         | boolean                  | not null | true
+ is_platform_admin | boolean                  | not null | false
+ created_at        | timestamp with time zone | not null | now()
+ updated_at        | timestamp with time zone | not null | now()
+Indexes:
+    "pk_users" PRIMARY KEY, btree (id)
+    "uq_users_email" UNIQUE CONSTRAINT, btree (email)
+Check constraints:
+    "ck_users_email_normalized" CHECK (email::text = lower(btrim(email::text)))
+    "ck_users_email_not_empty" CHECK (length(email::text) > 0)
+```
+
+`is_platform_admin` is NOT NULL with a `false` **server** default, so any insert that omits the
+column — including a migration or a manual `INSERT` — yields a non-admin. Privilege is never
+the product of an omission.
+
+Migration `0002` applied to both databases:
+
+```
+> .venv\Scripts\alembic.exe upgrade head
+INFO  [alembic.runtime.migration] Running upgrade 0001 -> 0002, users
+
+> .venv\Scripts\alembic.exe -x db=test upgrade head
+INFO  [alembic.runtime.migration] Running upgrade 0001 -> 0002, users
+```
+
+### Test isolation
+
+One transaction per test, always rolled back. The app's `Session` is bound to the test's
+connection with `join_transaction_mode="create_savepoint"`, so the real `db.commit()` in the
+service only releases a SAVEPOINT and the outer rollback undoes everything. This lets the test
+assert on *committed* state while leaving the database untouched — better than commit-then-
+truncate, where one crashed test poisons every test after it. Verified afterwards:
+
+```
+rows in test db users table after the run: 0
+rows in dev db users table:                0
+```
+
+### Test results (real output)
+
+```
+============================= 76 passed in 5.59s ==============================
+```
+
+76 = 29 from Phase 1 + 20 new hashing unit tests + 27 new registration integration tests.
+`ruff check .` → `All checks passed!`
+
+**Re-verified in a later session, from a cold start, before committing.** The session above hit
+a usage limit while writing this entry, so none of its results were trusted on the strength of
+having been written down — the whole suite was run again on a freshly started engine:
+
+```
+> docker compose ps
+api-guard-db-1   postgres:18-alpine   db   Up 8 minutes (healthy)   127.0.0.1:5432->5432/tcp
+
+> .venv\Scripts\alembic.exe current          -> 0002 (head)
+> .venv\Scripts\alembic.exe -x db=test current -> 0002 (head)
+
+============================= 76 passed in 9.58s ==============================
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+```
+
+Same 76 tests, no skips and no deselections; the wall time differs from the 5.59 s above only
+because the container had just started. Port binding is still loopback-only. `pip check` →
+`No broken requirements found.`, and `pip install --dry-run -r requirements.lock` resolves.
+
+**Non-vacuous check.** A passing test proves nothing if it would also pass with the control
+removed. Temporarily changing `UserCreate`'s `extra="forbid"` to `"ignore"`:
+
+```
+8 failed, 19 passed in 1.36s
+```
+
+The result was more interesting than a simple failure. With `extra="ignore"` the request
+`{"is_platform_admin": true}` returns **201** — and the flag is *still not set*, because the
+field never reaches the model (`model_dump()` → `['email', 'password']`) and the service never
+mass-assigns request data into the ORM. So these are **two independent controls**: removing
+`extra="forbid"` costs us honesty and auditability (the API says "created" while silently
+discarding part of the request, and nothing is logged) but does not by itself escalate
+privilege. Both were restored and the suite re-run green.
+
+### Problems found and fixed during the phase
+
+- **`email-validator` rejects RFC 6761 special-use TLDs.** Every test using
+  `erbol@example.test` failed with "The part after the @-sign is a special-use or reserved name
+  that cannot be used with email." `.test`, `.invalid` and `.localhost` are all refused;
+  `example.com` and `example.org` are accepted. Switched the fixtures to `example.com`.
+- **A test that lied to me.** `test_422_response_body_never_echoes_the_submitted_password`
+  failed with the password `"short"` — but the match was pydantic's own error *type*,
+  `string_too_short`, which contains that substring. My test, not the app, was wrong. Replaced
+  the values with distinctive sentinels (`zxqtinypw12`) that cannot occur in validation
+  metadata. **Lesson for the Phase 5 secret-leak guard: it must match the actual `.env` values,
+  not anything that looks like a credential, or it will fire on pytest's parametrize ids.**
+  (Confirmed: the only three hits for the test password in this run's output are `-v` test ids.)
+- Autogenerate initially collapsed `unique=True, index=True` into a single `ix_users_email`
+  unique index. Dropped the redundant `index=True` — PostgreSQL backs a UNIQUE constraint with
+  an index already — so the migration now carries a clearly named `uq_users_email` constraint.
+- `alembic/env.py` imported no models, so autogenerate would have seen an empty schema. Added
+  `import app.models` with a comment explaining why the unused import must stay.
+- **A UTF-8 BOM had been written to the front of `requirements.lock`.** Regenerating the lock by
+  redirecting `pip freeze` through PowerShell prepends `EF BB BF`, which showed up in the diff
+  as a change to a line that was otherwise untouched. pip tolerates it, so nothing was broken,
+  but a BOM in a dependency manifest is the kind of invisible byte that makes a lock file hard
+  to review — and an unreviewable lock file is a supply-chain problem, since a tampered pin
+  hides in exactly that noise. Stripped it, then re-confirmed the lock still resolves. For next
+  time: write the lock with `[System.IO.File]::WriteAllText` and a no-BOM encoding, not `>`.
+
+### Secret-leak check
+
+| Captured run | `POSTGRES_PASSWORD` hits | `SECRET_KEY` hits |
+|---|---|---|
+| full suite, 76 tests | 0 | 0 |
+| re-run of the full suite in the later session (verbose, captured to file) | 0 | 0 |
+
+The re-run check compared the captured output against the **actual values** read out of `.env`
+at that moment (32-char `POSTGRES_PASSWORD`, 86-char `SECRET_KEY`), not against a pattern that
+merely looks like a credential — the distinction the Phase 5 guard depends on.
+
+### Open gap carried forward
+
+**No breached-password check** (ASVS 6.2.4 L1, 6.2.12 L2). A 12-character minimum with no
+composition rules is the modern shape, but it still accepts `passwordpassword`. Not implemented
+and not currently scheduled — recorded here so it is a known decision rather than an oversight.
+
+### Next task
+
+**Phase 2b — login + JWT access token.** Not started.
+
+### QUIZ FOR ERBOL
+
+1. Our `User.id` is a random UUID instead of an auto-incrementing integer. An interviewer says:
+   "So you've prevented attackers from accessing other users' objects." Why is that statement
+   wrong, and what exactly *has* the UUID bought us?
+
+2. `register_user()` deliberately inserts and catches `IntegrityError` instead of checking
+   whether the email exists first. Describe the precise sequence of events, across two
+   concurrent requests, that makes the check-then-insert version unsafe — and say why adding
+   the pre-check *back*, in front of the catch, would still not make the system any safer.
+
+3. We set Argon2id to `t=2, m=19 MiB, p=1` from ASVS Appendix C, but argon2-cffi's own defaults
+   are `t=3, m=64 MiB, p=4` — stronger than what we chose. Measured verify time is 24 ms versus
+   64 ms. Make the argument for raising our parameters, then make the argument against, and say
+   what you would actually need to measure before deciding. What does `needs_rehash()` let you
+   do that you could not do otherwise?
+
+4. Removing `extra="forbid"` from `UserCreate` made the API return **201** for a request
+   containing `{"is_platform_admin": true}`, yet the flag was still not set and no attacker
+   gained privilege. If no privilege was escalated, why do we treat that 201 as a security
+   defect and not merely a cosmetic one? Name the two independent controls involved and what
+   each one is actually protecting.
+
+---
+
 ## 2026-11-30 — Phase 1 closed: Docker database verified end to end ✅
 
 Docker Desktop was running this session (`docker info` → server 29.9.2, `ServerErrors=[]`), so the

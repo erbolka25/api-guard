@@ -36,16 +36,43 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication ⚪
+## Phase 2 — Authentication 🟡 In progress (2a done, 2b/2c not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, `get_current_user` dependency, `GET /api/v1/users/me`.
 
+Split into three slices so each one ships with its own tests.
+
+### Phase 2a — User model, Argon2id hashing, registration ✅ Done (2026-11-30)
+
+**Deliverable:** `app/models/user.py` + migration `0002`, `app/core/security.py` (Argon2id), `app/schemas/user.py`, `app/services/auth_service.py`, `POST /api/v1/auth/register`.
+
+**DoD:**
+- [x] Argon2id hashing via `argon2-cffi` (no wrapper, no custom crypto, library-generated per-hash salt). Parameters from ASVS 5.0 Appendix C: `t=2, m=19456 KiB (19 MiB), p=1`. Median verify **24.34 ms** over 20 runs on this machine.
+- [x] `verify_password()` returns False — never raises — for a wrong password *and* for a malformed/foreign hash (7 malformed cases tested).
+- [x] `needs_rehash()` supports raising parameters later without locking existing users out.
+- [x] UUID primary key (non-enumerable, API1 defence in depth). Email stored normalised, uniqueness enforced by `uq_users_email` **in the database**; duplicates handled insert-then-catch, not check-then-insert. A `CHECK` constraint enforces the normalisation the uniqueness depends on.
+- [x] `is_platform_admin` NOT NULL default false, in no input schema (D2 / T3.4). 7 tests assert 422 **and** no row created / flag unchanged.
+- [x] `UserRead` is a 3-field allow-list; the exact response field set is asserted, so a new column cannot leak silently.
+- [x] Password bounds 12–128 enforced, boundaries tested inclusive; 422 body never echoes the password.
+- [x] Registration logs `user_registered` with the user id only — no email, no password (asserted on captured logs).
+- [x] Migration `0002` applied to dev **and** test. `ruff check .` clean. **76/76 tests pass.**
+- [x] Verified non-vacuous: temporarily changing `extra="forbid"` → `"ignore"` makes 8 tests fail.
+- [ ] **Open gap:** no breached-password check (ASVS 6.2.4 L1 / 6.2.12 L2). Recorded, not scheduled.
+
+### Phase 2b — Login + JWT access token ⚪
+
 **DoD:**
 - Tests: tampered, expired, `alg:none` and missing-claim tokens → 401
-- Login error for unknown email and for wrong password is identical
-- `password_hash` never appears in any response (schema test)
-- `is_platform_admin` is in no input schema. Sending it on signup/profile update → 422, flag unchanged (decision D2). It's settable only via a local management script that writes an audit event.
+- Login error for unknown email and for wrong password is identical (body **and** status)
+- Successful login re-hashes the stored password when `needs_rehash()` is true
+- `get_current_user` dependency + `GET /api/v1/users/me` returning `UserRead` only
+
+### Phase 2c — Rate limiting on auth routes ⚪
+
+**DoD:**
+- Per-IP limit on `/auth/register` and `/auth/login`; N+1th attempt in the window → 429
 - Audit event written on login success and failure
+- Bounds accepted risk **R1** (registration enumeration, THREAT_MODEL §8)
 
 ## Phase 3 — Authorization ⚪
 
@@ -74,6 +101,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - Every in-scope row in `OWASP_MAPPING.md` links to at least one passing test
 - Inventory test fails when an undocumented route is added
 - Suite runs with a single command against the lab
+- **Secret-leak guard: pytest fails if any `.env` secret value appears in captured output.** Closes the detection gap behind the Phase 1 password leak, which was found by reading output by hand and not by any automated check (see the security note in DEVELOPMENT_LOG.md).
 
 ## Phase 6 — API Guard CLI ⚪
 

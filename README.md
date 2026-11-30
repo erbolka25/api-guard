@@ -2,7 +2,9 @@
 
 A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, bounded security-testing CLI that checks it for OWASP API Top 10 issues.
 
-> **Status: work in progress.** Phase 1 (secure foundation) is done; Phase 2 (authentication) is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: work in progress.** Phase 1 (secure foundation) is done. Phase 2 (authentication) is in progress: 2a (user model, Argon2id hashing, registration) is done; 2b (login + JWT) is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+>
+> Nothing here is claimed to be "secure". The only supported claim is that the specific checks in the test suite did not find the specific issues they look for; each phase's [development log](docs/DEVELOPMENT_LOG.md) entry records what was checked and what was not.
 
 ## What this project is (and is not)
 
