@@ -57,6 +57,8 @@ Split into three slices so each one ships with its own tests.
 - [x] Registration logs `user_registered` with the user id only — no email, no password (asserted on captured logs).
 - [x] Migration `0002` applied to dev **and** test. `ruff check .` clean. **76/76 tests pass.**
 - [x] Verified non-vacuous: temporarily changing `extra="forbid"` → `"ignore"` makes 8 tests fail.
+- [x] **Concurrency proved, not just argued** (added as a follow-up, 2026-11-30): two simultaneous registrations of the same mailbox in different cases create exactly one user. A second test pins down the blocking path itself — session B cannot see A's uncommitted row, so a pre-check `SELECT` provably cannot see the conflict it exists to prevent. 20/20 clean runs.
+- [x] **Dependency vulnerability scan** (added as a follow-up, 2026-11-30): `pip-audit` → `No known vulnerabilities found` on `requirements.lock`. Tool verified non-vacuous (18 findings on a deliberately old `urllib3==1.26.5`). Scanner isolated in `.venv-audit`; CI'd in **Phase 9**.
 - [ ] **Open gap:** no breached-password check (ASVS 6.2.4 L1 / 6.2.12 L2). Recorded, not scheduled.
 
 ### Phase 2b — Login + JWT access token ⚪
@@ -117,7 +119,7 @@ Split into three slices so each one ships with its own tests.
 
 ## Phase 7 — Security review ⚪
 
-**Deliverable:** Supply-chain hardening: add `--hash` pins to `requirements.lock` and install with `pip --require-hashes` (deferred from Phase 1), plus `pip-audit`. Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
+**Deliverable:** Supply-chain hardening: add `--hash` pins to `requirements.lock` and install with `pip --require-hashes` (deferred from Phase 1). **`pip-audit` is already in use from Phase 2a** (isolated in `.venv-audit`, pinned in `requirements-audit.lock`), so it is not introduced here; what Phase 7 adds is the hash pinning that makes an audit meaningful against a *tampered* artifact rather than only against a *known-vulnerable version*. pip-audit itself warns about this on every `--no-deps` run. Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
 
 **DoD:**
 - `requirements.lock` carries hashes, and a clean install with `--require-hashes` succeeds
@@ -133,3 +135,25 @@ Split into three slices so each one ships with its own tests.
 - A new developer can clone the repo, run the lab, and run all tests by following the README alone
 - Each security decision is explained with the threat it addresses and its trade-off
 - Known limitations and residual risks are stated plainly
+
+## Phase 9 — CI (GitHub Actions) ⚪
+
+**Deliverable:** A pipeline that runs on every push and pull request: `ruff check .`, the unit
+suite, the integration suite against a PostgreSQL service container, and **`pip-audit` against
+`requirements.lock`**.
+
+Why `pip-audit` belongs in CI and not only on a laptop: a dependency that is clean today becomes
+vulnerable the day an advisory is published, with no change to our code and no commit to trigger
+a local run. A scheduled CI job turns "we audited once in Phase 2a" into a standing check. This
+is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs is not a control.
+
+**DoD:**
+- `pip-audit` runs from its **own pinned environment** (`requirements-audit.lock`), not from the
+  app's, so the scanner's 27-package tree never enters the environment under test
+- A new advisory against a pinned dependency **fails the build** (verified by temporarily
+  pinning a known-vulnerable version in a scratch branch, the way it was verified locally in
+  Phase 2a — 18 findings on `urllib3==1.26.5`)
+- Integration tests run against a service container, with `TEST_DATABASE_URL` pointing at a
+  `*_test` database, so the existing guard still applies in CI
+- A scheduled (cron) run exists, so advisories published between commits are still caught
+- No secrets in workflow logs; the workflow uses no credentials beyond a repository token
