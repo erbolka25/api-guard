@@ -119,7 +119,7 @@ present in the library that would have been doing the defending. Three further f
 independently sufficient:
 
 - **A 3.7-year release gap**: 3.3.0 (2021-06-05) → 3.4.0 (2025-02-18), with known CVEs open
-  throughout. Anyone who pinned 3.3.0 carried 7 OSV advisories for most of four years.
+  throughout.
 - **No PyPI attestation at all** (HTTP 404 on the integrity API), so there is nothing tying its
   artifacts to a repository.
 - **It drags in `ecdsa`**, which carries an unfixed Minerva timing-attack advisory
@@ -128,6 +128,63 @@ independently sufficient:
 Note the advisory's own wording: the bypass bites "when algorithms are not explicitly
 restricted". Our decoder restricts them explicitly — but a library whose safety depends on every
 caller remembering one argument is a worse starting point than one that has no such hole.
+
+#### Sources for every advisory cited above (added 2026-11-30 at the owner's request)
+
+A claim about a dependency's security history is worth nothing if the reader has to take it on
+trust, so each ID now carries its source. All retrieved from the OSV API
+(`https://api.osv.dev/v1/vulns/<ID>`), which is the same database `pip-audit` queries.
+
+**python-jose — issue 1: algorithm confusion (affects 3.5.0, the current release, unfixed).**
+
+| ID | URL |
+|---|---|
+| `GHSA-3qf3-8w2g-rqmx` | <https://github.com/advisories/GHSA-3qf3-8w2g-rqmx> |
+| `GHSA-6c5p-j8vq-pqhj` | <https://github.com/advisories/GHSA-6c5p-j8vq-pqhj> |
+| `PYSEC-2024-232` | <https://osv.dev/vulnerability/PYSEC-2024-232> |
+| `PYSEC-2026-4298` | <https://osv.dev/vulnerability/PYSEC-2026-4298> |
+| `CVE-2024-33663` | <https://nvd.nist.gov/vuln/detail/CVE-2024-33663> |
+| `CVE-2026-85394` (the incomplete fix) | <https://nvd.nist.gov/vuln/detail/CVE-2026-85394> |
+
+**python-jose — issue 2: denial of service via compressed JWE content (fixed in 3.4.0).**
+
+| ID | URL |
+|---|---|
+| `GHSA-cjwg-qfpm-7377` | <https://github.com/advisories/GHSA-cjwg-qfpm-7377> |
+| `PYSEC-2024-233` | <https://osv.dev/vulnerability/PYSEC-2024-233> |
+| `CVE-2024-33664` | <https://nvd.nist.gov/vuln/detail/CVE-2024-33664> |
+| `GHSA-h4pw-wxh7-4vjj` (**withdrawn duplicate**) | <https://github.com/advisories/GHSA-h4pw-wxh7-4vjj> |
+| `PYSEC-2025-185` (alias of the withdrawn duplicate) | <https://osv.dev/vulnerability/PYSEC-2025-185> |
+| `CVE-2024-29370` (alias of the withdrawn duplicate) | <https://nvd.nist.gov/vuln/detail/CVE-2024-29370> |
+
+**`ecdsa` (python-jose's hard dependency; not a dependency of PyJWT).**
+
+| ID | URL | Status |
+|---|---|---|
+| `GHSA-wj6h-64fc-37mp` | <https://github.com/tlsfuzzer/python-ecdsa/security/advisories/GHSA-wj6h-64fc-37mp> | Minerva timing attack on P-256. **No `fixed` event — unfixed.** |
+| `PYSEC-2026-1325` | <https://osv.dev/vulnerability/PYSEC-2026-1325> | alias of the above |
+| `CVE-2024-23342` | <https://nvd.nist.gov/vuln/detail/CVE-2024-23342> | alias of the above |
+| `GHSA-9f5j-8jwj-x28g` | <https://github.com/tlsfuzzer/python-ecdsa/security/advisories/GHSA-9f5j-8jwj-x28g> | DoS via DER length validation. Fixed in 0.19.2. |
+| `PYSEC-2026-2467` | <https://osv.dev/vulnerability/PYSEC-2026-2467> | alias of the above |
+| `CVE-2026-33936` | <https://nvd.nist.gov/vuln/detail/CVE-2026-33936> | alias of the above |
+
+**Correction to the claim above, found while collecting these URLs.** The entry originally read
+"anyone who pinned 3.3.0 carried **7 OSV advisories** for most of four years". That number counts
+*identifiers*, not problems, and it overstates the case. OSV really does return 7 IDs for
+`python-jose==3.3.0` — but four of them are aliases of one another (issue 1), and the remaining
+three are issue 2 plus a **withdrawn duplicate** of issue 2
+(`GHSA-h4pw-wxh7-4vjj`: *"This advisory has been withdrawn because it is a duplicate of
+GHSA-cjwg-qfpm-7377"*). So the honest figure is **2 distinct underlying issues**, one of which
+is still unfixed today in 3.5.0.
+
+Two distinct issues, one of them an authentication bypass that is unfixed four years later, is
+already a sufficient reason not to depend on the library. Inflating it to seven by counting
+alias rows would have made the argument *look* stronger while making it easier to dismiss — and
+this is exactly the kind of number a report should not get wrong, since the project's own rule
+is that a finding needs checkable evidence. The lesson generalises: an advisory **count** from a
+vulnerability database is a count of rows, not of bugs, and a report that quotes one without
+collapsing aliases is reporting the database's indexing scheme rather than the software's
+security.
 
 ### The two attacks, and the line that stops each
 
