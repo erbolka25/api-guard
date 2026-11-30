@@ -66,6 +66,9 @@ project** for a CS student: explain the security reasoning behind decisions, not
   the code "works".
 - End each task with a **structured report**: what was run, real output, what passed, what
   failed, what was not run, open questions, next task.
+- **Stop the database container at the end of every session: `docker compose stop`.** It is
+  `restart: unless-stopped`, so otherwise it comes back on every boot and a dev database sits
+  listening for weeks. Use `stop`, never `down -v` (that destroys the volume and the test DB).
 - Teach as you go: for each security control, state the threat it addresses and its trade-off,
   so it can be defended in an interview.
 
