@@ -38,6 +38,23 @@ dev = [
     "ruff==0.17.6",
 ]
 
+# Dependency vulnerability scanner. Deliberately NOT part of `dev`: it resolves to 23 packages
+# of its own, and a scanner has no business sharing an environment with the application or with
+# the process that reads .env. It is installed into a separate `.venv-audit` and pinned in
+# `requirements-audit.lock`, so the app's `requirements.lock` stays small and reviewable.
+# This group is a pinned DECLARATION of intent, the same role pins play above; it is not
+# installed with `pip install -e ".[audit]"`, because installing the project would drag the
+# app's own runtime dependencies into the scanner's environment and undo the isolation.
+#   python -m venv .venv-audit
+#   .venv-audit\Scripts\python.exe -m pip install -r requirements-audit.lock
+#   .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+# Provenance checked 2026-11-30: PyPI attestation on BOTH the wheel and the sdist ->
+# GitHub `pypa/pip-audit`, workflow `release.yml`, environment `release`, issuer
+# token.actions.githubusercontent.com (see docs/DEVELOPMENT_LOG.md).
+audit = [
+    "pip-audit==2.10.1",
+]
+
 [tool.setuptools.packages.find]
 include = ["app*", "api_guard*"]
 

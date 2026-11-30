@@ -8,6 +8,8 @@ dist/
 
 # --- Virtual environments ---
 .venv/
+# Isolated pip-audit environment; the .venv/ rule above does not match this name.
+.venv-audit/
 venv/
 env/
 
