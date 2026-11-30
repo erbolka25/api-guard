@@ -20,6 +20,7 @@ from app.core.security import (
     ARGON2_PARALLELISM,
     ARGON2_TIME_COST,
     Argon2Params,
+    TokenConfig,
     argon2_parameter_problems,
 )
 
@@ -59,7 +60,20 @@ class Settings(BaseSettings):
     test_database_url: SecretStr | None = None
 
     secret_key: SecretStr | None = None
+    # 15 minutes, with a hard ceiling of 60. A self-contained token cannot be un-issued: once
+    # signed, it is valid until it expires, no matter what happens to the account. So the
+    # lifetime IS the blast radius of a leaked token (from a browser's storage, a proxy log, a
+    # shared curl command), and the ceiling exists because "just make it 24h, the users
+    # complain" is the single most common way this control is removed in practice. Phase 2c
+    # adds refresh tokens so a short access lifetime stops being a usability cost.
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
+    # Who signs the token and who may accept it. These are not secrets - they travel in every
+    # token in plaintext - but they must be CHECKED, which is what makes a token minted by a
+    # staging deployment or a sibling service sharing the key unusable here. Defaults are
+    # deliberately distinct strings: if issuer and audience were equal by default, a test that
+    # mixed them up would still pass.
+    jwt_issuer: str = Field(default="api-guard", min_length=1, max_length=255)
+    jwt_audience: str = Field(default="api-guard-api", min_length=1, max_length=255)
 
     cors_origins: list[str] = Field(default_factory=list)
 
@@ -90,12 +104,49 @@ class Settings(BaseSettings):
         return self.environment is Environment.PRODUCTION
 
     @property
+    def token_config(self) -> TokenConfig:
+        """Signing material and claim policy for access tokens.
+
+        Raises if ``SECRET_KEY`` is unset, but that is unreachable in practice: the validator
+        below refuses to build Settings at all without one. The check stays because a property
+        that silently signed tokens with ``""`` would be the worst possible failure - every
+        token forgeable by anyone who guessed the key is empty - and "unreachable" is a claim
+        about today's code, not about next month's.
+        """
+        if self.secret_key is None:
+            raise InsecureConfigurationError("SECRET_KEY is required to sign access tokens.")
+        return TokenConfig(
+            secret_key=self.secret_key,
+            issuer=self.jwt_issuer,
+            audience=self.jwt_audience,
+            access_token_expire_minutes=self.access_token_expire_minutes,
+        )
+
+    @property
     def argon2_params(self) -> Argon2Params:
         return Argon2Params(
             time_cost=self.argon2_time_cost,
             memory_cost_kib=self.argon2_memory_kib,
             parallelism=self.argon2_parallelism,
         )
+
+    @model_validator(mode="after")
+    def _require_a_secret_key(self) -> Self:
+        """``SECRET_KEY`` must exist in **every** environment, as of Phase 2b.
+
+        It was optional through Phase 1 because nothing used it yet. Now it signs access
+        tokens, so a process without one cannot authenticate anybody - and the alternative to
+        failing here is failing at the first login, as a 500, in whatever environment nobody
+        tested. The *quality* checks (placeholder, minimum length) stay production-only on
+        purpose: ``.env.example`` ships ``CHANGE_ME``, and a developer who copies it must still
+        be able to boot. The trade-off is explicit - locally a weak key is allowed because the
+        only thing it protects is a local database with fake users; in production it is not.
+        """
+        if self.secret_key is None or not self.secret_key.get_secret_value():
+            raise InsecureConfigurationError(
+                "Refusing to start: SECRET_KEY is missing (it signs access tokens)."
+            )
+        return self
 
     @model_validator(mode="after")
     def _refuse_weak_password_hashing(self) -> Self:

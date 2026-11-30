@@ -23,10 +23,16 @@ Parameters are **configurable** (``ARGON2_TIME_COST`` / ``ARGON2_MEMORY_KIB`` /
 
 from __future__ import annotations
 
+import secrets
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
+import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
+from jwt import InvalidTokenError
+from pydantic import SecretStr
 
 # --------------------------------------------------------------------------- parameters
 # ASVS 5.0 Appendix C ("Hash Functions for Password Storage") and the OWASP Password Storage
@@ -164,6 +170,10 @@ def configure_password_hashing(params: Argon2Params) -> None:
     global _params, _hasher
     _params = params
     _hasher = build_password_hasher(params)
+    # The dummy hash exists to cost exactly what a real verify costs, so it is worthless if it
+    # keeps the old parameters after a change. Rebuilt here rather than checked on each use, so
+    # the cost is paid at startup and not on somebody's login.
+    _rebuild_dummy_hash()
 
 
 def current_params() -> Argon2Params:
@@ -220,3 +230,220 @@ def needs_rehash(password_hash: str) -> bool:
         return _hasher.check_needs_rehash(password_hash)
     except InvalidHashError:
         return True
+
+
+# =========================================================================== JWT tokens
+# A JWT is a *self-contained* credential: the server does not look anything up to decide
+# whether it is genuine, it recomputes a MAC over the token's own bytes. That is what makes it
+# cheap, and also what makes the verification code security-critical - the token is supplied
+# entirely by the attacker, including the header that says how to check it.
+#
+# ASVS 5.0 V9 ("Self-contained Tokens") is the relevant chapter; OWASP API2 is the risk.
+
+JWT_ALGORITHM = "HS256"
+# noqa justified, not silenced: S105 fires on any literal assigned to a name containing
+# "TOKEN", and this is the public VALUE of the `type` claim - it is printed inside every token
+# we issue. Narrowed to this line so the rule keeps guarding every other assignment.
+ACCESS_TOKEN_TYPE = "access"  # noqa: S105
+
+# Claims the decoder REQUIRES to be present. Requiring a claim is not the same as verifying
+# it: PyJWT validates `exp` if it is there and ignores its absence otherwise, so a token with
+# no `exp` at all would be a token that never expires. Listing them makes absence an error.
+# "type" is not a registered JWT claim, but PyJWT's `require` works on any claim name.
+REQUIRED_CLAIMS = ("exp", "iat", "sub", "jti", "iss", "aud", "type")
+
+
+@dataclass(frozen=True)
+class TokenConfig:
+    """Everything needed to mint and check a token, as one value.
+
+    ``secret_key`` stays a ``SecretStr`` so that printing this object - in a log line, a
+    pytest fixture dump, an exception repr - cannot print the signing key.
+    """
+
+    secret_key: SecretStr
+    issuer: str
+    audience: str
+    access_token_expire_minutes: int
+
+
+@dataclass(frozen=True)
+class AccessTokenClaims:
+    """The claims of a token that has already been fully verified.
+
+    A distinct type rather than the raw dict, on purpose: once a value has this type, the
+    signature, the expiry, the issuer, the audience and the token type have all been checked.
+    Passing a bare dict around invites code that reads payload["sub"] from a token nobody
+    verified.
+    """
+
+    subject: uuid.UUID
+    jti: str
+    issued_at: datetime
+    expires_at: datetime
+
+
+class TokenError(InvalidTokenError):
+    """Our own rejections (wrong token type, unparseable subject).
+
+    Subclasses PyJWT's ``InvalidTokenError`` so that every reason a token can be refused -
+    the library's and ours - is caught by one ``except`` clause. A caller that had to list two
+    exception families would eventually miss one, and a missed one becomes a 500 on an invalid
+    token: both an availability bug and an oracle, since a 500 is distinguishable from a 401.
+    """
+
+
+def create_access_token(
+    config: TokenConfig, subject: uuid.UUID, now: datetime | None = None
+) -> tuple[str, int]:
+    """Return ``(encoded_token, expires_in_seconds)`` for this user.
+
+    Claims, and why each one is there:
+
+    - ``sub`` - the user's UUID as a string (RFC 7519 defines ``sub`` as a StringOrURI, and
+      PyJWT >= 2.10 rejects a non-string ``sub``). This is the only identity the API trusts,
+      and it is a UUID rather than an email so that changing an address neither invalidates a
+      token nor silently re-points it at a different account.
+    - ``exp`` - expiry. The whole damage-control story for a leaked bearer token: a
+      self-contained token cannot be un-issued, so a short lifetime is what bounds the window.
+    - ``iat`` - issue time. Needed to reason about a token's age, and in 2c to reject every
+      token issued before a password change.
+    - ``jti`` - a random unique id. Nothing in 2b reads it. It exists because revocation in 2c
+      needs a handle to deny, and a claim cannot be added retroactively to tokens already in
+      circulation - minting it now means 2c does not inherit a population of tokens it has no
+      way to revoke.
+    - ``iss`` / ``aud`` - who issued this and who it is for. They stop a token minted by a
+      *different* service that happens to share a signing key (a staging environment, another
+      product in the same company, a copied .env) from being accepted here. Without them, "the
+      signature is valid" means only "someone holding the key made this", not "we made this,
+      for this API".
+    - ``type`` - "access". Refresh tokens arrive in 2c, and they will share this signature and
+      this claim shape. Without a type claim, a long-lived refresh token would be accepted as
+      an access token, which quietly cancels the short access-token lifetime that is the entire
+      reason for having a pair.
+    """
+    issued_at = now or datetime.now(tz=UTC)
+    expires_in = config.access_token_expire_minutes * 60
+    expires_at = issued_at + timedelta(seconds=expires_in)
+    payload = {
+        "sub": str(subject),
+        "iat": issued_at,
+        "exp": expires_at,
+        "jti": uuid.uuid4().hex,
+        "iss": config.issuer,
+        "aud": config.audience,
+        "type": ACCESS_TOKEN_TYPE,
+    }
+    token = jwt.encode(
+        payload,
+        config.secret_key.get_secret_value(),
+        # The algorithm is OUR decision at signing time, and is never read back out of a token.
+        algorithm=JWT_ALGORITHM,
+    )
+    return token, expires_in
+
+
+def decode_access_token(config: TokenConfig, token: str) -> AccessTokenClaims:
+    """Verify a token completely, or raise ``InvalidTokenError``. Returns verified claims.
+
+    Two attacks this function exists to stop, and the exact line that stops each:
+
+    **"alg": "none".** The JWT spec includes an algorithm literally called ``none``, meaning
+    "unsigned". A decoder that takes the algorithm from the token's own header will accept a
+    token with an empty signature and whatever claims the attacker wrote - including ``sub``
+    of any user, which is a complete authentication bypass. Stopped by
+    ``algorithms=[JWT_ALGORITHM]``: the header's ``alg`` is not an instruction, it is an
+    assertion by the attacker, and anything outside this allow-list is refused before the
+    signature is even examined. (``verify_signature`` defaults to True and is still stated
+    explicitly below, because the expensive failure mode is always the implicit one.)
+
+    **Algorithm confusion (RS256 -> HS256).** Against a service that verifies with an
+    *asymmetric* key, an attacker takes the public key - which is public - rewrites the header
+    to ``HS256``, and signs the token using that public key as the HMAC secret. A decoder that
+    chooses its verification mode from the token's header then checks an HMAC under a key the
+    attacker also holds, and the forgery verifies. The same line stops it: a token declaring
+    any algorithm other than HS256 is rejected, so the decoder's mode can never be switched by
+    the token. This is not theoretical - it is the live, unfixed advisory in python-jose
+    (GHSA-3qf3-8w2g-rqmx), which is why this project does not use that library. We are
+    symmetric (HS256) and so not the primary target of the RS256 variant, but pinning the
+    algorithm costs one argument and removes the whole class, including the day someone adds
+    an RS256 key.
+
+    Everything else is stated explicitly rather than left to a default, because a default that
+    changes in a future release would change our security posture without a diff of ours.
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            config.secret_key.get_secret_value(),
+            algorithms=[JWT_ALGORITHM],
+            issuer=config.issuer,
+            audience=config.audience,
+            options={
+                "require": list(REQUIRED_CLAIMS),
+                "verify_signature": True,
+                "verify_exp": True,
+                "verify_iat": True,
+                "verify_iss": True,
+                "verify_aud": True,
+            },
+        )
+    except InvalidTokenError:
+        raise  # the caller logs the error TYPE and answers 401; no detail travels outward
+    except Exception as exc:
+        # PyJWT raises DecodeError (an InvalidTokenError) for garbage, but a non-string input
+        # or an unforeseen edge case must still be a rejection, never an unhandled exception.
+        raise TokenError("token could not be decoded") from exc
+
+    # Checked AFTER the signature, never before: an unverified claim is attacker-controlled
+    # data, and acting on one - even only to decide which check to run next - is how
+    # verification ends up skipped.
+    if payload.get("type") != ACCESS_TOKEN_TYPE:
+        raise TokenError("token is not an access token")
+    try:
+        subject = uuid.UUID(payload["sub"])
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise TokenError("token subject is not a UUID") from exc
+
+    return AccessTokenClaims(
+        subject=subject,
+        jti=payload["jti"],
+        issued_at=datetime.fromtimestamp(payload["iat"], tz=UTC),
+        expires_at=datetime.fromtimestamp(payload["exp"], tz=UTC),
+    )
+
+
+# --------------------------------------------------------------------------- timing equaliser
+# A login for an address that does not exist has no stored hash to verify, so a naive handler
+# returns in microseconds while a real address costs a full Argon2 verify (~24 ms here). That
+# difference is measurable over a network and turns the login endpoint into an account
+# enumeration oracle (T2.4) however identical the response body is. The fix is to spend the
+# same work on both paths, by verifying against a throwaway hash.
+#
+# The dummy hash is built with the CURRENT parameters, so it costs what a real verify costs,
+# and it is rebuilt if the parameters change (see configure_password_hashing). It is computed
+# eagerly rather than on first use, because a lazily built one would make the very first
+# unknown-email login pay hash+verify while every later one pays only verify - a timing signal
+# introduced by the mitigation for a timing signal.
+#
+# Honest scope: this equalises the DOMINANT cost, not every instruction. The database lookup,
+# the response path and the network still differ slightly, so it narrows the channel rather
+# than closing it. Rate limiting (2c) is what makes the remaining noise impractical to average
+# out; the two controls are complements, not alternatives.
+_dummy_password_hash: str = ""
+
+
+def _rebuild_dummy_hash() -> None:
+    global _dummy_password_hash
+    # A random password, so no known-plaintext pair for the real parameters sits in memory.
+    _dummy_password_hash = _hasher.hash(secrets.token_urlsafe(32))
+
+
+def dummy_password_hash() -> str:
+    """A valid Argon2id hash of a random secret, for equalising the unknown-user path."""
+    if not _dummy_password_hash:
+        _rebuild_dummy_hash()
+    return _dummy_password_hash
+
+
+_rebuild_dummy_hash()

@@ -15,8 +15,18 @@ UNUSED_DB_URL = "postgresql+psycopg://unit:unit@127.0.0.1:1/unit"
 
 
 def make_settings(**overrides: Any) -> Settings:
-    """Build Settings without reading .env, so unit tests are hermetic."""
-    values: dict[str, Any] = {"environment": "test", "database_url": UNUSED_DB_URL}
+    """Build Settings without reading .env, so unit tests are hermetic.
+
+    A fresh random SECRET_KEY is supplied by default, because as of Phase 2b Settings refuses
+    to build without one (it signs access tokens). Generated per call rather than hardcoded,
+    so no fake secret - which has a way of being copied into a real .env - lives in the repo,
+    and so two tests can never accidentally share a signing key.
+    """
+    values: dict[str, Any] = {
+        "environment": "test",
+        "database_url": UNUSED_DB_URL,
+        "secret_key": secrets.token_urlsafe(48),
+    }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]
 
