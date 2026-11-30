@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.core.security import TokenConfig, decode_access_token
 from app.db.session import get_db
 from app.models.user import User
-from app.services.auth_service import get_active_user
+from app.services.auth_service import SubjectNotServable, get_active_user
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +95,17 @@ def get_current_user(
         raise _unauthenticated() from None
 
     user = get_active_user(db, claims.subject)
-    if user is None:
-        # Deleted or deactivated after the token was signed. See get_active_user() for why the
-        # database is consulted on every request instead of trusting the token's claims.
+    if isinstance(user, SubjectNotServable):
+        # Deleted or deactivated after the token was signed, and the log says WHICH (decision
+        # D6). The response below is byte-identical either way - the caller learns nothing -
+        # but the two mean different things to us: a deleted subject can be a deletion racing
+        # a request in flight or a replay of a long-dead account, while a deactivated one is
+        # routine for a minute after an admin switches somebody off and interesting only if it
+        # keeps happening. See get_active_user() for why the database is consulted on every
+        # request rather than trusting the token's claims.
         logger.warning(
-            "token_subject_not_servable", extra={"user_id": str(claims.subject)}
+            "token_subject_not_servable",
+            extra={"user_id": str(claims.subject), "reason": user.value},
         )
         raise _unauthenticated() from None
 

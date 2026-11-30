@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from enum import StrEnum
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -171,8 +172,29 @@ def authenticate_user(db: Session, payload: LoginRequest) -> User:
     return user
 
 
-def get_active_user(db: Session, user_id: uuid.UUID) -> User | None:
-    """Load a user for an authenticated request, or None if they may no longer be served.
+class SubjectNotServable(StrEnum):
+    """Why a token's subject cannot be served. Returned instead of a bare ``None``.
+
+    The client must not be able to tell these apart - both produce the identical 401 - but
+    **we** need to, and an enum rather than a boolean is what stops the two from being
+    conflated again by a future caller writing ``if user is None``. The values double as the
+    log's ``reason`` field, so adding a case here cannot silently log nothing.
+    """
+
+    DELETED = "subject_deleted"
+    DEACTIVATED = "subject_deactivated"
+
+
+def get_active_user(db: Session, user_id: uuid.UUID) -> User | SubjectNotServable:
+    """Load a user for an authenticated request, or say why they may no longer be served.
+
+    The return type is deliberately not ``User | None``. Operationally, "this token names an
+    account that no longer exists" and "this token names an account somebody switched off" are
+    different events: the first can mean a deletion raced a request in flight, or that someone
+    is replaying a token from a long-deleted account; the second is routine the minute after an
+    admin deactivates somebody, and *sustained* only if a client is hammering a suspended
+    account. Collapsing them into one log line throws that away. The HTTP response stays
+    byte-identical either way (decision D6): the response is for the caller, the log is for us.
 
     Why this reads the database on **every** request instead of trusting the token's claims.
     A signed token proves only what was true when it was signed. Everything that can change
@@ -192,6 +214,8 @@ def get_active_user(db: Session, user_id: uuid.UUID) -> User | None:
     cannot be out of date.
     """
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
-        return None
+    if user is None:
+        return SubjectNotServable.DELETED
+    if not user.is_active:
+        return SubjectNotServable.DEACTIVATED
     return user

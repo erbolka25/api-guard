@@ -788,3 +788,59 @@ def test_a_rejected_token_logs_only_its_error_type(
     # The type is the operationally useful part: it distinguishes a routine expiry from
     # somebody forging signatures.
     assert events[0]["error_type"] == "InvalidSignatureError"
+
+
+def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_identically(
+    app: FastAPI, db_session: Session, captured_logs: io.StringIO
+) -> None:
+    """Decision D6: the response is for the caller, the log is for us.
+
+    Both cases are a token naming a subject we will not serve, and the caller must not be able
+    to tell which - so the two responses are compared byte-for-byte, with a shared
+    X-Request-ID holding constant the one field designed to differ. The internal log, by
+    contrast, must distinguish them: a deleted subject can mean a deletion raced a request in
+    flight or that somebody is replaying a token from a long-dead account, while a deactivated
+    subject is routine for a minute after an admin switches someone off and interesting only
+    if it keeps happening. One log line for both throws that away.
+    """
+    shared = {"X-Request-ID": "identical-request-id"}
+
+    with TestClient(app) as client:
+        deactivated = client.post(
+            REGISTER_PATH, json={"email": "deactivated@example.com", "password": PASSWORD}
+        )
+        assert deactivated.status_code == 201
+        deactivated_token = _token_of(client, "deactivated@example.com")
+        row = db_session.scalar(select(User).where(User.email == "deactivated@example.com"))
+        assert row is not None
+        row.is_active = False
+        db_session.commit()
+        deactivated_response = client.get(
+            ME_PATH, headers={**_auth(deactivated_token), **shared}
+        )
+
+        deleted = client.post(
+            REGISTER_PATH, json={"email": "deleted@example.com", "password": PASSWORD}
+        )
+        assert deleted.status_code == 201
+        deleted_token = _token_of(client, "deleted@example.com")
+        gone = db_session.scalar(select(User).where(User.email == "deleted@example.com"))
+        assert gone is not None
+        deleted_id = str(gone.id)
+        db_session.delete(gone)
+        db_session.commit()
+        deleted_response = client.get(ME_PATH, headers={**_auth(deleted_token), **shared})
+
+    assert deactivated_response.status_code == deleted_response.status_code == 401
+    # Indistinguishable to the client: body AND headers.
+    assert deactivated_response.content == deleted_response.content
+    assert dict(deactivated_response.headers) == dict(deleted_response.headers)
+
+    # Distinguishable to us.
+    events = [
+        e for e in _events(captured_logs) if e.get("msg") == "token_subject_not_servable"
+    ]
+    reasons = {e["reason"]: e["user_id"] for e in events}
+    assert reasons.keys() == {"subject_deactivated", "subject_deleted"}
+    assert reasons["subject_deleted"] == deleted_id
+    assert str(row.id) == reasons["subject_deactivated"]
