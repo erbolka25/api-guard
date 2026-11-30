@@ -59,6 +59,11 @@ project** for a CS student: explain the security reasoning behind decisions, not
 
 - **Small conventional commits** (`feat:`, `fix:`, `docs:`, `test:`, `build:`, `chore:`), one
   logical change each. Branch `main`.
+- **Commit after each logical step (model, service, route, tests, docs) — never leave a phase
+  only in the working tree.** A session can end at any moment (usage limit, crash, closed
+  terminal), and uncommitted work has no history, no diff to review and nothing to roll back to;
+  the next session has to re-read and re-verify all of it before it can trust any of it. Commit
+  as each piece becomes coherent, not once at the end.
 - **Update `docs/DEVELOPMENT_LOG.md` at the end of each session** with *real* results: the actual
   command output, decisions with their reasoning, problems found and how they were fixed, and
   the next task. Newest entry at the top, dated.
