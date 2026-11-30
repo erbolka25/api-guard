@@ -1,0 +1,81 @@
+# CLAUDE.md — API Guard
+
+## Project purpose
+
+A secure-by-design FastAPI reference API (multi-tenant Notes) that resists the OWASP API
+Security Top 10, with tests that prove each control works. Later phases add a small, bounded,
+**localhost-only** security-testing CLI that checks that API. This is a **defensive learning
+project** for a CS student: explain the security reasoning behind decisions, not just the code.
+
+## Hard rules
+
+**Scope of testing**
+- Testing targets are **`localhost` / `127.0.0.1` / `::1` or the isolated Docker lab only**.
+  Never scan, probe or send traffic to an external host — not even to "verify" something.
+- Never add brute-force, password spraying, wordlist/credential stuffing, DoS or load-flooding,
+  WAF/IDS evasion, persistence, or data-exfiltration features. These stay permanently out of
+  scope. We *defend* against them; we do not build them. The CLI gets a hard target allow-list
+  and a fixed request budget.
+
+**Honesty**
+- Never claim the app is "secure" or "fully secure". The only true statement is: *the specific
+  checks we ran did not find the specific issues they look for.*
+- Never invent, infer or extrapolate a finding. Every finding needs evidence (a real
+  request/response excerpt) and must be reproducible.
+- **Never mark a test, check or DoD item as passed without running it and showing the real
+  output.** Paste the actual summary line. An environment failure is a failure, not a pass.
+  "Not run" is an acceptable status; a fake pass is not.
+- Reports must state what was checked **and what was not checked**.
+
+**Code**
+- No secrets in source, logs, test output, reports or commit messages. Use `SecretStr` for
+  secret-bearing values so they can't leak through a printed repr or a pytest fixture dump.
+  If a secret does get printed anywhere, rotate it and say so.
+- No raw SQL string concatenation or f-string SQL. SQLAlchemy `select()` / bound parameters
+  only (Ruff `S608` is enabled to catch this).
+- No custom crypto. Use vetted libraries only (Argon2id for passwords, a maintained JWT library
+  with a pinned algorithm).
+
+**Before acting**
+- Ask before destructive actions: `docker compose down -v`, dropping databases or volumes,
+  `git reset --hard`, force-push, deleting files, rewriting history.
+- Ask before installing anything not already in `pyproject.toml`, and before changing a pin.
+  New dependencies get a provenance check first (who publishes it, PyPI attestation, repo).
+
+## Decisions already made (do not re-litigate)
+
+| # | Decision |
+|---|---|
+| Python | 3.13, venv at `.venv`. **Call `.venv\Scripts\python.exe` (and `alembic.exe`, `ruff.exe`) directly.** Do not use `Activate.ps1` and do not change the PowerShell execution policy. |
+| Database | PostgreSQL via Docker Compose, `postgres:18-alpine`, published on **`127.0.0.1` only** (never `0.0.0.0`). Volume mounted at `/var/lib/postgresql` because PG 18+ images store data under `/var/lib/postgresql/<major>/docker`. |
+| Test DB | A **separate** database (`*_test`), created by `docker/postgres/init/01-create-test-db.sh` on first volume creation. Integration tests refuse to run unless `TEST_DATABASE_URL` names a DB ending in `_test` that differs from the dev DB. |
+| D1 | Roles `owner` / `admin` / `member` are **workspace-scoped only**, stored on the Membership row. `admin` in workspace A has no privileges in workspace B. |
+| D2 | `User.is_platform_admin` is a DB column defaulting to `false`. It is **never settable via any API request** (it appears in no input schema; input schemas use `extra="forbid"`, so sending it → 422). It is set **only** by a local management script, which writes an audit event. It guards `/api/v1/admin/*` only and never bypasses workspace authorization. |
+| Standards | OWASP API Security Top 10 (2023) + **ASVS 5.0** numbering (not 4.0.3 — a crosswalk is in `docs/OWASP_MAPPING.md`). |
+| Test client | **`httpx2`** (dev/test extra only), preferred by Starlette's TestClient. Provenance checked. The CLI's HTTP client is a **separate decision, deferred to Phase 6**. |
+| Dependencies | Exact pins in `pyproject.toml` (intent) + `requirements.lock` from `pip freeze` (reproducible install). **Hash pinning (`--require-hashes`) is deferred to Phase 7.** |
+
+## Workflow
+
+- **Small conventional commits** (`feat:`, `fix:`, `docs:`, `test:`, `build:`, `chore:`), one
+  logical change each. Branch `main`.
+- **Update `docs/DEVELOPMENT_LOG.md` at the end of each session** with *real* results: the actual
+  command output, decisions with their reasoning, problems found and how they were fixed, and
+  the next task. Newest entry at the top, dated.
+- Keep `docs/ROADMAP.md` DoD checkboxes honest. A phase is done when the DoD holds, not when
+  the code "works".
+- End each task with a **structured report**: what was run, real output, what passed, what
+  failed, what was not run, open questions, next task.
+- Teach as you go: for each security control, state the threat it addresses and its trade-off,
+  so it can be defended in an interview.
+
+## Useful commands
+
+```powershell
+.venv\Scripts\python.exe -m pytest -m "not integration"   # unit only, no Docker
+.venv\Scripts\python.exe -m pytest -v                     # everything (needs Docker up)
+.venv\Scripts\ruff.exe check .
+.venv\Scripts\alembic.exe upgrade head                    # dev DB
+.venv\Scripts\alembic.exe -x db=test upgrade head         # test DB
+docker compose up -d; docker compose ps
+```
