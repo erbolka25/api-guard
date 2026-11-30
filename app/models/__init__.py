@@ -5,6 +5,7 @@ reads it. A model that is never imported is invisible to autogenerate, which sil
 produces an empty migration.
 """
 
+from app.models.token import RefreshToken, RevokedAccessToken
 from app.models.user import User
 
-__all__ = ["User"]
+__all__ = ["RefreshToken", "RevokedAccessToken", "User"]

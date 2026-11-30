@@ -23,6 +23,7 @@ Parameters are **configurable** (``ARGON2_TIME_COST`` / ``ARGON2_MEMORY_KIB`` /
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -465,3 +466,79 @@ def dummy_password_hash() -> str:
 
 
 _rebuild_dummy_hash()
+
+
+# ======================================================== opaque refresh tokens (phase 2c)
+# A refresh token here is NOT a JWT. It is 32 bytes from the OS CSPRNG, handed to the client
+# once, and stored only as a SHA-256 digest.
+#
+# Why opaque rather than a signed JWT
+# -----------------------------------
+# The entire purpose of a refresh token is that it is the half of the pair we CAN take back.
+# A JWT validates itself, which is its selling point - and the moment we need revocation, we
+# have to consult the database on every use anyway, at which point the JWT's advantage is gone
+# and we are still paying for it:
+#   - a JWT payload is base64, not encryption. A thief who finds one in a log learns the user
+#     id, the issue time, the expiry and whatever else we put in it. An opaque token is 43
+#     characters of noise: it says nothing about whose it is or what it opens.
+#   - a JWT has an `alg` header, so it has an algorithm-confusion and an `alg: none` story.
+#     A random string has no parser to attack and no claim-validation logic to get wrong.
+#   - rotation and family tracking need server-side rows regardless (`family_id`,
+#     `replaced_by_id`), so there is no statelessness left to preserve.
+#
+# Why SHA-256 is correct here, and why it would be WRONG for a password
+# ---------------------------------------------------------------------
+# This looks inconsistent next to Argon2id two hundred lines above, and it is worth being
+# precise about why it is not.
+#
+# Argon2's slowness exists to compensate for LOW ENTROPY. A human-chosen password carries
+# maybe 20-40 bits of real entropy, so an attacker holding the hash can enumerate the
+# *plausible* space - wordlists, mutations, previous breaches. Making each attempt cost ~24 ms
+# and 19 MiB multiplies the cost of that enumeration by a factor that makes it uneconomic.
+# The slowness is not protecting the hash function; it is protecting a weak secret.
+#
+# A refresh token has no weak secret to protect. `secrets.token_urlsafe(32)` is 32 bytes from
+# the operating system's CSPRNG: 2^256 equally likely values, no structure, no human pattern,
+# nothing to guess *at*. There is no plausible subspace to enumerate, so brute force is
+# infeasible whether each attempt costs 24 ms or 24 nanoseconds. Argon2 would multiply a cost
+# that is already infinite and buy exactly nothing.
+#
+# What it WOULD cost is concrete, which is what makes this a decision rather than a shortcut:
+#   1. Every refresh request would pay ~24 ms of CPU and 19 MiB of RAM, on the endpoint a
+#      client calls automatically and repeatedly - so the "stronger" choice is also a
+#      self-inflicted denial-of-service lever (T4.2).
+#   2. Argon2 salts every hash with fresh randomness, by design. That makes the digest
+#      NON-DETERMINISTIC, so `WHERE token_hash = :hash` cannot work: looking a token up would
+#      mean loading every unexpired row and running a 24 ms verify against each one. A lookup
+#      that scales with the number of live sessions, performed on an unauthenticated endpoint,
+#      is a worse security property than the one we would be buying.
+# A deterministic digest is a *requirement* of the lookup, not a convenience.
+#
+# Why hash at all, then? Preimage resistance, for one specific threat: a database leak - a
+# backup, a read-only SQL injection, an over-broad analytics grant, a curious DBA - must not
+# yield usable credentials. SHA-256 gives us exactly that and nothing we do not need.
+#
+# No pepper/HMAC key either, deliberately. A keyed digest would defend against precomputation,
+# and there is no precomputation to defend against: rainbow tables exist for passwords because
+# the input space is small. Nobody has a table of 2^256 random strings. Adding a key would add
+# a second secret to manage, rotate and lose, for no threat we face.
+REFRESH_TOKEN_BYTES = 32  # 256 bits of CSPRNG output
+# 64 hex characters. Fixed-width, so the column can be CHAR-like and a malformed value is
+# obvious; and a digest, so this column never holds anything a client could replay.
+REFRESH_TOKEN_HASH_LENGTH = 64
+
+
+def generate_refresh_token() -> tuple[str, str]:
+    """Return ``(plaintext, sha256_hex)``. The plaintext is shown to the client exactly once.
+
+    Returned as a pair so that no caller is tempted to keep the plaintext around in order to
+    derive the hash later: the only code that ever sees the plaintext is the response
+    serialiser, and the only thing that reaches the database is the digest.
+    """
+    plaintext = secrets.token_urlsafe(REFRESH_TOKEN_BYTES)
+    return plaintext, hash_refresh_token(plaintext)
+
+
+def hash_refresh_token(token: str) -> str:
+    """SHA-256 of the token, hex-encoded. Deterministic, so it can be looked up by index."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
