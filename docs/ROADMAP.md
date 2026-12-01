@@ -407,6 +407,14 @@ demonstrated rather than assumed.
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
 - Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
 - Mass-assignment tests: forbidden fields → 422
+- **The first destructive action — workspace deletion or a member role change, whichever lands
+  first — requires `auth_time` freshness through the existing 2c-4 gate.** Reuse it; do not build
+  a second mechanism. Concretely: depend on `require_fresh_authentication`, read `auth_time` from
+  the family row, and answer a stale caller with the same RFC 9470 401 challenge. A second
+  freshness mechanism would mean two definitions of "recently authenticated" that are free to
+  drift, and the one nobody is thinking about is the one that stamps a new `auth_time` on
+  rotation — the silent failure 2c-4 is built to prevent. The window may differ per action (the
+  setting is a number, not a mechanism); the source of truth may not.
 
 ## Phase 4 — Security controls ⚪
 

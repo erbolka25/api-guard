@@ -764,9 +764,10 @@ fresh until the window passes, which is the residual below.
 - **It is still pull-only.** Nothing notifies the owner, so the time to discovery is bounded by
   their curiosity.
 
-**Revisit when:** a re-authentication requirement is needed on a destructive action (Phase 3's
-workspace deletion is the obvious candidate), at which point the same `auth_time` already exists
-and gating that action is nearly free.
+**Revisit when:** a re-authentication requirement is needed on a destructive action. That is no
+longer a maybe: **Phase 3's DoD requires its first destructive action** (workspace deletion or a
+member role change) to gate on this same `auth_time`, through the same dependency, rather than
+growing a second notion of "recently authenticated" that is free to drift from this one.
 
 ### Step-up authentication freshness — the Phase 2c-4 design (decided and built 2026-12-01)
 
