@@ -64,7 +64,43 @@ Notes:
 
 - The test database is created by `docker/postgres/init/01-create-test-db.sh` **only when the volume is first created**. If you change `POSTGRES_TEST_DB` later, recreate the volume with `docker compose down -v`. That **deletes all dev data**.
 - Integration tests refuse to run unless `TEST_DATABASE_URL` points to a database whose name ends in `_test` and differs from the dev database.
-- `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, or `CORS_ORIGINS` containing `*`.
+- `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, `CORS_ORIGINS` containing `*`, or `RATE_LIMIT_ENABLED=false`. It also refuses, in **every** environment, if a `TRUSTED_PROXIES` entry is not a valid IP address.
+- The auth routes are rate limited per source address, and `/auth/login` additionally per email address (failed attempts only). `X-Forwarded-For` is **ignored** unless the direct peer is listed in `TRUSTED_PROXIES`, which is empty by default — so behind a reverse proxy you must set it, or every request will be attributed to the proxy and all your users will share one bucket. The limiter's state is **per process**, so the MVP runs with a single uvicorn worker (accepted risk R4).
+
+
+## Scheduled maintenance: expired token cleanup
+
+`refresh_tokens` and `revoked_access_tokens` accumulate rows that can no longer affect any
+decision, and the second of the two is read on **every authenticated request**. One command
+removes them:
+
+```powershell
+.venv\Scripts\python.exe -m app.scripts.purge_tokens
+# purge_tokens: OK refresh_tokens_deleted=0 revoked_access_tokens_deleted=0
+```
+
+It prints two counts and exits `0`, or prints the exception **type** and exits `1`. No token,
+digest or row content is ever printed: cron mails its output and schedulers ship it to log
+aggregators, both of which have weaker access control than the database the rows came from.
+
+**Nothing runs it for you.** Scheduling belongs to the deployment environment, not to this
+repository — an in-process timer would start once per uvicorn worker, so "hourly" would
+silently become N overlapping purges per hour, and it would stop without telling anyone the
+moment the web process restart-looped (reasoning in [THREAT_MODEL.md](docs/THREAT_MODEL.md),
+accepted risk R3). Add the line yourself:
+
+```cron
+# Hourly, on the box that already has the venv and the .env. Output to a log the
+# database's own operators can read, since a cleanup that fails silently is the
+# same as no cleanup at all.
+17 * * * * cd /srv/api-guard && .venv/bin/python -m app.scripts.purge_tokens >> /var/log/api-guard/purge.log 2>&1
+```
+
+On Windows, the equivalent is a Scheduled Task running the same command. Minute 17 rather than
+0 for the usual reason: everything in the world runs at the top of the hour.
+
+**R3 remains an accepted risk, not a closed one.** A deployment that never adds this line still
+grows both tables forever, and nothing inside the application can detect that.
 
 ## Docs
 
