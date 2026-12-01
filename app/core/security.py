@@ -251,7 +251,7 @@ ACCESS_TOKEN_TYPE = "access"  # noqa: S105
 # it: PyJWT validates `exp` if it is there and ignores its absence otherwise, so a token with
 # no `exp` at all would be a token that never expires. Listing them makes absence an error.
 # "type" is not a registered JWT claim, but PyJWT's `require` works on any claim name.
-REQUIRED_CLAIMS = ("exp", "iat", "sub", "jti", "iss", "aud", "type")
+REQUIRED_CLAIMS = ("exp", "iat", "sub", "jti", "iss", "aud", "type", "fid")
 
 
 @dataclass(frozen=True)
@@ -287,6 +287,10 @@ class AccessTokenClaims:
     jti: str
     issued_at: datetime
     expires_at: datetime
+    # The refresh-token family this access token was minted from. Present on every token as of
+    # 2c-3, which is what lets revocation reach an access token at all: see the `fid` note in
+    # create_access_token and the family check in app/api/deps.py.
+    family_id: uuid.UUID
 
 
 class TokenError(InvalidTokenError):
@@ -300,7 +304,10 @@ class TokenError(InvalidTokenError):
 
 
 def create_access_token(
-    config: TokenConfig, subject: uuid.UUID, now: datetime | None = None
+    config: TokenConfig,
+    subject: uuid.UUID,
+    family_id: uuid.UUID,
+    now: datetime | None = None,
 ) -> tuple[str, int]:
     """Return ``(encoded_token, expires_in_seconds)`` for this user.
 
@@ -327,6 +334,25 @@ def create_access_token(
       this claim shape. Without a type claim, a long-lived refresh token would be accepted as
       an access token, which quietly cancels the short access-token lifetime that is the entire
       reason for having a pair.
+    - ``fid`` - the refresh-token **family** this token was minted from (added in 2c-3). This
+      is the claim that makes an access token revocable by something other than an explicit
+      deny-list entry, and it exists because of a design error recorded in
+      ``docs/THREAT_MODEL.md``: without it, revoking a family stops the holder MINTING new
+      access tokens and leaves the one they already hold working for the rest of its lifetime.
+      Reuse detection therefore ended a thief's ability to *renew* access and not their access.
+      With ``fid``, ``get_current_user`` can ask "is this token's family still alive?" on every
+      request, so reuse detection, logout and a deactivated subject all take effect
+      immediately.
+
+      It is a UUID the server generated and never a client input, and it is **not** a secret -
+      it travels in plaintext in every token, like ``iss`` and ``aud``. Knowing a family id
+      grants nothing: there is no endpoint that takes one, and revocation is keyed on the
+      database row, not on the claim.
+
+    ``family_id`` is a required parameter with no default, deliberately. A default would let a
+    caller mint a token with no family - or worse, with a placeholder family that is never
+    revoked - which is precisely the hole this claim exists to close, reintroduced by
+    convenience.
     """
     issued_at = now or datetime.now(tz=UTC)
     expires_in = config.access_token_expire_minutes * 60
@@ -339,6 +365,7 @@ def create_access_token(
         "iss": config.issuer,
         "aud": config.audience,
         "type": ACCESS_TOKEN_TYPE,
+        "fid": str(family_id),
     }
     token = jwt.encode(
         payload,
@@ -423,12 +450,21 @@ def decode_access_token(config: TokenConfig, token: str) -> AccessTokenClaims:
         subject = uuid.UUID(payload["sub"])
     except (ValueError, TypeError, AttributeError) as exc:
         raise TokenError("token subject is not a UUID") from exc
+    try:
+        family_id = uuid.UUID(payload["fid"])
+    except (ValueError, TypeError, AttributeError) as exc:
+        # Same treatment as `sub`, and for the same reason: this value is about to be used in a
+        # database predicate, so a non-UUID has to be a token rejection here rather than an
+        # exception somewhere in the query layer - where it would surface as a 500, which is
+        # both an availability bug and an oracle.
+        raise TokenError("token family id is not a UUID") from exc
 
     return AccessTokenClaims(
         subject=subject,
         jti=payload["jti"],
         issued_at=datetime.fromtimestamp(payload["iat"], tz=UTC),
         expires_at=datetime.fromtimestamp(payload["exp"], tz=UTC),
+        family_id=family_id,
     )
 
 

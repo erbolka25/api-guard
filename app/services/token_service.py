@@ -152,7 +152,10 @@ def _issue_pair_with_row(
     # transaction stays open for the caller to finish.
     db.flush()
 
-    access_token, expires_in = create_access_token(config, user.id, now=now)
+    # row.family_id, not a fresh uuid: the access token must name the family it was
+    # actually minted from, or the revocation check in app/api/deps.py would be asking
+    # about a family nothing ever revokes.
+    access_token, expires_in = create_access_token(config, user.id, row.family_id, now=now)
     return (
         IssuedTokens(access_token=access_token, refresh_token=plaintext, expires_in=expires_in),
         row,
@@ -378,6 +381,54 @@ def revoke_access_token(db: Session, claims: AccessTokenClaims) -> None:
         .values(jti=claims.jti, expires_at=claims.expires_at)
         .on_conflict_do_nothing(index_elements=["jti"])
     )
+
+
+def is_token_family_revoked(db: Session, family_id: uuid.UUID) -> bool:
+    """True if this refresh family has no live token left, i.e. the session is over.
+
+    What "revoked" means here, exactly
+    ----------------------------------
+    A family is alive while **some** row in it has ``revoked_at IS NULL``. During normal use
+    that is always true: rotation revokes the presented token and inserts its replacement in
+    the same transaction, so the family always has exactly one live row. It becomes false only
+    when something revoked the whole family at once - reuse detection, a logout, or a subject
+    that stopped being servable - because :func:`revoke_family` sets ``revoked_at`` on every
+    remaining row.
+
+    So this single predicate covers all three, and it covers them without any new state: the
+    `refresh_tokens` table already recorded the fact. Nothing had to be written to make access
+    tokens revocable; what was missing was a way to *ask*, which is the ``fid`` claim.
+
+    The cost, and why we pay it
+    ---------------------------
+    **One extra indexed lookup on every authenticated request.** ``family_id`` is already
+    indexed, and the query selects a constant with ``LIMIT 1``, so it is an index probe that
+    stops at the first live row rather than a count. It joins two reads the request already
+    does - the ``jti`` deny-list and the user row - on a connection that is already open, so it
+    is a third probe and not a third round trip to a new server.
+
+    We pay it because the alternative is the 15-minute window described in
+    ``docs/THREAT_MODEL.md``: reuse detection fires, the family dies, and the thief's access
+    token keeps opening every endpoint until it expires on its own. A revocation mechanism that
+    takes effect in 15 minutes is not revocation; it is a shorter expiry with extra steps. The
+    same reasoning already justified consulting the database for the user on every request
+    (``get_active_user``) rather than trusting the token's claims, and this is the same trade
+    one table over.
+
+    **Why not a join** with the user lookup, which would make it one query instead of two:
+    because they answer independent questions and fail for different reasons, and the log has
+    to say which. Merged, a single "not authorised" outcome would cover a deleted user, a
+    deactivated user and a dead session - and distinguishing those is exactly what decision D6
+    is about. One index probe is a cheap price for keeping three causes distinguishable in the
+    log. If profiling ever says otherwise, the right move is a single query with three labelled
+    ``EXISTS`` columns, not a join that loses the labels.
+    """
+    live = db.scalar(
+        select(RefreshToken.id)
+        .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
+        .limit(1)
+    )
+    return live is None
 
 
 def is_access_token_revoked(db: Session, jti: str) -> bool:

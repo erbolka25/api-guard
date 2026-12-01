@@ -34,6 +34,9 @@ from app.core.security import (
 ISSUER = "api-guard"
 AUDIENCE = "api-guard-api"
 EXPIRE_MINUTES = 15
+# A stand-in refresh-family id. Fixed rather than random so a failure message names the
+# same value every run; the `fid` claim is server-generated and is not a secret.
+FAMILY_ID = uuid.UUID("11111111-2222-3333-4444-555555555555")
 
 
 @pytest.fixture
@@ -96,6 +99,7 @@ def _mint(config: TokenConfig, **claim_overrides: object) -> str:
         "iss": ISSUER,
         "aud": AUDIENCE,
         "type": ACCESS_TOKEN_TYPE,
+        "fid": str(FAMILY_ID),
     }
     claims.update(claim_overrides)
     for key, value in list(claims.items()):
@@ -110,7 +114,7 @@ def _mint(config: TokenConfig, **claim_overrides: object) -> str:
 def test_a_minted_token_carries_every_claim_we_promised(
     config: TokenConfig, user_id: uuid.UUID
 ) -> None:
-    token, expires_in = create_access_token(config, user_id)
+    token, expires_in = create_access_token(config, user_id, FAMILY_ID)
 
     claims = _claims_of(token)
     # Exact set, not a subset: an extra claim is a leak (anything in a JWT payload is readable
@@ -121,6 +125,7 @@ def test_a_minted_token_carries_every_claim_we_promised(
     assert claims["iss"] == ISSUER
     assert claims["aud"] == AUDIENCE
     assert claims["type"] == ACCESS_TOKEN_TYPE
+    assert claims["fid"] == str(FAMILY_ID)
     assert claims["exp"] - claims["iat"] == EXPIRE_MINUTES * 60
     assert expires_in == EXPIRE_MINUTES * 60
     # The header must pin the algorithm we signed with, and nothing else interesting.
@@ -136,7 +141,7 @@ def test_the_payload_contains_nothing_but_those_claims(
     test is what stops a future "just put the email in the token, it saves a lookup" change
     from passing silently.
     """
-    claims = _claims_of(create_access_token(config, user_id)[0])
+    claims = _claims_of(create_access_token(config, user_id, FAMILY_ID)[0])
     for leaky in ("email", "password", "password_hash", "is_platform_admin", "is_active"):
         assert leaky not in claims
 
@@ -144,13 +149,13 @@ def test_the_payload_contains_nothing_but_those_claims(
 def test_jti_is_unique_per_token(config: TokenConfig, user_id: uuid.UUID) -> None:
     """Revocation in 2c denies individual tokens by jti, so a shared jti would revoke a user's
     other sessions as collateral - or fail to revoke the one that matters."""
-    first = _claims_of(create_access_token(config, user_id)[0])["jti"]
-    second = _claims_of(create_access_token(config, user_id)[0])["jti"]
+    first = _claims_of(create_access_token(config, user_id, FAMILY_ID)[0])["jti"]
+    second = _claims_of(create_access_token(config, user_id, FAMILY_ID)[0])["jti"]
     assert first != second
 
 
 def test_a_minted_token_round_trips(config: TokenConfig, user_id: uuid.UUID) -> None:
-    token, _ = create_access_token(config, user_id)
+    token, _ = create_access_token(config, user_id, FAMILY_ID)
     claims = decode_access_token(config, token)
 
     assert isinstance(claims, AccessTokenClaims)
@@ -160,7 +165,7 @@ def test_a_minted_token_round_trips(config: TokenConfig, user_id: uuid.UUID) -> 
 
 def test_expiry_honours_the_configured_lifetime(secret: SecretStr, user_id: uuid.UUID) -> None:
     config = TokenConfig(secret, ISSUER, AUDIENCE, access_token_expire_minutes=1)
-    token, expires_in = create_access_token(config, user_id)
+    token, expires_in = create_access_token(config, user_id, FAMILY_ID)
 
     assert expires_in == 60
     claims = _claims_of(token)
@@ -212,7 +217,7 @@ def test_a_token_signed_with_a_different_secret_is_rejected(
     that far."""
     other_key = SecretStr("a-completely-different-signing-key-of-sufficient-length")
     foreign = TokenConfig(other_key, ISSUER, AUDIENCE, EXPIRE_MINUTES)
-    token, _ = create_access_token(foreign, user_id)
+    token, _ = create_access_token(foreign, user_id, FAMILY_ID)
 
     # Same issuer, same audience, same type, unexpired: only the key differs.
     assert _claims_of(token)["iss"] == ISSUER
@@ -230,7 +235,7 @@ def test_a_tampered_payload_with_the_original_signature_is_rejected(
     old signature must fail. This is also the test that proves the signature is checked over
     the *payload* and not merely present and well-formed.
     """
-    token, _ = create_access_token(config, user_id)
+    token, _ = create_access_token(config, user_id, FAMILY_ID)
     header, payload, signature = _segments(token)
 
     claims = json.loads(_b64url_decode(payload))

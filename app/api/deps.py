@@ -22,7 +22,7 @@ from app.core.security import AccessTokenClaims, TokenConfig, decode_access_toke
 from app.db.session import get_db
 from app.models.user import User
 from app.services.auth_service import SubjectNotServable, get_active_user
-from app.services.token_service import is_access_token_revoked
+from app.services.token_service import is_access_token_revoked, is_token_family_revoked
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,41 @@ def get_current_caller(
         logger.warning(
             "token_subject_not_servable",
             extra={"user_id": str(claims.subject), "reason": user.value},
+        )
+        raise _unauthenticated() from None
+
+    # Deliberately AFTER get_active_user, and the ordering is about the LOG, not about speed.
+    #
+    # Placed before it, a deleted user's token is refused here - because deleting a user
+    # cascades away their refresh rows, so the family has no live row - and the log says
+    # "token_family_revoked" instead of "token_subject_not_servable / deleted". That collapses
+    # two of the six reasons decision D6 requires the log to distinguish, and it was caught by
+    # the D6 test rather than by review. Both checks are index probes and every outcome is the
+    # same 401, so nothing but log fidelity depends on which runs first - and log fidelity is
+    # the whole point of D6.
+    if is_token_family_revoked(db, claims.family_id):
+        # The session this token belongs to is over: reuse detection killed the family, or the
+        # user logged out, or the subject stopped being servable while the family was alive.
+        #
+        # This check is what makes those events take effect NOW rather than within the access
+        # token's remaining lifetime. Before the `fid` claim existed, revoking a family stopped
+        # the holder minting new access tokens and left the one they already held working for
+        # up to 15 minutes - so reuse detection ended a thief's ability to RENEW access, not
+        # their access. The full write-up of that error is in docs/THREAT_MODEL.md.
+        #
+        # Note it also covers logout without the deny-list: a logged-out access token now fails
+        # twice, once on its jti and once on its family. Two independent mechanisms, kept
+        # because the deny-list is the one that still works if a family is purged by cleanup,
+        # and this one is the one that still works if the deny-list row is missing.
+        logger.warning(
+            "token_family_revoked",
+            extra={
+                "user_id": str(claims.subject),
+                # Not a secret - it travels in plaintext in the token itself - and it is the
+                # handle an investigation needs to join this refusal to the rotation chain and
+                # to the audit event that killed the family.
+                "family_id": str(claims.family_id),
+            },
         )
         raise _unauthenticated() from None
 
