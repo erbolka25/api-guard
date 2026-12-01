@@ -30,6 +30,10 @@ LOGIN_PATH = "/api/v1/auth/login"
 REFRESH_PATH = "/api/v1/auth/refresh"
 LOGOUT_PATH = "/api/v1/auth/logout"
 ME_PATH = "/api/v1/users/me"
+# Shared rather than defined in each test module that calls it: two files now assert on this
+# endpoint's contract (its rows, and its freshness gate), and a path defined twice is a path
+# only one of them updates.
+EVENTS_PATH = "/api/v1/users/me/security-events"
 
 # example.com, not example.test: email-validator rejects the RFC 6761 special-use TLDs
 # (.test, .invalid, .localhost) outright, so they cannot be used as EmailStr fixtures.

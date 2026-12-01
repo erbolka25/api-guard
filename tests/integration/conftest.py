@@ -31,6 +31,7 @@ from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import Session
 
+from app.api.deps import get_now
 from app.core import security
 from app.core.config import Settings
 from app.core.logging import build_handler
@@ -38,7 +39,7 @@ from app.core.rate_limit import InMemoryRateLimiter
 from app.db.session import get_db
 from app.main import create_app
 from app.models.user import User
-from tests.clock import FakeClock
+from tests.clock import FakeClock, FakeNow
 from tests.conftest import make_settings
 from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTER_PATH
 from tests.integration.rate_limit_helpers import TEST_LIMITS
@@ -194,6 +195,52 @@ def register(client: TestClient, db_session: Session, email: str) -> User:
     row = db_session.scalar(select(User).where(User.email == email))
     assert row is not None
     return row
+
+
+# ------------------------------------------------------------------ freshness fixtures
+
+
+@dataclass(frozen=True)
+class ClockedApi:
+    """A TestClient whose idea of "now" is a value the test assigns."""
+
+    client: TestClient
+    clock: FakeNow
+    app: FastAPI
+
+
+@pytest.fixture
+def time_controlled(
+    app_factory: Callable[..., FastAPI],
+) -> Iterator[Callable[..., ClockedApi]]:
+    """Build an app whose ``get_now`` dependency is a clock the test owns.
+
+    Authentication freshness is measured in minutes, so the alternative is a suite that sleeps
+    for them - which would either take real minutes or force the window down to a value nobody
+    would deploy, and in that second case the thing under test stops being the thing that
+    ships. The same argument the rate limiter's clock already makes, one dependency over.
+
+    The substitution goes through ``dependency_overrides``, the seam this project already uses
+    for the database session, rather than a ``clock=`` parameter on ``create_app``: production
+    has exactly one correct clock, and a parameter that exists only to be overridden is the kind
+    of seam that eventually gets used for something else.
+
+    ``**overrides`` reaches ``Settings``, so a test can prove the *configured* window is the one
+    enforced rather than asserting against a constant it also wrote.
+    """
+    stack = ExitStack()
+
+    def build(**overrides: object) -> ClockedApi:
+        application = app_factory(**overrides)
+        clock = FakeNow()
+        application.dependency_overrides[get_now] = clock
+        client = stack.enter_context(TestClient(application))
+        return ClockedApi(client=client, clock=clock, app=application)
+
+    try:
+        yield build
+    finally:
+        stack.close()
 
 
 # ------------------------------------------------------------------ rate-limit fixtures

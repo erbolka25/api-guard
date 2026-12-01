@@ -31,6 +31,7 @@ from app.services.security_events_service import (
 from tests.integration.auth_helpers import (
     AUTH_FAILURE_DETAIL,
     EMAIL,
+    EVENTS_PATH,
     OTHER_EMAIL,
     PASSWORD,
     WRONG_PASSWORD,
@@ -42,8 +43,6 @@ from tests.integration.auth_helpers import (
 )
 
 pytestmark = pytest.mark.integration
-
-EVENTS_PATH = "/api/v1/users/me/security-events"
 
 # The production default is 5 failed logins per address per 15 minutes (2c-2), which is a good
 # limit and makes "generate a dozen events" impossible through the default client. The tests
