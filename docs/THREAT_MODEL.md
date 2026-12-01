@@ -400,6 +400,10 @@ free:
 **Chosen (Phase 2c-3): an append-only `audit_events` table and `GET /api/v1/users/me/security-events`,
 readable only after a *fresh password login*.**
 
+> **SUPERSEDED — see the CORRECTION below.** The paragraph that follows was wrong: it
+> overlooked the access token the thief already holds, which outlives reuse detection by up to
+> 15 minutes. It is kept because the way it was wrong is instructive.
+
 The design turns on who can read the channel, not on what it says. A thief in the T2.6 scenario
 holds **refresh tokens**. They do not hold the password — if they did, the refresh family would be
 redundant to them. So a channel gated on *recent proof of the password* is readable by the account
@@ -435,6 +439,72 @@ is deliberately broad enough to eat fields it was not aimed at (it already redac
 on**, and evidence whose retention is a logging configuration is not evidence. The table records
 what happened — event type, time, user, family id — and never a token, never a digest, never a
 password.
+
+### CORRECTION (2026-12-01, same day) — the freshness gate above did not hold
+
+The design recorded earlier today claimed that a thief cannot read the security-events page
+because the gate requires a *fresh password login* and the thief holds only refresh tokens.
+**That reasoning was wrong, and the error is worth keeping rather than editing away, because it
+was wrong about a mechanism this project had already documented twice.**
+
+**The flaw.** An access token is **self-contained**. It carries `sub`, `jti`, `exp`, `iat`,
+`iss`, `aud` and `type` — and *nothing that ties it to the refresh-token family it came from*.
+Reuse detection revokes the family: every `refresh_tokens` row for it gets a `revoked_at`. That
+stops the thief **minting new** access tokens. It does nothing to the access token they were
+handed by the rotation that triggered detection in the first place, which remains
+cryptographically valid, unexpired, and absent from the `jti` deny-list (only logout writes to
+that). So for up to `ACCESS_TOKEN_EXPIRE_MINUTES` — 15 by default — the thief still holds a
+working credential.
+
+**This also corrects a stronger claim in the Phase 2c-1 log**, which said that revoking the
+family "kills the attacker's `R2` as well". That is true of `R2` *the refresh token* and false
+of the access token minted beside it. Reuse detection did not end the thief's access; it ended
+their ability to **renew** it. The distinction was invisible because every test asked whether a
+*refresh* still worked.
+
+**Why the freshness gate did not save it.** Two ways past it, and the first is the plain one:
+
+1. A thief who stole the **login response** — both tokens arrive in the same JSON body, so a
+   leaked log, a crash dump or a compromised device yields both — holds an access token whose
+   family *was* produced by a genuine password verification. Under the recorded design,
+   `auth_time` is inherited unchanged through rotation, so that token is *fresh* by
+   construction. The gate would have admitted them.
+2. Even without that, the gate was about to be implemented as a claim on a token whose validity
+   nothing re-checked against server state. A gate that reads an attacker-held token's claim
+   and trusts it is the same mistake as trusting `sub` without verifying the signature, one
+   level up.
+
+**The fix, implemented in 2c-3:** every access token carries a `fid` claim naming its refresh
+family; `fid` is added to the required claims **and** to the independent presence check; and
+`get_current_user` refuses a token whose family has no live row left. Reuse detection, logout
+and a deactivated subject therefore kill the access token **immediately** rather than within 15
+minutes, and the access token stops being the one credential in this system that revocation
+could not reach without an explicit deny-list entry.
+
+**What the fix does NOT do, stated plainly because the first attempt at this overclaimed:**
+
+- **Before detection, the thief can read the page.** They hold a valid access token from a live
+  family, so they are indistinguishable from the owner. The `fid` check acts the moment
+  detection happens — not before it. The window is "from theft until the owner's next refresh",
+  which is exactly R2's window and is not shortened by anything here.
+- **A thief who stole the password reads everything regardless**, with or without any gate.
+- Tokens minted **before** this change carry no `fid` and are therefore refused. They expire
+  within 15 minutes anyway, so the effect is a short burst of 401s on deploy rather than a
+  migration problem — noted here so it is a known consequence and not a surprise.
+
+**The freshness gate itself is therefore not implemented in 2c-3**, and it is not merely
+dropped: the `fid` check closes the specific hole the gate was aimed at, and closes it against
+*server state* rather than against a claim the attacker is holding. What a freshness gate would
+*still* add is a second factor-in-time for reading one's own security history — useful against a
+thief operating inside the pre-detection window above. It is deferred, with the honest reason
+that it is a weaker control than the one that replaced it and its cost is a new claim whose
+inheritance rule is easy to get wrong.
+
+**The generalisable lesson, recorded because it is the point of writing designs down before
+building them:** the original reasoning asked "what does the attacker not have?" (the password)
+and stopped there. The question that would have caught it is **"what does the attacker still
+hold that we have not looked at?"** — and the answer was a credential this project had already
+described, in its own docstrings, as impossible to un-issue.
 
 ### R3 — Token cleanup is not scheduled (ACCEPTED, Phase 2c-1)
 
