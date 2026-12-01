@@ -140,10 +140,11 @@ retrofitted into it. Nothing else was renumbered.
 - [ ] **Open (R3):** cleanup is **not scheduled** — no scheduler exists in this project. Both
       tables grow with use. THREAT_MODEL R3.
 
-### Phase 2c-2 — Rate limiting on auth routes + token cleanup command ⚪
+### Phase 2c-2 — Rate limiting on auth routes + token cleanup command ✅ Done (2026-12-01)
 
-**Deliverable:** `app/core/rate_limit.py` (in-memory fixed-window limiter behind an interface a
-shared store can replace), per-IP and per-email limits on the three unauthenticated auth routes,
+**Deliverable:** `app/core/rate_limit.py` (in-memory **sliding-window** limiter behind an
+interface a shared store can replace — the choice was left open in the plan and is justified
+in the DoD below), per-IP and per-email limits on the three unauthenticated auth routes,
 a `TRUSTED_PROXIES` setting that decides whether `X-Forwarded-For` is believed at all, and
 `python -m app.scripts.purge_tokens` as the tool R3 was missing.
 
@@ -152,28 +153,54 @@ an append-only audit table and the endpoint that exposes it are a schema change 
 authorization design (freshness-gated reads), not a side effect of adding a limiter.
 
 **DoD:**
-- [ ] Limiter behind a small interface, so a Redis-backed implementation is a substitution rather
-      than a rewrite. **No new dependency.**
-- [ ] Clock **injected**, so no test sleeps to cross a window boundary
-- [ ] **Memory is bounded:** an attacker cycling through millions of distinct emails cannot grow
-      the limiter without limit. Capped, with expired entries evicted. Asserted by a test.
-- [ ] `/auth/login` limited per client IP (**all** attempts) **and** per normalised email
-      (**failed** attempts only)
-- [ ] `/auth/register` limited per client IP — bounds accepted risk **R1**
-- [ ] `/auth/refresh` limited per client IP
-- [ ] Over the limit → **429** with a `Retry-After` header and a generic body
-- [ ] The rate-limit check runs **before** the Argon2 verify, so a rejected request costs no
-      hashing work
-- [ ] **Throttling, not lockout:** no account is ever disabled by failed attempts
-- [ ] The 429 for a non-existent email is **byte-identical** to the 429 for a real one
-- [ ] `X-Forwarded-For` is ignored unless the direct peer is in `TRUSTED_PROXIES` (default empty).
-      Test: a client spoofing the header per request does **not** escape the per-IP limit
-- [ ] `python -m app.scripts.purge_tokens` prints counts only, exits 0/1, sample cron line in the
+- [x] Limiter behind a small interface (`RateLimiter`, three methods and one `Decision`), so a
+      Redis-backed implementation is a substitution rather than a rewrite. **No new dependency** —
+      `deque`, `threading.Lock`, `time.monotonic`.
+- [x] **Sliding** window, not fixed, and justified: a fixed window's boundary lets 2N attempts
+      through in two seconds, and the doubling happens exactly when somebody is trying.
+      `test_the_window_slides_rather_than_resetting_in_one_step` fails if it is swapped back.
+- [x] Clock **injected** — nothing in the 78 new tests sleeps
+- [x] **Memory is bounded** in both dimensions: one key holds at most `limit` timestamps however
+      long the flood lasts, and the key table is capped, sweeping expired entries before evicting
+      LRU. 50,000 distinct keys through a 100-entry cap stays at 100.
+- [x] `/auth/login` limited per client IP (**all** attempts) **and** per normalised email
+      (**failed** attempts only). `test_the_two_login_rules_fire_independently` asserts they trip
+      at *different* attempt counts, so one rule cannot be wearing both names.
+- [x] `/auth/register` limited per client IP — **bounds** accepted risk R1
+- [x] `/auth/refresh` limited per client IP
+- [x] Over the limit → **429** with `Retry-After` (counting down to when the oldest attempt rolls
+      off, never 0, never beyond the window) and a body naming nothing about why
+- [x] The rate-limit check runs **before** the Argon2 verify. Asserted on the mechanism, not a
+      stopwatch: a spy on `verify_password`. Non-vacuity: moving both checks after
+      `authenticate_user()` fails **exactly that one test**.
+- [x] **Throttling, not lockout:** `is_active` is read off the row and is still `true`, and the
+      allowance returns on its own with no admin action and no unlock flow
+- [x] The 429 for a non-existent email is **byte-identical** to the one for a real address —
+      structurally, because the per-email check runs before any database lookup, so there is no
+      knowledge of existence to branch on
+- [x] `X-Forwarded-For` ignored unless the direct peer is in `TRUSTED_PROXIES` (default empty),
+      then read **right-to-left** with non-IP candidates discarded. A client spoofing the header
+      on every request does **not** escape the per-IP limit; with the proxy listed, the header
+      **is** used (both halves tested, because the first alone would also pass if the header were
+      never read).
+- [x] `python -m app.scripts.purge_tokens` prints counts only, exits 0/1, sample cron line in the
       README
-- [ ] Non-vacuity: disabling the limiter check on `/login` makes the 429 tests fail
-- [ ] `ruff check .` clean, full suite green, both concurrency tests 20×, `pip-audit` on both locks
-- [ ] Accepted risks **R4** (per-process limiter state) and **R5** (per-email throttle can slow a
-      victim) written up in THREAT_MODEL
+- [x] Non-vacuity, three probes: removing the per-IP check → **7 fail**; removing the per-email
+      check → **3 fail**; enforcing both after Argon2 → **1 fails**, and it is the ordering spy
+- [x] `ruff check .` clean, **307/307** tests pass, both concurrency tests **20/20**, `pip-audit`
+      clean on both locks
+- [x] Accepted risks **R4** and **R5** written up in THREAT_MODEL with their revisit conditions
+- [ ] **Accepted cost (R4):** the limiter's state is **per process** — it resets on restart and is
+      multiplied by the worker count, so the configured numbers are the enforced numbers **only
+      with a single uvicorn worker**. Production needs a shared store. THREAT_MODEL R4.
+- [ ] **Accepted cost (R5):** the per-email throttle can be spent *by an attacker* against a
+      victim, slowing that victim's logins. There is no setting of these two rules that resists
+      both distributed guessing and distributed targeted throttling. THREAT_MODEL R5.
+- [ ] **Still open (R3):** cleanup now has a **tool** but still no **schedule** — that is a
+      crontab line in the README, not code, and nothing inside the application can detect a
+      deployment that omits it. THREAT_MODEL R3.
+- [ ] **Still open (R1):** registration enumeration is **bounded, not closed**. All five
+      permitted attempts per hour still answer 409 for an address that exists. THREAT_MODEL §8.
 
 ### Phase 2c-3 — Append-only audit events + `/users/me/security-events` ⚪
 

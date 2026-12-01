@@ -129,7 +129,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T2.2** JWT accepted with `alg: none`, with the wrong algorithm, expired, or signed with a weak/default key. → A4
 - **T2.3** Long-lived tokens with no expiry → a stolen token works indefinitely. → A4
 - **T2.4** Login errors that differ between "no such user" and "wrong password" (in message or timing) → user enumeration. → A6
-- **T2.5** No throttling on `/auth/login` → online password guessing by others. *(We defend against this. We never build it.)* → A2
+- **T2.5** No throttling on `/auth/login` → online password guessing by others. *(We defend against this. We never build it.)* *(Addressed in 2c-2: per-IP and per-email sliding-window limits, throttling and never lockout. Accepted costs R4 and R5.)* → A2
 - **T2.6** A stolen **refresh token** is replayed indefinitely and undetectably, because nothing distinguishes the thief's use from the owner's → a permanent shadow session. *(Addressed in 2c-1: single-use rotation + reuse detection revoking the family. See R2 for the accepted cost.)* → A4
 - **T2.7** "Log out" does not log out: the access token keeps working until it expires, or the refresh token mints a replacement immediately. → A4
 - **T2.8** Refresh tokens stored in plaintext, so a database leak (backup, read-only SQLi, over-broad grant) yields directly replayable long-lived credentials. *(Addressed: only a SHA-256 digest is stored.)* → A2/A4
@@ -143,7 +143,9 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 ### API4:2023 — Unrestricted Resource Consumption
 - **T4.1** `GET /notes?limit=1000000` → huge query and response. → A7
 - **T4.2** A note body of 50 MB → memory pressure. → A7
-- **T4.3** Unthrottled signup/login → resource use plus enabling T2.5. → A7
+- **T4.3** Unthrottled signup/login/refresh → resource use plus enabling T2.5. Each login costs a real Argon2id verify (~24 ms, a 19 MiB allocation) and pays it even for addresses that do not exist, because of the timing equaliser; each refresh is a database write on an unauthenticated endpoint. *(Addressed in 2c-2, and the ordering is the control: the limit is checked BEFORE the hash, or a refused request would still have paid for it.)* → A7
+- **T4.4** A rate limiter keyed on a **spoofable** value is no limiter: if `X-Forwarded-For` is believed unconditionally, an attacker increments it per request, lands in a fresh bucket every time, and the control reports healthy while counting nothing. The same header also lets them attribute their traffic to an address of their choosing and throttle a third party. *(Addressed in 2c-2: the header is ignored unless the direct peer is in `TRUSTED_PROXIES`, which is empty by default, and the list is then read right-to-left so the client-supplied prefix is never believed.)* → A7
+- **T4.5** The limiter's own keyspace is attacker-controlled (a source address, an email in a request body), so an uncapped table makes the control that prevents resource exhaustion the cheapest way to exhaust memory. *(Addressed: the entry count is capped, expired entries are swept and the rest evicted LRU. See R4 for what eviction costs.)* → A7
 
 ### API5:2023 — Broken Function Level Authorization (BFLA)
 - **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. → A3, A5
@@ -153,7 +155,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T5.5** A platform admin reaches tenant notes through ordinary `/api/v1/workspaces/*` routes because the service layer short-circuits on `is_platform_admin`. → A1
 
 ### API6:2023 — Unrestricted Access to Sensitive Business Flows
-- **T6.1** Automated mass signup to create many workspaces/accounts (spam, enumeration staging). → A6, A7
+- **T6.1** Automated mass signup to create many workspaces/accounts (spam, enumeration staging). *(Bounded in 2c-2: 5 registrations per hour per source address.)* → A6, A7
 - **T6.2** Invite-flow abuse: spamming invites to arbitrary emails. → A6, A7
 - *Lower relevance for a notes app.* There is no purchase or reservation flow to abuse.
 
@@ -269,6 +271,15 @@ enumeration of a handful of specific addresses, which we accept for a learning p
 
 **Revisit when:** an email channel is added (then implement the 202 + confirmation flow), or
 the project moves beyond a localhost lab.
+
+**What 2c-2 changed, and what it did not.** `/auth/register` is now limited to 5 attempts per
+hour per source address. The leak is **unchanged** — every one of those five still answers 409
+for an address that exists — so R1 is **bounded, not closed**. The difference is between an
+oracle that can be asked indefinitely (enumerate a leaked address list at HTTP speed) and one
+that can be asked five times an hour from each address an attacker controls. That is a real
+reduction and it is not a fix: an attacker with a thousand addresses still gets five thousand
+answers an hour, and the proper close is still 202-to-everything plus out-of-band email
+confirmation.
 
 ### Refresh-token transport, and what a browser frontend would change (Phase 2c-1)
 
@@ -449,8 +460,8 @@ purged reports as `refresh_token_unknown` rather than `refresh_token_reuse_detec
 mean reuse detection has a horizon, and the horizon is the retention period.
 
 **The chosen shape, decided 2026-12-01: a management command, run by the deployment's scheduler.**
-`python -m app.scripts.purge_tokens` (Phase 2c-2) calls the existing function, prints counts, and
-exits 0 or 1. Scheduling it belongs to cron, a systemd timer or a Kubernetes CronJob — to the
+`python -m app.scripts.purge_tokens` **(built in 2c-2, 4 tests)** calls the existing function,
+prints counts, and exits 0 or 1. Scheduling it belongs to cron, a systemd timer or a Kubernetes CronJob — to the
 environment, not to this repository.
 
 **Why not an in-process scheduler thread**, which is the convenient answer and was rejected:
@@ -473,3 +484,99 @@ nothing in this repository can detect that from the inside.
 
 **Revisit when:** the deployment story is decided (Phase 7/8), or either table passes a size
 worth measuring. Scheduling it is a one-line change wherever the scheduler lives.
+
+### R4 — The rate limiter's state is per process (ACCEPTED, Phase 2c-2)
+
+**The risk.** `InMemoryRateLimiter` keeps its counters in a Python dict inside one process.
+Three consequences follow, and all three are real:
+
+- **It resets on restart.** A deploy, a crash, an OOM kill or a `docker compose restart` clears
+  every counter. An attacker who can provoke a restart — or who simply waits for one — gets a
+  fresh allowance, and a rolling deploy hands them one on a schedule.
+- **It is multiplied by the worker count.** With *N* uvicorn workers there are *N* independent
+  tables, and a request is counted in whichever one happens to serve it. "5 failures per 15
+  minutes" becomes "up to 5*N", and nothing in the configuration says *N*.
+- **It does not see sibling instances at all.** Two containers behind a load balancer are two
+  separate limiters.
+
+**Why we accept it for the MVP.** The alternative is a shared store — Redis — and that is a new
+runtime dependency, a new network hop in the authentication path, a new failure mode (what does
+login do when the limiter is unreachable? fail open and lose the control, or fail closed and
+lose the service?), and a new thing to secure and back up. None of that is wrong; all of it is
+Phase 7/8 work and none of it belongs in the commit that introduces throttling. A per-process
+limiter with a documented multiplier is strictly better than no limiter, and it is honest about
+what it is.
+
+**The mitigation, and it is the operational kind.** *The MVP runs with a single uvicorn worker.*
+With one worker the multiplier is 1 and the configured numbers are the enforced numbers. This is
+written in the README next to the command, because it is the sort of constraint that is silently
+violated the first time somebody adds `--workers 4` to make a benchmark look better.
+
+**The interface is already in place.** `RateLimiter` is an abstract base with three methods and
+one return type; `InMemoryRateLimiter` is one implementation. A Redis-backed one is the same
+sliding window (`ZREMRANGEBYSCORE`, `ZCARD`, `ZADD` per key) and no route changes. The point of
+doing that work now, before it was needed, is that it is the difference between a substitution
+and a rewrite — and a rewrite under load is what turns "we should move to Redis" into "we
+removed the limiter for now".
+
+**A second, smaller consequence of in-memory state:** eviction. The table is capped, so under a
+flood of distinct keys something is discarded, and an attacker who floods distinct email
+addresses can evict the per-email counter for an address they are targeting. LRU eviction is
+what keeps this survivable — their own per-IP key is touched on every request they send, so it
+is always the most recently used entry and the last thing eviction reaches; they would have to
+evict their own counter to clear a victim's. Degraded, not defeated, and the shared store is the
+real fix rather than a cleverer eviction policy for state a restart erases anyway.
+
+**Revisit when:** more than one worker or more than one instance is deployed — whichever comes
+first — or when the logs show counters resetting often enough to matter.
+
+### R5 — The per-email throttle can be used to slow a victim down (ACCEPTED, Phase 2c-2)
+
+**The risk.** `/auth/login` is limited per normalised email address on **failed** attempts.
+Anyone who knows somebody's address — and addresses are discoverable by design; people publish
+them — can spend that address's allowance with deliberately wrong passwords and make the owner's
+next login attempt return 429 until the window rolls off. With the current defaults that is five
+failures buying up to fifteen minutes, renewable.
+
+**Why there is a per-email rule at all.** Because the per-IP rule cannot see the attack it
+exists for. An attacker with a botnet, a proxy pool or a cloud account sends one attempt per
+address from each of a thousand sources; every per-IP counter sees one request and is perfectly
+happy. The only counter that sees a thousand attempts against one account is the one keyed on
+the account. Dropping the per-email rule to avoid R5 would mean distributed online guessing is
+unbounded, which is the attack the whole phase is for.
+
+**Why this is not account lockout, and why that distinction is the entire design.** Lockout
+disables the account after N failures and requires something — an admin, a timer, an email link
+— to re-enable it. That hands an attacker a *persistent* denial of service for one request per
+victim, and it creates an unlock flow, which becomes its own attack surface: a helpdesk to
+socially engineer, or an "unlock" link that is a password reset wearing a different name.
+Throttling sets no state on the account. `is_active` is never touched (asserted by
+`test_the_throttle_never_disables_the_account`), nothing has to be un-done, and the allowance
+returns on its own. The failure mode degrades and self-heals instead of latching.
+
+**What bounds the damage today:**
+
+- The window is **15 minutes**, not an hour, and the choice is specifically a concession to R5:
+  a longer window is better against guessing and worse here, and this is where that trade is
+  made.
+- The attacker's own attempts are counted against **their** per-IP allowance too, so sustaining
+  the attack against many victims from one origin trips a limit they cannot evict.
+- It costs the victim access, not security. No credential is exposed, nothing is changed, and
+  the account works again without intervention.
+
+**What does not bound it:** an attacker distributed across many addresses can keep one victim's
+email counter saturated indefinitely while never tripping any per-IP rule. That is the honest
+worst case, and it is the mirror image of why the per-email rule exists. There is no
+configuration of these two rules that resists both distributed guessing *and* distributed
+targeted throttling; they pull in opposite directions, and we have chosen the side where the
+failure is lost availability rather than a cracked password.
+
+**Also unmitigated, and worth stating because it is the part a user would notice:** the victim
+is told nothing. They see a 429 with no explanation, which is indistinguishable from the service
+being busy. Phase 2c-3's security-events view is where "somebody has been failing logins against
+your address" becomes visible to the person it concerns.
+
+**Revisit when:** 2c-3 lands (the events make the attack observable rather than merely
+possible), or if the logs show per-email refusals clustering on particular addresses — which is
+what this attack looks like from the inside.
+
