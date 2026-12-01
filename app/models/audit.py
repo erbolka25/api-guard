@@ -1,0 +1,194 @@
+"""Append-only audit events (Phase 2c-3).
+
+Why this table exists when we already have logs
+-----------------------------------------------
+Phases 2a–2c-2 emit structured log events, and a log is the wrong instrument for this job. A log
+can be rotated away, dropped by a filter, shipped nowhere, or lost with the container — this
+project has already watched its own redaction filter replace a revocation *count* with
+``[REDACTED]`` because the field name contained "token". That over-matching is correct for a log
+and intolerable for evidence.
+
+An audit event is meant to be **evidence a user or an investigator acts on**, which imposes two
+requirements a log does not meet: it has to survive, and it has to be immutable. Surviving is why
+it is a table in the same database as the data it describes, inside the same transaction as the
+action it records. Immutability is why `UPDATE` and `DELETE` are rejected by a database trigger
+rather than by a convention in the service layer.
+
+What the trigger does not stop, stated here rather than discovered later
+------------------------------------------------------------------------
+A role with `SUPERUSER`, or the table's **owner**, can run
+``ALTER TABLE audit_events DISABLE TRIGGER ALL`` and then rewrite or delete history freely. It
+can also ``DROP TRIGGER``, or ``DROP TABLE``. As of 2026-12-01 **the application connects as
+exactly such a role** (``apiguard``, which the ``postgres`` image creates as a superuser and
+which owns both databases), so today the trigger stops application bugs and ordinary SQL
+injection — a `DELETE` reached through an injected statement runs with the *connection's*
+privileges but still trips the trigger unless the attacker also thinks to disable it — and it
+does **not** stop a determined attacker who has reached the point of issuing DDL.
+
+That is why Phase 4c (least-privilege database roles) is the other half of this control and is
+scheduled, not aspirational: a runtime role holding only `INSERT` and `SELECT` on this table,
+and not owning it, cannot disable a trigger on it nor bypass it with a privilege it does not
+hold. The trigger and the grant are two independent mechanisms, and the honest statement today
+is that only one of them is in place.
+
+Data minimisation
+-----------------
+No IP address, no user agent, no email, no token, no digest, no password — ever. ``metadata``
+is not a free-form dictionary: every event type has a Pydantic model with ``extra="forbid"``
+(see ``app/services/audit_service.py``), so a caller cannot put a field in here by accident, and
+adding a field is a visible change to a declared schema rather than a keyword argument nobody
+reviews.
+
+The IP omission is the same decision recorded for ``refresh_tokens`` and is deliberately
+*inconsistent* with the rate limiter, which does log a source address: there, the address is the
+only thing that makes the event actionable and the log is short-lived operational data. Here the
+rows are long-lived, user-visible evidence, and an IP address in them would mean a retention
+policy, a subject-access answer and a breach consequence for every row — in exchange for a
+field no control we implement reads.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, func
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class AuditEventType:
+    """The allowed values of ``audit_events.event_type``.
+
+    A plain class of constants rather than a Python ``Enum``, and rather than a PostgreSQL
+    ``ENUM`` type. Both alternatives were considered:
+
+    - A database ``ENUM`` type makes adding a value a schema migration with a lock, and
+      removing one nearly impossible. A ``CHECK`` constraint is altered by dropping and
+      re-adding it, which is reviewable in a migration and does not couple the type system to
+      the deployment.
+    - A Python ``Enum`` would be fine, but the values have to be written into a ``CHECK``
+      constraint in a migration anyway, and the migration cannot import application code
+      (a migration has to keep working when the code around it has moved on). So the list
+      exists twice by necessity, and the test that asserts the two agree is the control.
+
+    The ``CHECK`` constraint matters because it is the database refusing an event type nobody
+    designed. Without it, a typo (``"login_suceeded"``) inserts cleanly, never appears in the
+    security-events view - which filters by type - and is therefore an audit event that exists
+    and is invisible. That is worse than a missing row, because the table looks complete.
+    """
+
+    USER_REGISTERED = "user_registered"
+    LOGIN_SUCCEEDED = "login_succeeded"
+    LOGIN_FAILED = "login_failed"
+    LOGOUT = "logout"
+    REFRESH_REUSE_DETECTED = "refresh_reuse_detected"
+
+
+#: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
+#: this tuple and the constraint in ``alembic/versions/0004_audit_events.py`` lines up.
+AUDIT_EVENT_TYPES: tuple[str, ...] = (
+    AuditEventType.USER_REGISTERED,
+    AuditEventType.LOGIN_SUCCEEDED,
+    AuditEventType.LOGIN_FAILED,
+    AuditEventType.LOGOUT,
+    AuditEventType.REFRESH_REUSE_DETECTED,
+)
+
+EVENT_TYPE_MAX_LENGTH = 50
+RESOURCE_TYPE_MAX_LENGTH = 50
+
+
+class AuditEvent(Base):
+    """One recorded security-relevant action. Insert-only.
+
+    There is no ``updated_at``, no soft-delete flag and no status column, because there is no
+    legitimate operation that changes a row here. A column that could be updated would be an
+    invitation to update it.
+    """
+
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN (" + ", ".join(f"'{value}'" for value in AUDIT_EVENT_TYPES) + ")",
+            name="event_type_allowed",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        primary_key=True,
+        # Generated in Python like every other id in this project, because the service needs it
+        # inside the same transaction - and because the keyset cursor on the security-events
+        # endpoint is (event_time, id), so the id has to exist before the row is committed.
+        default=uuid.uuid4,
+    )
+
+    # NULLABLE, and ON DELETE SET NULL rather than CASCADE or RESTRICT. Each alternative is
+    # wrong in a specific way:
+    #
+    #   CASCADE  - deleting a user would delete the record of what that user did. Account
+    #              deletion would become an evidence-destruction tool, which is precisely the
+    #              property an audit trail exists to deny. It is also the default people reach
+    #              for by analogy with refresh_tokens, where cascading IS right: a live session
+    #              of a deleted user is a liability, while a record of their actions is an
+    #              asset.
+    #   RESTRICT - deleting a user would be impossible once they had done anything at all,
+    #              which makes a lawful erasure request unsatisfiable and turns the audit table
+    #              into a reason the system cannot comply with anything.
+    #   SET NULL - the event survives; the attribution does not. The row still says "a logout
+    #              happened at 14:03" and no longer says who. That is a real loss and it is the
+    #              one we choose, because an unattributed event is still evidence of a sequence
+    #              and a deleted account's name is the part we are obliged to be able to drop.
+    #
+    # The consequence to keep in mind: after a user is deleted their events become invisible to
+    # the security-events endpoint (which filters on actor_user_id) while remaining in the
+    # table. That is intended - there is no longer anybody to show them to.
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Nullable and deliberately WITHOUT a foreign key: the ``workspaces`` table does not exist
+    # until Phase 3. A column with no constraint is a known, temporary weakness - nothing stops
+    # a garbage value - and the alternative was to leave the column out and add it in a later
+    # migration. It is here now because an audit row written in Phase 2 for an action that
+    # Phase 3 will scope to a workspace should not have to be backfilled, and because adding a
+    # nullable column later is easy while *re-attributing* history is not. Phase 3 adds the
+    # FK.
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), nullable=True)
+
+    event_type: Mapped[str] = mapped_column(String(EVENT_TYPE_MAX_LENGTH), nullable=False)
+
+    # What kind of thing the event is about ("user", "session"), and its id. Separate from
+    # metadata because these two are the dimensions an investigation pivots on, and burying
+    # them in JSONB would mean no index could ever help.
+    resource_type: Mapped[str | None] = mapped_column(
+        String(RESOURCE_TYPE_MAX_LENGTH), nullable=True
+    )
+    resource_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), nullable=True)
+
+    # server_default, not a Python default: the time an event is recorded should be the
+    # database's clock, which is the one clock every writer shares. A Python default would make
+    # the ordering of two events depend on whether the processes that wrote them agreed about
+    # the time - and the keyset cursor on the security-events endpoint orders by exactly this
+    # column, so disagreement would show up as rows appearing twice or not at all.
+    event_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    # Mapped to the column "metadata" but named event_metadata in Python: `metadata` is
+    # reserved on a SQLAlchemy declarative class (it is Base.metadata, the MetaData object),
+    # so an attribute of that name would shadow it and break the mapper.
+    #
+    # JSONB rather than JSON so PostgreSQL stores it decomposed and can index into it later;
+    # NOT NULL with a server default of '{}' so "no metadata" is an empty object rather than a
+    # null that every reader has to special-case.
+    event_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, server_default="{}"
+    )
