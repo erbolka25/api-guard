@@ -1,10 +1,52 @@
 # API Guard
 
+[![CI](https://github.com/erbolka25/api-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/erbolka25/api-guard/actions/workflows/ci.yml)
+
 A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, bounded security-testing CLI that checks it for OWASP API Top 10 issues.
 
-> **Status: work in progress.** Phase 1 (secure foundation) is done. Phase 2 (authentication) is in progress: 2a (user model, Argon2id hashing, registration) is done; 2b (login + JWT) is next. See [docs/ROADMAP.md](docs/ROADMAP.md).
->
-> Nothing here is claimed to be "secure". The only supported claim is that the specific checks in the test suite did not find the specific issues they look for; each phase's [development log](docs/DEVELOPMENT_LOG.md) entry records what was checked and what was not.
+> **Nothing here is claimed to be "secure", and that wording is deliberate.** The only claim
+> this project supports is narrower: *the specific checks in the test suite did not find the
+> specific issues they look for.* Each phase's [development log](docs/DEVELOPMENT_LOG.md) entry
+> ends with a "what was not checked" section, and the [known limitations](#known-limitations)
+> below are the short version.
+
+## Status
+
+**Work in progress.** Phases 0–2c-4 and 2d are done; 2e (least-privilege database roles) is next.
+Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+| Phase | | |
+|---|---|---|
+| 0 | Threat model and OWASP/ASVS mapping | ✅ |
+| 1 | FastAPI foundation, config that refuses unsafe production settings, structured logging with redaction | ✅ |
+| 2a | `User` model, Argon2id hashing with a start-up floor, registration | ✅ |
+| 2b | Login, HS256 access tokens with a pinned algorithm, `get_current_user` | ✅ |
+| 2c-1 | Refresh tokens: opaque, hashed, single-use rotation with reuse detection, logout, revocation | ✅ |
+| 2c-2 | Sliding-window rate limiting on the auth routes, token cleanup command | ✅ |
+| 2c-3 | Append-only audit events, family-bound access tokens (`fid`), `GET /users/me/security-events` | ✅ |
+| 2c-4 | A row per login session carrying `auth_time`, and step-up freshness (RFC 9470) on that endpoint | ✅ |
+| 2d | Full-history secret scan, first push, CI (test / audit / secrets) | ✅ |
+| 2e | Least-privilege database roles | ⚪ next |
+| 3 | Authorization: workspaces, memberships, notes, the permission matrix | ⚪ |
+| 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ |
+
+### What works today
+
+- `POST /api/v1/auth/register` — Argon2id, no mass assignment (input schemas are `extra="forbid"`, so `is_platform_admin` → 422)
+- `POST /api/v1/auth/login` — one byte-identical 401 for unknown address, wrong password and deactivated account, with the timing of the unknown-address path equalised
+- `POST /api/v1/auth/refresh` — single-use rotation, atomic in one conditional `UPDATE`; a replayed token revokes the whole family
+- `POST /api/v1/auth/logout` — revokes the refresh family **and** the access token used to make the request
+- `GET /api/v1/users/me` — a three-field allow-list, resolved from the token in exactly one place in the codebase
+- `GET /api/v1/users/me/security-events` — the caller's own sign-ins, failed sign-ins, sign-outs and detected token reuse; keyset pagination, no user identifier anywhere in the route, and a **recent password verification** required (step-up, RFC 9470)
+- `GET /api/v1/health` and the readiness probe
+- 384 tests (170 unit, 214 integration), `ruff` clean, `alembic check` clean, `pip-audit` clean on both locks — all three re-run by CI on every push, every pull request, and weekly
+
+Not built yet: workspaces, notes, anything multi-tenant, and the CLI. Phase 3 onwards.
+
+### Security design, in one place each
+
+- [Threat model](docs/THREAT_MODEL.md) — threats, trust boundaries, and every accepted risk with its revisit condition. It also keeps the **corrections**: designs that were wrong, why, and what replaced them.
+- [OWASP API Top 10 / ASVS 5.0 mapping](docs/OWASP_MAPPING.md) — each control, its status, and the test that would fail if the control were removed.
 
 ## What this project is (and is not)
 
@@ -105,9 +147,57 @@ On Windows, the equivalent is a Scheduled Task running the same command. Minute 
 **R3 remains an accepted risk, not a closed one.** A deployment that never adds this line still
 grows both tables forever, and nothing inside the application can detect that.
 
+## Known limitations
+
+Written out rather than left in the threat model, because a reader deciding whether to trust this
+code should not have to go looking. Each one links to its full write-up.
+
+**The application connects to PostgreSQL as a database superuser that owns its tables.** This is
+the limitation that undermines another control: the append-only audit trigger from 2c-3 is
+therefore **advisory**, not enforced — the role the application itself uses can run
+`ALTER TABLE audit_events DISABLE TRIGGER ALL` and rewrite history, which is demonstrated by a
+test rather than assumed. `rolbypassrls` is also true, so row-level security would be silently
+ineffective. **Phase 2e** splits this into a migration role and a runtime role and is the next
+phase of work.
+
+Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MODEL.md#8-known-residual-risks-accepted-for-mvp)):
+
+- **R1** — `POST /auth/register` answers 409 for an address that already exists, which is account
+  enumeration. Bounded to 5 attempts per hour per address, not closed; closing it needs an
+  out-of-band email confirmation flow this project does not have.
+- **R2** — a legitimate client that refreshes twice with the same token (two tabs, a retry whose
+  response did arrive) is indistinguishable from a thief and loses its session. The alternative
+  is a grace window in which a replayed token is honoured, which is the window an attacker wants.
+- **R3** — expired token cleanup has a command but no schedule. A deployment that never adds the
+  cron line grows three tables forever, and nothing inside the application can detect that.
+- **R4** — the rate limiter's state is **per process**, so the effective limit is multiplied by
+  the worker count. The MVP therefore runs **one** uvicorn worker. A shared store (Redis) is the
+  real fix and is not in scope yet.
+- **R5** — the per-email login throttle can be used to slow a specific victim's logins down by
+  failing on their behalf. The window is 15 minutes rather than an hour as the concession.
+- **R6** — audit events have **no retention or deletion policy**: one row per login, failed
+  login, logout and reuse detection, forever, with nothing measuring it. Deferred to Phase 7/8,
+  because retention is a deployment decision and building the mechanism first would quietly
+  become the policy.
+- **R7** — a thief holding a stolen access token can read the owner's security-events page until
+  detection fires. Narrowed by 2c-4's freshness gate to roughly the first 10 minutes after the
+  login that produced the stolen session, and **not closed**: a token stolen inside that window
+  is fresh by construction. A thief who stole the *password* passes every gate.
+
+Also true, and smaller:
+
+- There is **no push channel** — no email, no device notification — so a user learns about a
+  detected theft only by opening the page.
+- The dependency lock does **not** pin hashes yet (`--require-hashes` is Phase 7), so the audit
+  protects against known-vulnerable *versions* and not against a tampered artifact.
+- No breached-password check (ASVS 6.2.4/6.2.12). Open gap, not scheduled.
+- No load or denial-of-service testing, by project rule. The CLI will never gain brute-force,
+  spraying, DoS, evasion, persistence or exfiltration features.
+
 ## Docs
 
 - [Threat model](docs/THREAT_MODEL.md)
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
+- [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
