@@ -273,9 +273,103 @@ is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs
 
 ## Phase 4 — Security controls ⚪
 
-**Deliverable:** Rate limiting on auth routes, request size limits, security headers, CORS allow-list, generic error handler, log redaction, append-only audit events.
+**Deliverable:** Request size limits, security headers, security-relevant HTTP hardening, and
+the three items below, carried forward from the 2c-2 report as the owner's decisions
+(2026-12-01). Rate limiting on the auth routes, the generic error handler, log redaction and
+append-only audit events have **already landed** (2c-2 and 2c-3); what remains here is listed
+explicitly so the phase is not a vague "security controls" bucket.
+
+### 4a — Bounded semaphore around Argon2 hashing (API4, T4.3)
+
+**The gap this closes.** The rate limiter bounds requests *per key per window*. It does not
+bound **simultaneous** work. Ten permitted logins arriving in the same millisecond from ten
+different source addresses are ten separate per-IP buckets, each perfectly happy, and each one
+allocates `ARGON2_MEMORY_KIB` for real — ~190 MiB at once with the current parameters, and
+~1 GiB at fifty. The limiter cannot see that as one event, because from its point of view it is
+not one event. This is the largest remaining hole in T4.3 and it is **not** a rate-limiting
+problem.
 
 **DoD:**
+- A cap on **concurrent in-flight password verifications**, applied in one place (the same place
+  the hasher lives), configurable with a validated bound
+- Requests beyond the cap **wait**, up to a ceiling, and then are refused — the refusal status
+  is a decision to make deliberately: 503 says "come back", 429 reuses the limiter's shape, and
+  the wrong choice tells an attacker how to distinguish "throttled" from "busy"
+- The interaction with the **login timing equaliser** is analysed before it is built. Queueing
+  changes response time, and the unknown-email path and the real path must still be
+  indistinguishable *while queued* — a naive semaphore acquired only on the real path would
+  reintroduce the timing oracle D4 exists to close
+- The cap is derived from `ARGON2_MEMORY_KIB` and an explicit memory budget, not picked by
+  feel, and the arithmetic is written down
+- A test proves the cap holds under real threads, and a test proves a queued request still
+  cannot be distinguished from a non-queued one by its response
+
+### 4b — Request body size limits and the unlimited 422 path (API4, T4.2)
+
+**The gap this closes.** Two related holes. First, there is no global request-body ceiling: the
+per-field `max_length` bounds in the schemas protect the fields that exist, and a 50 MB body
+aimed at a route that parses JSON is read before any of them apply. Second — recorded in the
+2c-2 report — **a malformed body is rejected by validation before the handler runs, so it never
+reaches the rate limiter.** Those requests hash nothing and write nothing, so the resource
+argument is weak, but it is an unmetered path that an attacker can generate at will.
+
+**DoD:**
+- A body-size ceiling enforced **before** the body is buffered, not after (a limit checked after
+  reading 50 MB has already paid for it), with a test sending an oversized body
+- A decision, recorded with its reasoning, on whether the per-IP limit moves into middleware so
+  that 422s are counted. The trade-off is explicit: middleware counts every request, and it
+  costs the *visible call-site ordering* that was the whole reason 2c-2 put the check at the top
+  of each handler rather than in a dependency
+- `Content-Length` is not trusted on its own (it can lie, and a chunked request has none)
+- The 413/422 body carries the same minimal error shape as everything else
+
+### 4c — Least-privilege database roles (API8, ASVS V1/V14)
+
+**The gap this closes, and it is the one that undermines another control.** As of 2026-12-01 the
+application connects as `apiguard`, which the `postgres` image creates as a **SUPERUSER** —
+verified, not assumed:
+
+```
+SELECT current_user, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls ...
+ current_user | rolsuper | rolcreatedb | rolcreaterole | rolbypassrls
+ apiguard     | t        | t           | t             | t
+```
+
+It is also the **owner** of both `apiguard` and `apiguard_test`. Three consequences:
+
+1. **The append-only audit trigger from 2c-3 is advisory, not enforced.** A superuser — or the
+   table's owner — can `ALTER TABLE audit_events DISABLE TRIGGER ALL` and then rewrite history
+   freely. The trigger stops application bugs and ordinary SQL injection; it does not stop the
+   role the application itself uses. An audit trail that the compromised process can edit is
+   not evidence.
+2. **`rolbypassrls = true`** means PostgreSQL Row-Level Security — evaluated as defence in depth
+   in Phase 7 — would be silently ineffective for this connection. The control would appear to
+   be configured and would do nothing.
+3. SQL injection anywhere, or any remote code execution in the web process, inherits `DROP
+   TABLE`, `COPY ... FROM PROGRAM` (command execution as the database OS user) and the ability
+   to read every other database on the cluster.
+
+**DoD:**
+- **Two distinct roles**, because they need opposite privileges: a **migration** role that owns
+  the schema and may run DDL, and a **runtime** role with `SELECT`/`INSERT`/`UPDATE`/`DELETE`
+  on exactly the tables it uses and no DDL, no ownership, no `SUPERUSER`, no `BYPASSRLS`, no
+  `CREATEROLE`
+- The runtime role's grant on `audit_events` is **`INSERT` and `SELECT` only** — no `UPDATE`, no
+  `DELETE`, no ownership. This is what turns 2c-3's trigger from advisory into enforced: the
+  application cannot disable a trigger on a table it does not own, and cannot bypass it with a
+  privilege it does not hold. **Two independent mechanisms, which is the point.**
+- `DATABASE_URL` uses the runtime role; `alembic` uses the migration role. The split is visible
+  in configuration, not a convention someone has to remember
+- Tested, not asserted: a test connects as the runtime role and proves `UPDATE audit_events`
+  and `DROP TABLE` are refused **by privilege**, separately from the trigger test
+- `REVOKE` on `PUBLIC` where the defaults are too generous (notably `CREATE` on `public`)
+- The roles are created by a checked-in script, so a fresh clone gets the same privileges rather
+  than whatever the last person typed
+
+### Carried over from the original Phase 4 scope
+
+**DoD:**
+- Request size limits and security headers (the remaining items from the original deliverable)
 - Each control has at least one test that fails if the control is removed
 - Forced 500 shows no traceback in the response body
 - Login test logs contain no password or token substrings
