@@ -21,6 +21,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
+from app.core.rate_limit import InMemoryRateLimiter
 from app.core.security import configure_password_hashing
 from app.db.session import build_engine, build_session_factory
 
@@ -59,6 +60,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # an app with a different signing key or issuer and prove those checks are real.
     app.state.token_config = settings.token_config
     app.state.engine = engine
+
+    # One limiter per application instance, not a module global. That is what lets a test
+    # build an app with its own fake clock and its own limits, and prove the CONFIGURED limit
+    # is what fires. It is also why the state is per *process*: see accepted risk R4 - with
+    # several uvicorn workers each has its own table, so the effective limit is multiplied by
+    # the worker count, and the MVP therefore runs with one worker.
+    app.state.rate_limit_policy = settings.rate_limit_policy
+    app.state.trusted_proxies = settings.trusted_proxy_set
+    app.state.rate_limiter = InMemoryRateLimiter(max_entries=settings.rate_limit_max_entries)
+
     app.state.session_factory = build_session_factory(engine)
 
     # Middleware added LAST runs FIRST (outermost). Request id must wrap everything.

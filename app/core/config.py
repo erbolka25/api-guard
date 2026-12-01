@@ -15,6 +15,12 @@ from typing import Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.rate_limit import (
+    DEFAULT_MAX_ENTRIES,
+    RateLimitPolicy,
+    Rule,
+    is_ip_address,
+)
 from app.core.security import (
     ARGON2_MEMORY_COST_KIB,
     ARGON2_PARALLELISM,
@@ -99,6 +105,60 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = Field(default_factory=list)
 
+    # ------------------------------------------------------------ rate-limit policy (2c-2)
+    # One block, for the same reason the token lifetimes are one block: these numbers only
+    # mean anything against each other. A per-email limit of 5 is meaningless without knowing
+    # the per-IP limit is 10 - and if the per-IP limit is generous enough that only the
+    # per-email rule ever fires, then every attack looks like an attack on ONE account and a
+    # spray across a thousand accounts, one attempt each, passes unremarked.
+    #
+    # What the limits defend and what they cost, per endpoint:
+    #
+    #   login per IP (10 / 5 min)   - the spraying and stuffing bound, and the only one that
+    #     sees "many accounts, one attempt each". Counts EVERY attempt, success included,
+    #     because a successful login is also what an attacker is trying to achieve. Generous
+    #     enough for a household behind one NAT address to mistype a few passwords.
+    #   login per email (5 / 15 min) - the per-account guessing bound (T2.5), and the only
+    #     rule that still works when attempts arrive from a thousand different addresses.
+    #     Counts FAILURES only, so a user logging in normally never throttles themselves. Its
+    #     cost is accepted risk R5: someone who knows an address can slow that user's logins.
+    #     15 minutes rather than an hour is the concession to R5.
+    #   register per IP (5 / hour) - bounds accepted risk R1 (the 409 still says whether an
+    #     address exists; now it can be asked 5 times an hour instead of endlessly) and T6.1,
+    #     mass automated signup. The tightest of the four, because legitimate registration is
+    #     rare per address: nobody signs up six times an hour.
+    #   refresh per IP (30 / min) - deliberately LOOSE, and not aimed at guessing: a refresh
+    #     token is a 256-bit random value, so guessing one is not something a limit needs to
+    #     prevent. It bounds an unauthenticated endpoint that performs a database WRITE on
+    #     every call (T4.3). Loose because refresh is legitimate recurring traffic from every
+    #     live client and many clients share one NAT address - a tight limit here would log
+    #     out an office, which is a self-inflicted outage sold as security.
+    #
+    # Every bound below is a sanity limit rather than a reflex: a limit of 0 is an outage
+    # dressed as a control (it refuses the first request too), and a window of 0 divides the
+    # timeline into instants and permits everything. Rule() refuses both as well, so the
+    # mistake cannot survive reaching the limiter either.
+    rate_limit_enabled: bool = True
+    # The cap on tracked keys. The keys come from attacker-controlled input (a source address,
+    # an email in a request body), so an uncapped table is a memory-exhaustion bug inside the
+    # control that exists to prevent resource exhaustion. See InMemoryRateLimiter.
+    rate_limit_max_entries: int = Field(default=DEFAULT_MAX_ENTRIES, ge=100, le=1_000_000)
+
+    # Addresses whose X-Forwarded-For header is believed. EMPTY BY DEFAULT, which means the
+    # header is ignored entirely - see app/api/rate_limit.py for why an allow-list is the only
+    # safe way to read it, and why trusting it unconditionally turns every per-IP limit into
+    # no limit at all.
+    trusted_proxies: list[str] = Field(default_factory=list)
+
+    login_rate_limit_per_ip: int = Field(default=10, ge=1, le=10_000)
+    login_rate_limit_per_ip_window_seconds: int = Field(default=300, ge=1, le=86_400)
+    login_rate_limit_per_email: int = Field(default=5, ge=1, le=10_000)
+    login_rate_limit_per_email_window_seconds: int = Field(default=900, ge=1, le=86_400)
+    register_rate_limit_per_ip: int = Field(default=5, ge=1, le=10_000)
+    register_rate_limit_per_ip_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
+    refresh_rate_limit_per_ip: int = Field(default=30, ge=1, le=10_000)
+    refresh_rate_limit_per_ip_window_seconds: int = Field(default=60, ge=1, le=86_400)
+
     # --- Argon2id cost parameters -------------------------------------------------------
     # Tunable per deployment, because the right value is a property of the *machine* and not
     # of the code: the ceiling is (RAM available to the app) / (concurrent logins being
@@ -144,6 +204,34 @@ class Settings(BaseSettings):
             access_token_expire_minutes=self.access_token_expire_minutes,
             refresh_token_expire_days=self.refresh_token_expire_days,
         )
+
+    @property
+    def rate_limit_policy(self) -> RateLimitPolicy:
+        return RateLimitPolicy(
+            enabled=self.rate_limit_enabled,
+            max_entries=self.rate_limit_max_entries,
+            login_ip=Rule(
+                limit=self.login_rate_limit_per_ip,
+                window_seconds=self.login_rate_limit_per_ip_window_seconds,
+            ),
+            login_email=Rule(
+                limit=self.login_rate_limit_per_email,
+                window_seconds=self.login_rate_limit_per_email_window_seconds,
+            ),
+            register_ip=Rule(
+                limit=self.register_rate_limit_per_ip,
+                window_seconds=self.register_rate_limit_per_ip_window_seconds,
+            ),
+            refresh_ip=Rule(
+                limit=self.refresh_rate_limit_per_ip,
+                window_seconds=self.refresh_rate_limit_per_ip_window_seconds,
+            ),
+        )
+
+    @property
+    def trusted_proxy_set(self) -> frozenset[str]:
+        """``TRUSTED_PROXIES`` as a set, for an O(1) membership test per request."""
+        return frozenset(proxy.strip() for proxy in self.trusted_proxies if proxy.strip())
 
     @property
     def argon2_params(self) -> Argon2Params:
@@ -192,6 +280,31 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _require_valid_trusted_proxies(self) -> Self:
+        """Every ``TRUSTED_PROXIES`` entry must parse as an IP address, in every environment.
+
+        A typo here fails *safe* in the narrow sense - an address matching no peer means
+        ``X-Forwarded-For`` is never believed - and that is exactly why it has to be refused
+        rather than tolerated. The operator who added the entry believes the header is
+        honoured. It is not, so every request behind that proxy is attributed to the proxy's
+        own address: one bucket for the entire internet. The per-IP limits then throttle all
+        legitimate users together, and the deployment has a self-inflicted outage whose cause
+        is a silently ignored string in a config file.
+
+        Refusing to start turns that into a startup error with the problem named. The entry is
+        not echoed - a misconfigured proxy address is not a secret, but the rule in this file
+        is that error messages name the problem and never the value, and making an exception
+        "just for the harmless ones" is how the habit is lost.
+        """
+        bad = [proxy for proxy in self.trusted_proxy_set if not is_ip_address(proxy)]
+        if bad:
+            raise InsecureConfigurationError(
+                f"Refusing to start: {len(bad)} TRUSTED_PROXIES "
+                f"{'entry is' if len(bad) == 1 else 'entries are'} not a valid IP address."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _refuse_unsafe_production_config(self) -> Self:
         if not self.is_production:
             return self
@@ -207,6 +320,14 @@ class Settings(BaseSettings):
 
         if self.debug:
             problems.append("DEBUG must be false")
+        if not self.rate_limit_enabled:
+            # The flag exists so a developer can poke at the API by hand without tripping a
+            # limit. In production it is the difference between bounded and unbounded
+            # guessing, and a control that can be switched off by one environment variable is
+            # a control that WILL be switched off by one environment variable - during an
+            # incident, by somebody debugging a 429, at 3am. Refusing to start is the only
+            # place that decision gets caught before it becomes permanent.
+            problems.append("RATE_LIMIT_ENABLED must be true")
         if any(origin.strip() == "*" for origin in self.cors_origins):
             problems.append('CORS_ORIGINS must not contain "*"')
 

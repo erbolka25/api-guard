@@ -71,6 +71,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 
 # A clock returning monotonically increasing seconds. Injected rather than called directly so
 # that tests cross a window boundary by *advancing* it, never by sleeping: a test that sleeps
@@ -89,6 +90,22 @@ DEFAULT_CLOCK: Clock = time.monotonic
 # Upper bound on how many distinct keys the limiter will track at once. See
 # InMemoryRateLimiter for why a bound is mandatory rather than prudent.
 DEFAULT_MAX_ENTRIES = 10_000
+
+
+def is_ip_address(value: str) -> bool:
+    """True if ``value`` parses as an IPv4 or IPv6 address.
+
+    Lives here rather than in two places because both callers need exactly the same answer:
+    ``Settings`` refuses to start on a ``TRUSTED_PROXIES`` entry that is not an address, and
+    the request path refuses to key the limiter on a forwarded value that is not one. Two
+    copies of this check would be free to disagree, and the disagreement would show up as a
+    deployment that starts cleanly and then throttles on a key no configuration mentions.
+    """
+    try:
+        ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -327,3 +344,28 @@ class InMemoryRateLimiter(RateLimiter):
         # recently used, which is the end of the OrderedDict an attacker's own key is never at.
         while len(self._entries) >= self._max_entries:
             self._entries.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class RateLimitPolicy:
+    """Every rule the auth routes enforce, resolved from ``Settings`` in one place.
+
+    Grouped for the same reason the token lifetimes are grouped: these numbers are only
+    meaningful against each other. A per-email limit of 5 means nothing without knowing that
+    the per-IP limit is 10 - and scattered through the settings, a deployment ends up with a
+    per-IP limit so generous that the per-email rule is the only one that ever fires, so every
+    attack looks like an attack on one account and a spraying attempt across a thousand
+    accounts goes unnoticed.
+
+    ``enabled`` exists so a developer can switch the limiter off locally while poking at the
+    API by hand. It is refused in production by ``Settings`` - a flag that turns off a security
+    control is a convenience in development and a vulnerability in deployment, and the only
+    thing standing between the two is that the configuration refuses to start.
+    """
+
+    enabled: bool
+    max_entries: int
+    login_ip: Rule
+    login_email: Rule
+    register_ip: Rule
+    refresh_ip: Rule
