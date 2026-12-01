@@ -76,14 +76,17 @@ project** for a CS student: explain the security reasoning behind decisions, not
   the code "works".
 - End each task with a **structured report**: what was run, real output, what passed, what
   failed, what was not run, open questions, next task.
-- **Run `pip-audit` at the end of every session**, from its isolated environment, against both
-  locks:
+- **`pip-audit` now runs in CI** (`.github/workflows/ci.yml`, job `audit`): on every push to
+  `main`, on every pull request, and **weekly on a schedule**, against both locks from an
+  isolated environment. The schedule is the important one — an advisory is published without a
+  commit of ours, so a change-triggered scan reports "clean" for exactly as long as nobody
+  touches the repository. This replaces the end-of-session item that used to live here, which
+  was a stopgap by its own admission: a control that depends on a human remembering is the
+  weakest kind.
+  **Still run it by hand when you change dependencies** — adding a package, changing a pin,
+  regenerating a lock — and paste the real output in the report, because that is the moment the
+  answer changes and waiting for CI to tell you afterwards is the wrong order:
   `.venv-audit\Scripts\pip-audit.exe -r requirements.lock` and `-r requirements-audit.lock`.
-  Paste the real output. A dependency that was clean yesterday becomes vulnerable the day an
-  advisory is published — with no commit of ours to trigger a check — so the scan has to be
-  time-based, not change-based. **This item is a stopgap until Phase 2d puts the scan in CI on
-  a schedule; delete it from this checklist then, because a control that depends on a human
-  remembering is the weakest kind.**
 - **Stop the database container at the end of every session: `docker compose stop`.** It is
   `restart: unless-stopped`, so otherwise it comes back on every boot and a dev database sits
   listening for weeks. Use `stop`, never `down -v` (that destroys the volume and the test DB).

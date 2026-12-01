@@ -1,0 +1,265 @@
+# CI — API Guard
+#
+# Three jobs, deliberately separate rather than three steps of one:
+#
+#   test     the suite, against a real PostgreSQL 18 and a real migration run
+#   audit    pip-audit, in its own virtual environment, against both locks
+#   secrets  gitleaks over the full pushed history
+#
+# They are independent because they fail for unrelated reasons and a red "audit" must not hide
+# a green "test" (or the reverse). A failure should name itself.
+#
+# WHY EVERY THIRD-PARTY ACTION IS PINNED BY COMMIT SHA, AND WHY A TAG IS NOT ENOUGH
+# ---------------------------------------------------------------------------------
+# A git tag is a *mutable pointer*. `actions/checkout@v7` and even `actions/checkout@v7.0.1`
+# resolve to whatever commit that tag points at **when the workflow runs**, and the owner of
+# the repository - or anyone who takes over that account, or a leaked PAT - can move it. Your
+# workflow then executes different code on the next push, with no diff anywhere in your
+# repository and nothing to review. A tag pin says "trust this publisher forever"; a SHA pin
+# says "trust exactly this tree".
+#
+# This is not hypothetical. In March 2025 (CVE-2025-30066) every tag of the widely used
+# `tj-actions/changed-files` action was re-pointed at malicious code that dumped runner memory
+# - including secrets - into the public build log. Workflows pinned to a commit SHA kept running
+# the code they had been reviewed against; workflows pinned to a tag did not.
+#
+# A SHA is immutable, so the cost is real and worth naming: a pinned action does not receive
+# security fixes until somebody updates the pin. That is the trade - an explicit update in a
+# reviewable diff, instead of silent change - and it is the right way round, because the thing
+# an action can do here is run arbitrary code with access to the job's environment.
+#
+# Images are treated the same way where their *output* is the thing we trust: the gitleaks
+# scanner is pinned by digest. The PostgreSQL service image deliberately uses the same tag as
+# `docker-compose.yml` instead, so CI and a developer's machine cannot drift apart - stated as a
+# choice, not an oversight, since an image tag is mutable too.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Advisories are published without a commit of ours. A change-triggered scan would therefore
+  # report "clean" for as long as nobody touches the repository, which is exactly the period in
+  # which a dependency silently becomes vulnerable. This schedule is what replaces the manual
+  # end-of-session pip-audit that CLAUDE.md used to require: a control that depends on a human
+  # remembering is the weakest kind. Minute 17 rather than 0, because everything in the world
+  # runs at the top of the hour.
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+
+# Least privilege, at the workflow level so no job can quietly widen it. Nothing here writes to
+# the repository, opens an issue, pushes a package or posts a comment, so read is all it gets.
+# The default for a repository can be write-all; stating it removes that dependency on a setting
+# nobody looks at.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.13"
+  # Pinned by DIGEST, not by tag: this container's verdict is the control, so "the same scanner
+  # every time" is part of the control. v8.30.1;
+  # org.opencontainers.image.source = https://github.com/gitleaks/gitleaks
+  GITLEAKS_IMAGE: "ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+
+jobs:
+  # --------------------------------------------------------------------------------- tests
+  test:
+    name: test (py3.13 + postgres 18)
+    # Pinned rather than ubuntu-latest: "latest" moves to the next LTS image on GitHub's
+    # schedule, which changes the OS, the system OpenSSL and the preinstalled tooling under a
+    # suite that is meant to be reproducible. An explicit version makes that an update we make.
+    runs-on: ubuntu-24.04
+
+    services:
+      postgres:
+        # Same tag as docker-compose.yml, on purpose: if CI tested a different PostgreSQL major
+        # than developers run, the two would disagree about exactly the behaviour this project
+        # relies on (EvalPlanQual re-evaluation on UPDATE, clock_timestamp(), trigger
+        # semantics). PG 18 is also why the compose volume is mounted at /var/lib/postgresql.
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: apiguard
+          # A LITERAL PASSWORD IS ACCEPTABLE HERE, AND ONLY HERE.
+          #
+          # This database is created empty when the job starts, holds nothing but fixtures, and
+          # is destroyed with the runner VM minutes later. It is reachable only from inside that
+          # VM - the service container is on the job's own network and nothing forwards it off
+          # the machine. So the value protects nothing, and "rotating" it would be rotating a
+          # string that never guarded anything.
+          #
+          # Putting it in a repository secret would be worse than useless: it would imply the
+          # value matters, and it would make this workflow unreviewable by anyone who cannot
+          # read the secret. The values that DO matter are not here - SECRET_KEY is generated
+          # per run, below, and masked.
+          POSTGRES_PASSWORD: ci-ephemeral-not-a-secret
+          POSTGRES_DB: apiguard
+        ports:
+          # The dev machine binds 127.0.0.1 explicitly (never 0.0.0.0) because that host is
+          # shared with the rest of the network. A runner VM is single-use and discarded, and
+          # GitHub documents this mapping form, so the plain form is used here.
+          - 5432:5432
+        # A service container is "started" long before PostgreSQL is accepting connections.
+        # Without a health check the first step would race the database and fail intermittently,
+        # which is the worst kind of CI failure: it teaches people to re-run red builds.
+        options: >-
+          --health-cmd "pg_isready -U apiguard -d apiguard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # SQLAlchemy URLs (the app's form). The test suite additionally REFUSES to run unless
+      # TEST_DATABASE_URL names a database ending in _test that differs from the dev one, so
+      # these two are checked against each other at runtime rather than trusted here.
+      DATABASE_URL: "postgresql+psycopg://apiguard:ci-ephemeral-not-a-secret@localhost:5432/apiguard"
+      TEST_DATABASE_URL: "postgresql+psycopg://apiguard:ci-ephemeral-not-a-secret@localhost:5432/apiguard_test"
+      ENVIRONMENT: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          # No pip cache, deliberately. A cache is a mutable store that later jobs trust, and
+          # restoring one is accepting bytes that something else wrote. Hash pinning
+          # (--require-hashes) is Phase 7; until the install is verifiable, adding a cache layer
+          # in front of it would mean trusting something weaker than PyPI for the sake of
+          # saving forty seconds on a suite that takes two minutes.
+
+      - name: Install the application's exact dependencies
+        # requirements.lock, not pyproject.toml: the lock is the reproducible install (pip
+        # freeze), the pins in pyproject.toml are the intent. CI must run what a deployment
+        # would get.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+
+      - name: Generate a signing key for this run
+        # Never a literal and never a repository secret. A SECRET_KEY in the workflow would be a
+        # committed signing key, and a secret would be a long-lived key shared by every run for
+        # no reason: nothing outside one job ever needs to verify a token this key signed. A
+        # fresh 48-byte key per run also means a test cannot pass by accidentally depending on a
+        # key some other run used.
+        #
+        # ::add-mask:: tells the runner to replace the value if it ever appears in a log line,
+        # which is a safety net under the project's own rule that a secret must not reach any
+        # output.
+        run: |
+          KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          echo "::add-mask::$KEY"
+          echo "SECRET_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Create the test database
+        # Mirrors docker/postgres/init/01-create-test-db.sh, which a GitHub service container
+        # cannot run: init scripts execute when the image starts, which is before the repository
+        # has been checked out, so there is nothing to mount.
+        #
+        # The identifier is quoted by the driver (psycopg.sql.Identifier), not interpolated into
+        # a string. The name is a constant here, so nothing could be injected - the discipline
+        # is kept anyway, because "it is a constant today" is how string-built SQL gets written.
+        run: |
+          python - <<'PY'
+          import os
+
+          import psycopg
+          from psycopg import sql
+
+          # psycopg takes a libpq URL; the env var carries SQLAlchemy's dialect prefix.
+          admin_url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          with psycopg.connect(admin_url) as conn:
+              # CREATE DATABASE cannot run inside a transaction block.
+              conn.autocommit = True
+              conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier("apiguard_test")))
+          print("created database apiguard_test")
+          PY
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Migrate both databases
+        run: |
+          alembic upgrade head
+          alembic -x db=test upgrade head
+
+      - name: Check the models and the schema agree
+        # `alembic check` is what catches a model edited without a migration - and, the way it
+        # was caught here once, an index that exists in the database and not in the models,
+        # which the next autogenerate would have DROPPED. Both databases, because the suite runs
+        # against the test one and a drift in either is a real finding.
+        run: |
+          alembic check
+          alembic -x db=test check
+
+      - name: Run the full test suite
+        # The whole suite, integration included - that is the point of having a real database
+        # here. `python -m pytest` rather than `pytest`, so the repository root is on sys.path
+        # exactly as it is locally.
+        run: python -m pytest -q
+
+  # --------------------------------------------------------------------------------- audit
+  audit:
+    name: audit (pip-audit, both locks)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Audit both locks from an isolated environment
+        # The scanner gets its own virtual environment, exactly as it does locally (.venv-audit),
+        # and for the same two reasons: it must not be able to change the versions it is
+        # scanning, and its own dependency tree (requests, urllib3, rich, cyclonedx ...) must
+        # not become part of the application's.
+        #
+        # Both locks are scanned, because the scanner's own dependencies are also software
+        # running on this machine, and "the tool that finds vulnerabilities" is not exempt from
+        # having them.
+        run: |
+          python -m venv .venv-audit
+          .venv-audit/bin/python -m pip install --upgrade pip
+          .venv-audit/bin/python -m pip install -r requirements-audit.lock
+          echo "--- application dependencies (requirements.lock) ---"
+          .venv-audit/bin/pip-audit -r requirements.lock
+          echo "--- the scanner's own dependencies (requirements-audit.lock) ---"
+          .venv-audit/bin/pip-audit -r requirements-audit.lock
+
+  # --------------------------------------------------------------------------------- secrets
+  secrets:
+    name: secrets (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # fetch-depth: 0, or there is no history to scan. The default shallow clone is one
+          # commit, and a scan of one commit would pass while a key committed last month sat
+          # three commits back - a green check that means nothing, which is worse than no check.
+          fetch-depth: 0
+
+      - name: Scan every commit on every branch
+        # The same image digest and the same .gitleaks.toml the pre-push scan used, so a local
+        # "clean" and a CI "clean" are the same claim. The allowlist in that file is scoped to
+        # one value in one file, with its justification, rather than disabling a rule.
+        #
+        # --redact because a findings report is itself a disclosure channel: without it, the
+        # first real secret this job catches gets printed into a build log, and the build log is
+        # retained and readable by anyone with access to the repository.
+        #
+        # gitleaks exits non-zero when it finds something, so the job fails without any
+        # interpretation of its output here.
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" \
+            git /repo --log-opts=--all --config /repo/.gitleaks.toml --redact --verbose
