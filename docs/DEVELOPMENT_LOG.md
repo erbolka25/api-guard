@@ -4,7 +4,215 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-01 (latest) — Phase 2c-4: a row per session, and step-up authentication freshness ✅
+## 2026-12-01 (latest) — Phase 2d: history secret scan, first push, CI ✅
+
+Three owner decisions landed first (`fda78f1`): **R6** audit retention deferred to Phase 7/8 with
+no partitioning now, because retention is a deployment decision and building the mechanism first
+would quietly *become* the policy; **audit coverage becomes an inventory** in Phase 3's DoD —
+every state-changing route either writes an event or is on an explicit exemption list with a
+reason, enforced by a test that enumerates the app's own router; and **least-privilege database
+roles moved from Phase 4c to a new Phase 2e**, before Phase 3, because it is the half of 2c-3's
+append-only trail that makes the other half true.
+
+### The scan came before the remote, on purpose
+
+A push is the one irreversible step here. Once a commit carrying a secret reaches a remote,
+rewriting history locally does not un-publish it and the correct response stops being "amend" and
+becomes "rotate the credential". So: two independent scans, and a review of commit metadata,
+before `git remote add`.
+
+**gitleaks, full history, official image pinned by digest.** Provenance recorded rather than
+assumed — the image is in the `gitleaks` namespace on GHCR (only that org can push there) and its
+OCI labels name the upstream repository:
+
+```
+RepoDigest: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+org.opencontainers.image.source  = https://github.com/gitleaks/gitleaks
+org.opencontainers.image.version = v8.30.1
+org.opencontainers.image.revision = 83d9cd684c87d95d656c1458ef04895a7f1cbd8e
+$ docker run --rm <digest> version
+v8.30.1
+```
+
+```
+72 commits scanned.
+leaks found: 1
+```
+
+**One finding, reviewed rather than waved through.** `tests/unit/test_logging.py:33`,
+rule `generic-api-key`, from commit `a89742a` (2026-11-24): the fake Stripe-style key the
+log-redaction test feeds **in** so it can assert the filter takes it **out**. It is malformed for
+any real service, authorises nothing, and deleting it would *weaken* a control — a redaction test
+fed a harmless string passes whether or not the filter works. Allowlisted in `.gitleaks.toml`
+with `condition = "AND"` on both the exact value and the exact file.
+
+**The allowlist is verified narrow, not assumed narrow.** A rule-wide or file-wide exclusion would
+hide the next real secret in the same place, so: two copies of the identical line, one at
+`tests/unit/test_logging.py` and one at `elsewhere.py`, scanned with this config.
+
+```
+findings: 1
+  /scan/elsewhere.py generic-api-key
+```
+
+The allowlisted path is silent; the same string elsewhere still fails. Re-scanning the history
+with the config: `72 commits scanned. no leaks found`, exit 0.
+
+**The project's own check, which gitleaks cannot do.** gitleaks looks for things that *look* like
+secrets. This looks for the exact strings this deployment is using — a hand-made `SECRET_KEY` or a
+word-like password matches no pattern and is invisible to the first check:
+
+```
+revisions scanned: 72
+values checked:    15 (from .env; values never printed)
+
+KEY                          SECRET?  LEN   REVISIONS CONTAINING IT
+DATABASE_URL                 yes      86    0
+DATABASE_URL::password       yes      32    0
+POSTGRES_PASSWORD            yes      32    0
+SECRET_KEY                   yes      86    0
+TEST_DATABASE_URL            yes      91    0
+TEST_DATABASE_URL::password  yes      32    0
+ENVIRONMENT                  no       11    72
+POSTGRES_DB                  no       8     70
+POSTGRES_TEST_DB             no       13    70
+POSTGRES_USER                no       8     70
+
+.env in any revision's tree: never
+objects named .env anywhere in history: none
+
+RESULT: CLEAN
+```
+
+The non-zero rows are a database name, a role name and the string `development` — not secrets,
+and they appear in documentation and migrations legitimately. The six that matter are 0.
+
+**Commit metadata, checked before publishing it.** This was the step most likely to need a
+decision, and it did not:
+
+```
+$ git log --all --format='%an <%ae>' | sort -u
+erbolka25 <238949926+erbolka25@users.noreply.github.com>
+```
+
+Author *and* committer, every commit, already the GitHub noreply form — so no personal address
+was about to be published and **no history rewrite was needed**. Commit messages and file
+contents carry none either (0 revisions matching `gmail`, no non-example address in any tracked
+file).
+
+### The push
+
+`gh auth status` showed two authenticated accounts; the **active** one is `erbolka25`, which is
+the required one, with `repo` and `workflow` scopes. Repository created **private**:
+
+```
+{"defaultBranchRef":{"name":"main"},"isPrivate":true,"nameWithOwner":"erbolka25/api-guard",
+ "url":"https://github.com/erbolka25/api-guard","visibility":"PRIVATE"}
+```
+
+94 tracked files, 72 commits. Visibility deliberately left private — that switch belongs to the
+owner after reviewing it on GitHub.
+
+### CI, and why it looks the way it does
+
+Three jobs, not three steps: they fail for unrelated reasons, and a red `audit` must not hide a
+green `test`.
+
+**Every third-party action is pinned by full commit SHA**, with the reasoning in the file, because
+this is the part of a workflow that is easy to get subtly wrong. A tag is a *mutable pointer*:
+`actions/checkout@v7.0.1` resolves to whatever that tag points at **when the workflow runs**, so
+the publisher — or whoever takes over that account — can change the code your CI executes with no
+diff in your repository. CVE-2025-30066 is the precedent rather than a hypothetical: in March 2025
+every tag of `tj-actions/changed-files` was re-pointed at code that dumped runner memory, secrets
+included, into public build logs; SHA-pinned workflows were unaffected. The cost is in the file
+too, because a pin is not free: a pinned action receives no security fixes until somebody updates
+it. That is the right trade — an explicit update in a reviewable diff instead of silent change —
+for something that runs arbitrary code with access to the job.
+
+Other choices worth defending:
+
+- **`SECRET_KEY` generated per run and masked**, never a literal and never a repository secret:
+  nothing outside one job ever verifies a token it signed, so a long-lived shared key would be
+  exposure for no benefit.
+- **The CI database password is a literal**, and the comment says why it may be: created empty,
+  fixtures only, reachable only inside the job's network, destroyed with the runner VM. A secret
+  would imply it matters and make the workflow unreviewable by anyone who cannot read it.
+- **The test database is created by a step**, because a service container cannot run
+  `docker/postgres/init/01-create-test-db.sh` — init scripts execute before a checkout exists.
+  The identifier is quoted by the driver rather than interpolated, even though the name is a
+  constant, because "it is a constant today" is how string-built SQL gets written.
+- **No pip cache.** A cache is a mutable store the job trusts, and `--require-hashes` is Phase 7;
+  putting a cache in front of an install that cannot yet be verified trades a real property for
+  forty seconds on a two-minute suite.
+- **`ubuntu-24.04`, not `ubuntu-latest`**, and a `pg_isready` health check. A floating runner
+  label changes the OS under a suite meant to be reproducible, and a service container is
+  "started" long before PostgreSQL accepts connections — the resulting flake is the worst kind,
+  because it teaches people to re-run red builds.
+- **`--redact` on the CI scan.** A findings report is itself a disclosure channel: without it, the
+  first real secret this job catches is printed into a retained build log.
+
+### CI results — first run, all three jobs green
+
+<https://github.com/erbolka25/api-guard/actions/runs/46668105415>
+
+```
+run: completed / success
+  job 'test (py3.13 + postgres 18)':     completed / success  (70s)
+  job 'audit (pip-audit, both locks)':   completed / success  (36s)
+  job 'secrets (gitleaks, full history)': completed / success  (8s)
+```
+
+Real output from the logs:
+
+```
+test:    created database apiguard_test
+         All checks passed!                        (ruff)
+         Running upgrade  -> 0001 ... 0006 -> 0007 (both databases)
+         No new upgrade operations detected.       (alembic check, dev)
+         No new upgrade operations detected.       (alembic check, test)
+         384 passed in 31.81s
+audit:   No known vulnerabilities found            (requirements.lock)
+         No known vulnerabilities found            (requirements-audit.lock)
+secrets: 74 commits scanned.
+         no leaks found
+```
+
+No job failed, so there is nothing to report as fixed. The suite runs in 31.8s on the runner
+against 53s locally, which is the same tests on faster storage, not fewer tests.
+
+### WHAT WAS NOT CHECKED
+
+- **Branch protection is not configured.** Nothing prevents a direct push to `main`, or a push
+  that skips CI — the workflow **reports**, it does not gate. A stated choice for a single-author
+  private repository, and the first thing to add if a second contributor appears.
+- **Nothing updates the action pins.** That is the half of SHA pinning people forget: the pins are
+  frozen, security fixes included, and no Dependabot or Renovate configuration exists yet.
+- **The gitleaks image's provenance was verified by registry namespace and OCI labels only.** The
+  digest is pinned and the labels name the upstream repository, but no signature or SLSA
+  attestation was verified — `cosign` is not installed and installing it was out of scope.
+  Labels are self-asserted by whoever built the image.
+- **The PostgreSQL service image uses a mutable tag**, deliberately, so CI and compose cannot
+  drift. That tag can still move.
+- **The scan proves nothing about the future.** It says the 72 commits that existed before the
+  first push carried no secret. The `secrets` job is what keeps that true going forward, and it
+  runs *after* a push, not before it — a pre-commit hook would be the earlier gate and is not
+  installed.
+- **CI does not test on Windows**, which is the platform this project is developed on. A
+  path-handling or line-ending bug that only appears on Windows would pass CI and fail locally.
+- **No `pull_request` run has happened yet** — the trigger is configured and has never fired,
+  because there has been no branch or pull request.
+- **CI runs no CLI or lab checks**, because neither exists yet (Phase 6).
+
+### Next task
+
+**Phase 2e — least-privilege database roles.** Not started. It is the enforcing half of 2c-3's
+append-only audit trail: today the application connects as a superuser that owns `audit_events`,
+so the trigger is advisory and the project has demonstrated it can be disabled in three
+statements by the role the app itself uses.
+
+---
+
+## 2026-12-01 — Phase 2c-4: a row per session, and step-up authentication freshness ✅
 
 Built on top of the `fid` check from earlier today. The requirement came from the owner, in
 response to the correction below: the freshness gate 2c-3 rejected, implemented **against the

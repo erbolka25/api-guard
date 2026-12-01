@@ -36,7 +36,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4 done; 2d, 2e not started)
+## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4, 2d done; 2e not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, refresh tokens with rotation and revocation, `get_current_user` dependency, `GET /api/v1/users/me`.
 
@@ -400,6 +400,91 @@ next refresh" to "the first 10 minutes after the login that produced the stolen 
 still accepted because a token stolen inside that window is fresh by construction). Two controls are **amber pending Phase 4c**: the
 append-only trigger is advisory while the app connects as a database superuser, and that is
 demonstrated rather than assumed.
+
+### Phase 2d — Full-history secret scan, first push, CI ✅ Done (2026-12-01)
+
+**Deliverable:** a secret scan of the entire git history *before* a remote existed, the first
+push to GitHub as a **private** repository, and CI that runs the suite, the dependency audit and
+the secret scan on every push, every pull request and **weekly**.
+
+**Why the order matters.** The scan came first because a push is irreversible in the way that
+matters: once a commit carrying a secret reaches a remote, rewriting history locally does not
+un-publish it, and the correct response stops being "amend" and becomes "rotate the credential".
+Everything else in this phase is cheap to redo; that is not.
+
+**DoD:**
+- [x] **gitleaks over every commit on every branch** (`--log-opts=--all`), using the official
+      image pinned by **digest** rather than tag:
+      `ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0…abbb7f` (v8.30.1,
+      `org.opencontainers.image.source = https://github.com/gitleaks/gitleaks`). 72 commits
+      scanned pre-push, 74 in CI
+- [x] **Every finding reviewed individually.** Exactly one: `tests/unit/test_logging.py:33`,
+      the fake Stripe-style key the log-redaction test feeds **in** so it can assert the filter
+      takes it **out**. Not a credential — malformed for any real service, authorises nothing,
+      and removing it would weaken the control it tests
+- [x] Allowlisted in `.gitleaks.toml` with `condition = "AND"` on **both** the exact value and
+      the exact file, plus the justification in the file. `useDefault = true`, so the default
+      rule set is extended and never replaced
+- [x] **The allowlist's narrowness is verified, not asserted:** a scan of two copies of the same
+      line — one at `tests/unit/test_logging.py`, one at `elsewhere.py` — reports exactly one
+      finding, the second. A rule-wide exclusion would have reported none
+- [x] **Every revision grepped for the current `.env` values** (counts only, values never
+      printed): `SECRET_KEY`, `DATABASE_URL`, `TEST_DATABASE_URL`, `POSTGRES_PASSWORD` and both
+      URL password components → **0 revisions each**. This is the check gitleaks cannot do: a
+      secret that matches no pattern is invisible to a pattern scanner and obvious to this
+- [x] **`.env` was never committed** in any revision — no object named `.env` anywhere in
+      history, and `git log --all --full-history -- .env` is empty
+- [x] **Commit metadata checked before publishing it.** Every author and committer identity is
+      already `238949926+erbolka25@users.noreply.github.com`, so no personal address was about
+      to be published and **no history rewrite was needed**. Commit messages and file contents
+      also carry no personal address
+- [x] Repository created **private**, under the intended account (`erbolka25`, not the other
+      authenticated account), default branch `main`. Visibility is the owner's to change after
+      reviewing it on GitHub
+- [x] CI (`.github/workflows/ci.yml`): three **separate** jobs, because they fail for unrelated
+      reasons and a red audit must not hide a green test
+- [x] `permissions: contents: read` at **workflow** level, so no job can widen it
+- [x] **Every third-party action pinned by full commit SHA** with a version comment, and the
+      reason written in the file: a tag is a mutable pointer, so `@v7.0.1` runs whatever that tag
+      points at *when the workflow runs*. CVE-2025-30066 (tj-actions/changed-files, March 2025)
+      is the precedent — every tag re-pointed at code that dumped runner secrets into public
+      build logs, and SHA-pinned workflows were unaffected. The cost is named too: a pinned
+      action receives no security fixes until the pin is updated
+- [x] `SECRET_KEY` is **generated per run** and masked (`::add-mask::`) — never a literal, never
+      a repository secret, since nothing outside one job needs to verify a token it signed
+- [x] The CI database password **is** a literal, with the reason in a comment: the database is
+      created empty, holds only fixtures, is reachable only inside the job's network and dies
+      with the runner VM. A repository secret would imply it matters and would make the workflow
+      unreviewable
+- [x] The test job creates the test database in a step, because a service container cannot run
+      the compose init script (init scripts execute before the checkout exists). The identifier
+      is quoted by the driver, not interpolated — the discipline kept even where the name is a
+      constant
+- [x] `ubuntu-24.04` rather than `ubuntu-latest`, and a `pg_isready` health check, so the suite
+      is not racing the database. An intermittent CI failure teaches people to re-run red builds
+- [x] **No pip cache**, deliberately: a cache is a mutable store that the job trusts, and hash
+      pinning is Phase 7 — adding a cache in front of an unverifiable install trades a real
+      property for forty seconds
+- [x] The weekly schedule exists because **advisories are published without a commit of ours**.
+      `CLAUDE.md`'s end-of-session `pip-audit` item is replaced accordingly, as that item itself
+      instructed; a manual run stays required when dependencies change
+- [x] **CI green on the first run**, all three jobs, with real output: `384 passed in 31.81s`,
+      `No new upgrade operations detected.` (both databases), `All checks passed!`,
+      `No known vulnerabilities found` (both locks), `74 commits scanned. no leaks found`
+- [ ] **Open: branch protection is not configured.** Nothing prevents a direct push to `main`
+      or a push that skips CI; the workflow reports, it does not gate. For a single-author
+      private repository that is a stated choice rather than an oversight, and it is the first
+      thing to add if a second contributor appears
+- [ ] **Open: nothing updates the action pins.** That is the cost of SHA pinning, and it is the
+      half people forget: a pinned action is frozen, security fixes included. No Dependabot or
+      Renovate configuration exists yet, so the pins go stale silently
+- [ ] **Open: the gitleaks image's provenance was verified by registry namespace and OCI labels
+      only.** The digest is pinned and the labels name the upstream repository, but no signature
+      or SLSA attestation was verified (`cosign` is not installed, and installing it was out of
+      scope for this phase). Labels are self-asserted by whoever built the image
+- [ ] **Open: the PostgreSQL service image uses a mutable tag** (`postgres:18-alpine`), on
+      purpose, so CI and `docker-compose.yml` cannot drift apart. The trade is stated rather
+      than hidden: that tag can move
 
 ### Phase 2e — Least-privilege database roles ⚪
 
