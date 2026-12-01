@@ -28,6 +28,7 @@ would deploy.
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -265,6 +266,41 @@ def test_ten_rotations_leave_auth_time_byte_identical(
     # The chain really did advance - otherwise the assertions above are about nothing.
     assert unverified_claims(rotated.json()["access_token"])["fid"] == str(family_id)
     assert refresh_row(db_session, refresh_token) is not None
+
+
+def test_rotation_does_not_renew_freshness_on_the_real_clock_either(
+    client: TestClient, user: User, db_session: Session
+) -> None:
+    """The same property, by a second mechanism: no injected clock anywhere in this test.
+
+    Two independent ways of aging a session, for the same reason this project keeps two
+    independent revocation mechanisms. Above, the *gate's* clock is moved forward. Here the
+    *session* is moved backwards - ``auth_time`` is written into the past directly - and the
+    application runs on the real clock throughout, which is the clock production uses.
+
+    Written because the first version of these tests was vacuous and the probe found it: with a
+    fake clock starting at the wall clock, a rotation that stamped ``datetime.now()`` into
+    ``auth_time`` would have gone undetected, because the bug's instant and the login's instant
+    are the same one. This test cannot be fooled that way - a rotation that writes *any*
+    present-tense clock into ``auth_time`` erases the backdating and the gate opens.
+    """
+    pair = login_pair(client, EMAIL, PASSWORD)
+    [family] = families(db_session, user)
+    # Backdating the column rather than moving the clock. This is the one place a test writes
+    # auth_time, and it is doing on purpose what the application must never do.
+    family.auth_time = family.auth_time - timedelta(minutes=DEFAULT_MAX_AGE_MINUTES + 5)
+    db_session.flush()
+    assert_step_up_challenge(events(client, pair["access_token"]))
+
+    rotated = refresh(client, pair["refresh_token"])
+    assert rotated.status_code == 200, rotated.text
+    access_token = rotated.json()["access_token"]
+
+    assert me(client, access_token).status_code == 200
+    assert_step_up_challenge(events(client, access_token))
+    # And the stored value really was left alone, read back from the database.
+    [after] = families(db_session, user)
+    assert after.auth_time == family.auth_time
 
 
 def test_a_stolen_refresh_token_never_becomes_fresh(

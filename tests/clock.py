@@ -38,11 +38,6 @@ class FakeNow:
     serving both would have to convert at every call site, and the conversion is where an
     off-by-a-timezone lives.
 
-    **It starts at the real current time**, not at a convenient epoch. Tokens are stamped from
-    the wall clock and verified against it, so a clock parked in 1970 would put this clock's
-    world and the token's world days apart for no reason; starting from now keeps every
-    assertion about the gate and nothing about expiry.
-
     **What it does and does not move.** Advancing it ages the *session* - the gate compares
     ``refresh_token_families.auth_time`` against this value - and leaves the *tokens* untouched,
     which is exactly the state a freshness test needs: a credential that is beyond reproach and
@@ -51,10 +46,28 @@ class FakeNow:
     ``ImmatureSignatureError`` from PyJWT, so the tests were failing on token validity while
     claiming to measure freshness. The two clocks are one reading in production and are kept
     apart here on purpose.
+
+    **It starts well BEHIND the wall clock, and that is a non-vacuity measure rather than a
+    detail.** The bug these tests exist to catch is a rotation that stamps a new ``auth_time``.
+    A buggy rotation would most naturally write ``datetime.now(tz=UTC)`` - the wall clock - and
+    with this clock starting *at* the wall clock that write would be invisible: the bug's
+    instant and the login's instant would be the same, so advancing this clock would leave the
+    session stale either way and every rotation test would pass while the gate was wide open.
+    Starting ``OFFSET_BEHIND_WALL_CLOCK`` in the past makes such a write land in this clock's
+    *future*, which reads as fresh and fails the rotation tests loudly. A write from this clock
+    fails them too. Either way the bug is caught, which is the property the probe in
+    DEVELOPMENT_LOG.md verified by introducing it.
+
+    The offset therefore has to exceed the total time any single test advances (the longest
+    today advances ~71 minutes), or the clock would catch up with the wall clock and the
+    property above would quietly stop holding.
     """
 
+    #: Far enough behind the wall clock to stay behind it for the whole of any one test.
+    OFFSET_BEHIND_WALL_CLOCK = timedelta(hours=12)
+
     def __init__(self, now: datetime | None = None) -> None:
-        self.now = now or datetime.now(tz=UTC)
+        self.now = now or datetime.now(tz=UTC) - self.OFFSET_BEHIND_WALL_CLOCK
 
     def __call__(self) -> datetime:
         return self.now
