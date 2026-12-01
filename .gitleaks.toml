@@ -1,0 +1,45 @@
+# gitleaks configuration — API Guard
+#
+# Scanned with the official image, pinned by digest (see docs/DEVELOPMENT_LOG.md 2026-12-01
+# and .github/workflows/ci.yml):
+#   ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+#   (v8.30.1, org.opencontainers.image.source = https://github.com/gitleaks/gitleaks)
+#
+# The default rule set is EXTENDED, never replaced. Replacing it would silently drop every rule
+# this project has not thought about, which is the opposite of what a secret scanner is for.
+
+[extend]
+useDefault = true
+
+# --------------------------------------------------------------------------------- allowlists
+#
+# One entry per finding, each with the reason it is not a credential. The rule for this file:
+# an allowlist entry must name BOTH the exact value and the exact file. A rule-wide or
+# file-wide exclusion would hide the next real secret that landed in the same place, and the
+# whole point of scanning history is to catch the thing nobody is thinking about.
+
+[[allowlists]]
+description = """
+tests/unit/test_logging.py — the fake Stripe-style key the log-redaction test feeds IN so it can
+assert the filter takes it OUT.
+
+Why this is not a credential:
+  - it is a literal argument to logger.info() inside a test whose assertions are that the string
+    does NOT appear in the output. Its whole purpose is to be redacted;
+  - sk_live_abc123 is not a well-formed key for any service: real Stripe secret keys are
+    sk_live_ plus ~24+ characters of random. This is eight characters of "abc123" padding and
+    matches nothing anywhere;
+  - it authorises nothing, was never issued by anyone, and is reachable only by reading a test
+    file in a repository that ships the test;
+  - removing it would weaken a real control. The redaction filter is tested by giving it things
+    that LOOK like secrets; a test that fed it a harmless string would pass whether or not the
+    filter worked.
+
+Scope is deliberately narrow: condition = AND, so this entry applies only to that exact value in
+that exact file. The same string in any other file is still a finding, and any other secret in
+this file is still a finding — verified by a non-vacuity scan (DEVELOPMENT_LOG 2026-12-01), which
+flags the identical string when it sits at a different path.
+"""
+condition = "AND"
+paths = ['''tests/unit/test_logging\.py$''']
+regexes = ['''^sk_live_abc123$''']
