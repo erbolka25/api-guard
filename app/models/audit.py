@@ -53,7 +53,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -178,8 +178,16 @@ class AuditEvent(Base):
     # the ordering of two events depend on whether the processes that wrote them agreed about
     # the time - and the keyset cursor on the security-events endpoint orders by exactly this
     # column, so disagreement would show up as rows appearing twice or not at all.
+    #
+    # clock_timestamp(), NOT now(). `now()` is transaction_timestamp(): the moment the
+    # TRANSACTION started, identical for every statement inside it. Right for almost every
+    # column in this schema and wrong for an audit trail - two events written in one
+    # transaction would share a timestamp, so the order a user sees them in would be decided by
+    # the tiebreak, which is a random UUID. clock_timestamp() is the wall clock at the moment
+    # the statement runs, so the recorded time means "when this happened". Found by the test
+    # suite; reasoned in alembic/versions/0006_audit_event_time_clock_timestamp.py.
     event_time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
+        DateTime(timezone=True), nullable=False, server_default=text("clock_timestamp()")
     )
 
     # Mapped to the column "metadata" but named event_metadata in Python: `metadata` is
@@ -192,3 +200,21 @@ class AuditEvent(Base):
     event_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, nullable=False, server_default="{}"
     )
+
+
+# Declared outside the class so the mapped columns can be referenced directly (inside
+# ``__table_args__`` they do not exist yet). It must be declared SOMEWHERE in the metadata, not
+# only in the migration: ``alembic check`` compares the database against the models, and an
+# index that exists in one and not the other makes the next autogenerate want to DROP it - a
+# silent performance cliff on the endpoint's keyset query, delivered by a migration nobody
+# reviewed closely because it looked like cleanup. (That is exactly what `alembic check`
+# reported when this was missing.)
+#
+# The shape is the endpoint's query, not a guess: WHERE actor_user_id = :me
+# AND (event_time, id) < (:ts, :id) ORDER BY event_time DESC, id DESC.
+Index(
+    "ix_audit_events_actor_time",
+    AuditEvent.actor_user_id,
+    AuditEvent.event_time.desc(),
+    AuditEvent.id.desc(),
+)
