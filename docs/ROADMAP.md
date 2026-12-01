@@ -202,64 +202,106 @@ authorization design (freshness-gated reads), not a side effect of adding a limi
 - [ ] **Still open (R1):** registration enumeration is **bounded, not closed**. All five
       permitted attempts per hour still answer 409 for an address that exists. THREAT_MODEL §8.
 
-### Phase 2c-3 — Append-only audit events + `/users/me/security-events` ⚪
+### Phase 2c-3 — Append-only audit events + `/users/me/security-events` ✅ Done (2026-12-01)
 
-**Deliverable:** an `audit_events` table (append-only), audit rows written on login success,
-login failure, logout, rotation and reuse detection, and `GET /api/v1/users/me/security-events`
-readable **only after a fresh password login**.
+**Deliverable:** an `audit_events` table (append-only, migrations 0004-0006), audit rows written
+on registration, login success, login failure, logout and reuse detection, family-bound access
+tokens (`fid`), and `GET /api/v1/users/me/security-events`.
+
+~~readable **only after a fresh password login**~~ — struck through rather than deleted: the
+freshness gate was the plan and it did not survive review. See the design correction below. The
+endpoint requires authentication, and what protects it from a thief is the `fid` family check.
 
 **Why it is its own phase.** It closes the gap 2c-1 recorded as its most uncomfortable item: a
-real refresh-token theft and R2's false positive are indistinguishable *to the user*. The design
-— including why a reason code in an API response was rejected, and why "fresh" has to mean the
-time of the password verification rather than the time of the last token — is recorded in
-THREAT_MODEL.md so it is designed before it is built.
+real refresh-token theft and R2's false positive are indistinguishable *to the user*. Writing
+the design down first is what made the correction possible before any code existed.
+
+**Design correction, recorded before any code.** The freshness gate this phase was planned
+around did not hold: an access token minted from a stolen family stayed valid for up to 15
+minutes after reuse detection, so a thief could read the page and learn they had been detected.
+Replaced by a `fid` (refresh-family) claim checked against **server state** on every request.
+Full write-up in THREAT_MODEL.md under CORRECTION; the missed threat is now T2.9.
 
 **DoD:**
-- [ ] `audit_events` is append-only (no update or delete path in application code) and contains
-      no token, no digest and no password
-- [ ] Rows written for login success/failure, logout, rotation and reuse detection
-- [ ] `GET /users/me/security-events` returns **only the caller's own** events
-- [ ] The freshness gate is on the time of the **password verification**, and a token obtained by
-      rotation does **not** refresh it — asserted by a test that rotates repeatedly and still
-      gets refused
-- [ ] Reading another user's events is impossible by construction (scoped in the `WHERE` clause)
-- [ ] Documented limits restated in the report: pull-only (no push channel), and useless against
-      an attacker who holds the password
+- [x] Every access token carries `fid`, in `REQUIRED_CLAIMS` **and** the independent presence
+      check, parsed as a UUID with the same care as `sub`
+- [x] `get_current_user` refuses a token whose family has no live row, so reuse detection,
+      logout and a deactivated subject take effect **immediately** rather than within 15 minutes.
+      Cost: one indexed probe per authenticated request, paid because a revocation that takes
+      effect in 15 minutes is a shorter expiry with extra steps
+- [x] Tokens minted before this change have no `fid` and are refused. Tested, not hoped: they
+      live at most 15 minutes, so the effect is a short burst of 401s whose clients recover
+- [x] After reuse detection, an access token minted from that family is refused **immediately**.
+      Non-vacuity: removing the family check fails **6** tests
+- [x] A second hole of the same shape, found while building this: logout denied only the `jti`
+      of the token used to log out, so an **earlier** token of the same family kept working.
+      Closed, with both mechanisms kept
+- [x] `audit_events` (migration 0004): `CHECK` on `event_type`, `ON DELETE SET NULL` on
+      `actor_user_id`, nullable `workspace_id` with no FK until Phase 3, `metadata` JSONB,
+      `event_time` server-defaulted
+- [x] **Append-only enforced in the database**: triggers refusing `UPDATE`, `DELETE` and
+      **`TRUNCATE`**, statement-level where it must be (`TRUNCATE` does not fire row-level
+      triggers at all). Non-vacuity: dropping them fails **5** tests
+- [x] What the trigger does **not** stop is demonstrated rather than asserted: three statements
+      (`DISABLE TRIGGER ALL`, `DELETE`, `ENABLE TRIGGER ALL`) as the role the app actually uses
+- [x] Migration 0005: the `ON DELETE SET NULL` action is an `UPDATE`, which the first trigger
+      refused — so deleting a user became impossible, the `RESTRICT` behaviour we had explicitly
+      rejected. Now exactly one mutation is permitted (anonymisation of an **already-deleted**
+      user), asserted in both directions
+- [x] Migration 0006: `clock_timestamp()` rather than `now()`, because `now()` is
+      `transaction_timestamp()` and two events in one transaction would share a timestamp
+- [x] `login_failed` audited **only** for existing accounts; unknown addresses write no row
+- [x] `rate_limited` and `token_refreshed` deliberately **not** audited, and tested in both
+      directions
+- [x] Metadata through a per-event-type Pydantic allow-list (`extra="forbid"`, `frozen=True`),
+      parametrised over every event type × nine forbidden field names. A full-flow test scans
+      **every column of every row** for both addresses, both passwords, every token and every
+      JWT **segment**
+- [x] The audit insert shares the action's transaction, so the system **fails closed**: a failing
+      insert rolls the action back and returns 500. Tested on logout *and* login
+- [x] `GET /users/me/security-events`: authentication required, **no user identifier anywhere**
+      in the route, asserted against the OpenAPI schema
+- [x] **The project's first BOLA test**: two users, **both with data**, asserting B sees exactly
+      B's events. Non-vacuity: removing `actor_user_id` from the `WHERE` clause fails **8** tests
+- [x] A forged cursor cannot reach another user's rows (asserted with the most permissive cursor
+      there is)
+- [x] Keyset pagination on `(event_time, id)`, `limit` validated 1–50 (51 → 422), cursor
+      length-bounded, every decode failure one 422 and never a 500, and every event served
+      exactly once across pages — including when timestamps **tie**
+- [x] Response is a three-field allow-list with a server-rendered summary and **no raw metadata**
+- [x] The reuse-detection flow end to end: the thief's token is refused after detection, and the
+      owner — after a fresh password login — sees the event with a sentence telling them what to do
+- [x] `alembic check` reports no model/database drift (added after it caught a real one)
+- [x] `ruff check .` clean, **364/364** tests pass, both concurrency tests **20/20**, `pip-audit`
+      clean on both locks
+- [ ] **Accepted risk R6:** audit events have **no retention or deletion policy** and the table
+      grows forever. The conflict is recorded rather than resolved — a retention period weakens
+      the evidence by exactly as much as it satisfies storage limitation, and the choice is
+      policy, not engineering. THREAT_MODEL R6.
+- [ ] **Accepted risk R7:** a thief can read the security-events page **until detection fires**.
+      The window is "theft until the owner's next refresh", which is R2's window, and this phase
+      does not shorten it. THREAT_MODEL R7.
+- [ ] **Open (depends on Phase 4c):** the append-only trigger is **advisory** while the
+      application connects as a superuser that owns the table. Demonstrated. Only the
+      least-privilege runtime role makes it enforced.
+- [ ] **Open:** no notification *push* exists. The page is pull-only — no email, no device
+      notification — so the window between a theft and the owner noticing is bounded by their
+      curiosity. Not scheduled; there is no email channel in this project.
 
-### Phase 2d — GitHub push + CI ⚪
+### Phase 2c — complete (2026-12-01)
 
-**Deliverable:** The project leaves this laptop. A secret scan of the **full git history**, then
-the first push to GitHub, then a GitHub Actions pipeline that runs on every push and pull
-request: `ruff check .`, the unit suite, the integration suite against a PostgreSQL service
-container, and **`pip-audit` from its own isolated lock**.
+All three sub-phases are done: 2c-1 (refresh rotation, reuse detection, logout, revocation),
+2c-2 (rate limiting, token cleanup command), 2c-3 (audit events, family-bound access tokens,
+security-events endpoint). **364 tests**, `ruff` clean, both concurrency tests 20/20,
+`pip-audit` clean on both locks.
 
-**Moved here from Phase 9 (2026-11-30, owner's decision).** Three reasons it belongs early
-rather than last. First, the secret scan has to happen *before* the first push, not after: once
-history is on a remote, a secret in an old commit is not removable by deleting a file — it has to
-be rotated, and possibly rotated after it has already been cloned or indexed. The scan is cheap
-now and irreversible to skip. Second, every phase after this one is written under CI instead of
-being retrofitted into it, so "it passes on my machine" never becomes the standard. Third,
-`pip-audit` only becomes a standing control once something runs it without being asked.
-
-Why `pip-audit` belongs in CI and not only on a laptop: a dependency that is clean today becomes
-vulnerable the day an advisory is published, with no change to our code and no commit to trigger
-a local run. A scheduled CI job turns "we audited once in Phase 2a" into a standing check. This
-is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs is not a control.
-
-**DoD:**
-- **Full git history** scanned for secrets (every commit, not just the working tree) and the
-  result recorded. Any hit is rotated, not merely deleted, and the rotation is stated in the log
-- Repository pushed to GitHub, `.env` confirmed absent from history and from the remote
-- `ruff check .` and the unit suite run on every push and pull request
-- `pip-audit` runs from its **own pinned environment** (`requirements-audit.lock`), not from the
-  app's, so the scanner's 27-package tree never enters the environment under test
-- A new advisory against a pinned dependency **fails the build** (verified by temporarily
-  pinning a known-vulnerable version in a scratch branch, the way it was verified locally in
-  Phase 2a — 18 findings on `urllib3==1.26.5`)
-- Integration tests run against a service container, with `TEST_DATABASE_URL` pointing at a
-  `*_test` database, so the existing guard still applies in CI
-- A scheduled (cron) run exists, so advisories published between commits are still caught
-- No secrets in workflow logs; the workflow uses no credentials beyond a repository token
+Seven accepted risks are open and documented with revisit conditions: **R1** (registration
+enumeration, now bounded), **R2** (concurrent refresh reads as theft), **R3** (cleanup has a
+tool but no schedule), **R4** (limiter state is per process — one uvicorn worker), **R5**
+(per-email throttle can slow a victim), **R6** (no audit retention policy), **R7** (a thief
+reads the security page until detection fires). Two controls are **amber pending Phase 4c**: the
+append-only trigger is advisory while the app connects as a database superuser, and that is
+demonstrated rather than assumed.
 
 ## Phase 3 — Authorization ⚪
 

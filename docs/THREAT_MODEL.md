@@ -122,6 +122,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T1.2** Same attack on `PATCH`/`DELETE` → integrity loss of A1.
 - **T1.3** The attacker calls `GET /api/v1/workspaces/{victim_ws}/notes` without being a member. → A1
 - **T1.4** `GET /api/v1/workspaces/{ws}/audit-events/{id}` across workspaces. → A5
+- **T1.5** `GET /api/v1/users/me/security-events` returns another user's audit rows, because the handler filters after loading rather than in the `WHERE` clause, or because a `user_id` parameter is added later "for admin convenience". *(Addressed in 2c-3: the route takes NO user identifier at all - asserted against the OpenAPI schema - and the scoping predicate is in the query. Non-vacuity: removing `actor_user_id` from the `WHERE` clause fails 8 tests.)* → A5
 - *Why sequential integer IDs make it worse:* they are guessable. UUIDs **reduce** guessability but are **not** an access control. The fix is the authorization check.
 
 ### API2:2023 — Broken Authentication
@@ -131,8 +132,10 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T2.4** Login errors that differ between "no such user" and "wrong password" (in message or timing) → user enumeration. → A6
 - **T2.5** No throttling on `/auth/login` → online password guessing by others. *(We defend against this. We never build it.)* *(Addressed in 2c-2: per-IP and per-email sliding-window limits, throttling and never lockout. Accepted costs R4 and R5.)* → A2
 - **T2.6** A stolen **refresh token** is replayed indefinitely and undetectably, because nothing distinguishes the thief's use from the owner's → a permanent shadow session. *(Addressed in 2c-1: single-use rotation + reuse detection revoking the family. See R2 for the accepted cost.)* → A4
-- **T2.7** "Log out" does not log out: the access token keeps working until it expires, or the refresh token mints a replacement immediately. → A4
+- **T2.7** "Log out" does not log out: the access token keeps working until it expires, or the refresh token mints a replacement immediately. *(Addressed in 2c-1 for the token used to log out, and in 2c-3 for an EARLIER token of the same family, whose `jti` the deny-list never saw - see the CORRECTION follow-up.)* → A4
 - **T2.8** Refresh tokens stored in plaintext, so a database leak (backup, read-only SQLi, over-broad grant) yields directly replayable long-lived credentials. *(Addressed: only a SHA-256 digest is stored.)* → A2/A4
+- **T2.9** Revocation cannot reach an access token: it names no session, so revoking a refresh family stops the holder minting new access tokens and leaves the one they hold working for its remaining lifetime. Reuse detection then ends a thief's ability to *renew* access rather than their access. *(Addressed in 2c-3 by the `fid` claim and a family-revocation check on every request. This threat was initially MISSED - see the CORRECTION in §8.)* → A4
+- **T2.10** The audit trail is editable by the process that writes it, so a compromise can erase its own traces. *(Partly addressed: `UPDATE`, `DELETE` and `TRUNCATE` are refused by a database trigger. NOT addressed for a role that can issue DDL, which is the role the app currently uses - Phase 4c. Demonstrated, not assumed: three statements disable the trigger and delete the history.)* → A5
 
 ### API3:2023 — Broken Object Property Level Authorization
 - **T3.1 Mass assignment:** `PATCH /notes/{id}` with body `{"workspace_id": "...", "author_id": "..."}` moves a note into another tenant or forges authorship. → A1, A3
@@ -500,6 +503,26 @@ thief operating inside the pre-detection window above. It is deferred, with the 
 that it is a weaker control than the one that replaced it and its cost is a new claim whose
 inheritance rule is easy to get wrong.
 
+**Follow-up (same day, after implementation).** The `fid` fix landed and behaves as described.
+Two things the correction did not anticipate, both found by running it:
+
+1. **The check's position matters for the log, not for security.** Placed before
+   `get_active_user`, a *deleted* user's token is refused by the family check — deleting a user
+   cascades away their refresh rows, so the family has no live row — and the log says
+   `token_family_revoked` instead of `token_subject_not_servable / deleted`. That collapses two
+   of the six reasons decision D6 requires the log to distinguish. The check now runs after the
+   user lookup. Both are index probes and every outcome is the same 401, so nothing but log
+   fidelity depended on the order — and log fidelity is the whole point of D6.
+2. **Logout had a second, separate hole of the same shape.** Logout denies the `jti` of *the
+   access token used to make the logout request*. A client that had refreshed first holds an
+   **earlier** access token, unexpired, whose `jti` nobody ever wrote down — and it kept working
+   after "log out". 2c-1 closed the obvious version of "logged out is a lie" and left this one.
+   The family check closes it, and both mechanisms are kept: the deny-list still works if
+   cleanup has purged the family's rows, and the family check still works if the deny-list row
+   is missing.
+
+The residual window that remains is written up as accepted risk **R7**.
+
 **The generalisable lesson, recorded because it is the point of writing designs down before
 building them:** the original reasoning asked "what does the attacker not have?" (the password)
 and stopped there. The question that would have caught it is **"what does the attacker still
@@ -649,4 +672,88 @@ your address" becomes visible to the person it concerns.
 **Revisit when:** 2c-3 lands (the events make the attack observable rather than merely
 possible), or if the logs show per-email refusals clustering on particular addresses — which is
 what this attack looks like from the inside.
+
+### R6 — Audit events have no retention or deletion policy (ACCEPTED, Phase 2c-3)
+
+**The risk.** `audit_events` is append-only and nothing ever removes a row. The table grows
+monotonically for the lifetime of the deployment, and unlike `refresh_tokens` and
+`revoked_access_tokens` (accepted risk R3) there is no cleanup function waiting to be scheduled
+— because deleting rows is precisely what the trigger exists to refuse.
+
+**The conflict, which is the actual content of this risk.** Two principles this project holds
+both point the opposite way here, and they cannot both be satisfied:
+
+- **Evidence.** An audit trail is only evidence if it survives. Anything that can delete rows
+  can be used by an attacker who has reached the database to delete the rows describing how
+  they got there — so "we keep a 90-day window" also means "an attacker needs only to wait, or
+  to forge a timestamp, to have the record expire".
+- **Data minimisation** (GDPR Article 5(1)(e), storage limitation; ASVS V8). Personal data must
+  not be kept longer than the purpose requires. These rows are personal data: they record when
+  an identified person signed in, from which account, and when they failed. Keeping them
+  forever is not a defensible answer to "how long do you keep this?".
+
+There is no configuration that resolves this. A retention period weakens the evidence by
+exactly the amount it satisfies minimisation, and the choice between them is a **policy**
+decision about a real deployment with real obligations — not something to settle by picking a
+number in a learning project.
+
+**What we did instead of choosing.** Reduced what a row contains, so the retention question is
+as small as possible. No IP address, no user agent, no email, no token, no digest, no password.
+A row says: an identified account did a named thing at a time. That is close to the minimum
+that is still evidence, and it means "keep forever" is a far smaller imposition than it would be
+for a row carrying a location and a device fingerprint.
+
+**What is genuinely unmitigated:**
+
+- The table grows without bound. One row per login, failed login, logout and reuse detection,
+  for every user, forever. That is a capacity problem long before it is a security one, but
+  nothing measures it and nothing alerts on it.
+- There is no erasure path for a user who asks for one. Deleting the user **anonymises** their
+  rows (the one mutation the trigger permits, and only once the user is really gone), so the
+  attribution goes and the events stay. Whether that satisfies an erasure request is a legal
+  question, not an engineering one — it is recorded here as the behaviour, not as a compliance
+  claim.
+- A row cannot be corrected. If a bug writes a wrong event, the wrong event is permanent and
+  the only remedy is a second row saying so — which nothing currently writes.
+
+**Revisit when:** the deployment has an owner who can answer the retention question, or the
+table passes a size worth measuring. The likely shape of the answer is a *partitioned* table
+with a documented retention period per partition and an explicit, audited, privileged job that
+drops old partitions — which keeps the application's role unable to delete anything while still
+having a policy.
+
+### R7 — A thief can read the security-events page until detection fires (ACCEPTED, Phase 2c-3)
+
+**The risk.** `GET /users/me/security-events` requires only a valid access token. A thief who
+has stolen a refresh token, rotated it, and holds the resulting access token is — until reuse
+detection fires — **indistinguishable from the owner**, and can read the page. What they learn
+is the owner's sign-in history and, crucially, whether anything has been detected yet.
+
+**What bounds it.** The `fid` claim and the family-revocation check: the moment the owner's next
+refresh triggers detection, the family dies and the thief's access token is refused everywhere,
+including here, immediately rather than within its remaining 15 minutes. So the window is
+**from the theft until the owner's next refresh**, which is exactly R2's window. Nothing in this
+phase shortens it, and the phase does not claim to.
+
+**Why the obvious mitigation was dropped.** The original design (recorded and corrected earlier
+in this document) gated the endpoint on a *fresh password login*, reasoning that a thief holds
+tokens and not the password. That reasoning was wrong in two ways: a thief who stole the login
+*response* holds both tokens, and the access token's family came from a genuine password
+verification — so under an inherited `auth_time` it would be "fresh" by construction. And more
+basically, it was a gate reading a claim out of a token the attacker is holding, rather than
+checking server state.
+
+A freshness gate could still be added **on top of** the family check, and it would narrow this
+risk: it would require a thief to act within N minutes of a real password login rather than at
+any point before the owner's next refresh. It is not implemented because getting the inheritance
+rule wrong — stamping `auth_time` at rotation instead of at password verification — produces a
+gate that is permanently open for exactly the attacker it is meant to stop, and that failure is
+silent. The weaker, simpler control that checks server state shipped first on purpose.
+
+**Also unmitigated:** a thief who stole the **password** passes every gate, now and under any
+future design. That is not a gap in this endpoint; it is what a stolen password means.
+
+**Revisit when:** a freshness claim is introduced for another reason (a re-authentication
+requirement on a destructive action would need one), at which point gating this endpoint on it
+is nearly free.
 
