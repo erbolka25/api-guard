@@ -23,9 +23,15 @@ from app.core.security import (
     needs_rehash,
     verify_password,
 )
+from app.models.audit import AuditEventType
 from app.models.user import User, normalize_email
 from app.schemas.auth import LoginRequest
 from app.schemas.user import UserCreate
+from app.services.audit_service import (
+    LoginFailedMetadata,
+    NoMetadata,
+    record_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,19 @@ def register_user(db: Session, payload: UserCreate) -> User:
     )
     db.add(user)
     try:
+        # flush before the audit row, not after: `user.id` is assigned by the column default
+        # at flush time, so the audit event has nothing to attribute itself to until this runs.
+        # It also moves the UNIQUE violation from commit() to here, which is why the whole
+        # sequence sits inside this try.
+        db.flush()
+        record_event(
+            db,
+            AuditEventType.USER_REGISTERED,
+            actor_user_id=user.id,
+            metadata=NoMetadata(),
+            resource_type="user",
+            resource_id=user.id,
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -136,12 +155,21 @@ def authenticate_user(db: Session, payload: LoginRequest) -> User:
         logger.warning(
             "login_failed", extra={"reason": "bad_password", "user_id": str(user.id)}
         )
+        # Audited, because this address exists and the row therefore belongs to somebody who
+        # can read it. The unknown-address path above is deliberately NOT audited: an attacker
+        # chooses how many made-up addresses to send, and this table is append-only by design,
+        # so there is no cleanup path to lean on. See app/services/audit_service.py.
+        #
+        # Not committed here. The route commits in its exception handler, so a failed login and
+        # the record of it share one transaction like every other audited action.
+        _audit_failed_login(db, user, "bad_password")
         raise InvalidCredentialsError
 
     if not user.is_active:
         logger.warning(
             "login_failed", extra={"reason": "inactive_user", "user_id": str(user.id)}
         )
+        _audit_failed_login(db, user, "inactive")
         raise InvalidCredentialsError
 
     if needs_rehash(user.password_hash):
@@ -170,6 +198,26 @@ def authenticate_user(db: Session, payload: LoginRequest) -> User:
 
     logger.info("login_succeeded", extra={"user_id": str(user.id)})
     return user
+
+
+def _audit_failed_login(db: Session, user: User, reason: str) -> None:
+    """Record a failed login against an account that exists. Does not commit.
+
+    The reason is recorded even though the HTTP response must not distinguish these cases
+    (decision D6). That is not a contradiction: the response is read by whoever sent the
+    request, and this row is read only by the account's owner through
+    ``GET /users/me/security-events``. "Your password was wrong" and "your account is
+    deactivated" are facts about the reader's own account, and withholding them from the owner
+    while withholding them from an attacker is one restriction too many.
+    """
+    record_event(
+        db,
+        AuditEventType.LOGIN_FAILED,
+        actor_user_id=user.id,
+        metadata=LoginFailedMetadata(reason=reason),
+        resource_type="user",
+        resource_id=user.id,
+    )
 
 
 class SubjectNotServable(StrEnum):

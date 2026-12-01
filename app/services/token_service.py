@@ -66,8 +66,10 @@ from app.core.security import (
     generate_refresh_token,
     hash_refresh_token,
 )
+from app.models.audit import AuditEventType
 from app.models.token import RefreshToken, RevokedAccessToken
 from app.models.user import User
+from app.services.audit_service import ReuseDetectedMetadata, record_event
 from app.services.auth_service import SubjectNotServable, get_active_user
 
 logger = logging.getLogger(__name__)
@@ -289,6 +291,19 @@ def _handle_unclaimable_token(db: Session, token_hash: str) -> None:
         # whole family dies rather than just this token: a thief holds a *chain*, and revoking
         # only the replayed link leaves them with the one that still works.
         revoked = revoke_family(db, existing.family_id)
+        # Audited in the same transaction as the revocation, so there is no state in which the
+        # family died and nothing records why. This is the one audit event the user has no
+        # other way to learn about: the 401 they get is byte-identical to every other refresh
+        # failure, on purpose, because telling the caller "reuse detected" would tell a thief
+        # they were caught.
+        record_event(
+            db,
+            AuditEventType.REFRESH_REUSE_DETECTED,
+            actor_user_id=existing.user_id,
+            metadata=ReuseDetectedMetadata(family_id=str(existing.family_id)),
+            resource_type="session",
+            resource_id=existing.family_id,
+        )
         db.commit()
         logger.warning(
             "refresh_token_reuse_detected",

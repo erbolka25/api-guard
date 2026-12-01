@@ -19,6 +19,7 @@ from app.api.rate_limit import (
 )
 from app.core.security import TokenConfig
 from app.db.session import get_db
+from app.models.audit import AuditEventType
 from app.models.user import normalize_email
 from app.schemas.auth import (
     LoginRequest,
@@ -27,6 +28,7 @@ from app.schemas.auth import (
     TokenPairResponse,
 )
 from app.schemas.user import UserCreate, UserRead
+from app.services.audit_service import LogoutMetadata, NoMetadata, record_event
 from app.services.auth_service import (
     EmailAlreadyRegisteredError,
     InvalidCredentialsError,
@@ -161,6 +163,15 @@ def login(
         # would charge a successful login to the account, so a user logging in normally would
         # throttle themselves.
         record_login_email_failure(request, email)
+        # Commit the audit row the service added for a failure against an EXISTING account.
+        # For an unknown address no row was added, so this commits nothing.
+        #
+        # Fail closed, deliberately: if this commit raises, the client gets a 500 instead of a
+        # 401. The alternative is a failed login that happened and left no record while the
+        # caller was told the normal thing, which is precisely the state an audit trail exists
+        # to prevent. The cost - a fault in the audit path is an outage of this endpoint - is
+        # stated in app/services/audit_service.py.
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             # Deliberately names both fields. "Unknown email" or "wrong password" would be the
@@ -172,6 +183,16 @@ def login(
     # A fresh family: this login is a new session, unrelated to any other the user may have
     # open, so revoking one later must not disturb the rest.
     issued = issue_token_pair(db, user, token_config)
+    record_event(
+        db,
+        AuditEventType.LOGIN_SUCCEEDED,
+        actor_user_id=user.id,
+        metadata=NoMetadata(),
+        resource_type="user",
+        resource_id=user.id,
+    )
+    # One commit for the session and its audit row: a login cannot be recorded without having
+    # happened, and cannot happen without being recorded.
     db.commit()
 
     # Both tokens travel in the response body and are never logged, never put in a URL (where
@@ -298,6 +319,14 @@ def logout(
     """
     revoked_refresh_tokens = revoke_session(db, caller.user, payload.refresh_token)
     revoke_access_token(db, caller.claims)
+    record_event(
+        db,
+        AuditEventType.LOGOUT,
+        actor_user_id=caller.user.id,
+        metadata=LogoutMetadata(revoked_session_count=revoked_refresh_tokens),
+        resource_type="session",
+        resource_id=caller.claims.family_id,
+    )
     # One commit for both, so a logout is all-or-nothing. A partial logout - access token
     # denied but the refresh family still live - is the worse of the two failure modes: the
     # user believes the session is over and the attacker can mint a new access token.
