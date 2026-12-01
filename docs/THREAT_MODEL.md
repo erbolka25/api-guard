@@ -716,11 +716,26 @@ for a row carrying a location and a device fingerprint.
 - A row cannot be corrected. If a bug writes a wrong event, the wrong event is permanent and
   the only remedy is a second row saying so — which nothing currently writes.
 
-**Revisit when:** the deployment has an owner who can answer the retention question, or the
-table passes a size worth measuring. The likely shape of the answer is a *partitioned* table
-with a documented retention period per partition and an explicit, audited, privileged job that
-drops old partitions — which keeps the application's role unable to delete anything while still
-having a policy.
+**Decided 2026-12-01 (owner): deferred to Phase 7/8, and no partitioning now.** The reasoning
+is that retention is a **deployment** decision, and this project does not yet have the thing a
+retention period is an answer to: an owner who can say how long the evidence must survive, and a
+deployment whose storage it has to fit. Partitioning the table today would be the opposite of
+cheap — it changes the schema, the migration story and every query plan, in exchange for an
+operational capability (dropping a partition) that nothing is scheduled to use. Building the
+mechanism before the policy exists would also quietly *make* the policy: whatever partition
+boundary was chosen would become the retention period by default.
+
+So the risk stays accepted and visible. What that costs, stated rather than softened: the table
+grows by one row per login, failed login, logout and reuse detection, forever, and nothing
+measures or alerts on it. The project will meet this as a capacity problem before it meets it as
+a security one.
+
+**Revisit when:** Phase 7 (security review) or Phase 8 (documentation/deployment), whichever
+first has a deployment owner to answer the question. The likely shape of the answer is still a
+*partitioned* table with a documented retention period per partition and an explicit, audited,
+privileged job that drops old partitions — which keeps the application's role unable to delete
+anything while still having a policy. Phase 2e matters here first: until the runtime role cannot
+delete from this table, a retention job and an attacker use the same privilege.
 
 ### R7 — A thief can read the security-events page until detection fires (ACCEPTED, Phase 2c-3)
 

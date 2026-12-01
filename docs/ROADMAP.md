@@ -36,14 +36,17 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4 done; 2d not started)
+## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4 done; 2d, 2e not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, refresh tokens with rotation and revocation, `get_current_user` dependency, `GET /api/v1/users/me`.
 
 Split into slices so each one ships with its own tests. **2d (GitHub push + CI) was moved
 here from Phase 9** by the project owner on 2026-11-30: the secret scan of git history has
 to precede the first push, and every later phase is then written under CI rather than
-retrofitted into it. Nothing else was renumbered.
+retrofitted into it. **2e (least-privilege database roles) was moved here from Phase 4c** on
+2026-12-01, for the same shape of reason: it makes 2c-3's audit trail enforced rather than
+advisory, and Phase 3 is where that trail starts carrying authorization decisions. Nothing else
+was renumbered.
 
 ### Phase 2a — User model, Argon2id hashing, registration ✅ Done (2026-11-30)
 
@@ -398,6 +401,60 @@ still accepted because a token stolen inside that window is fresh by constructio
 append-only trigger is advisory while the app connects as a database superuser, and that is
 demonstrated rather than assumed.
 
+### Phase 2e — Least-privilege database roles ⚪
+
+**Moved earlier by the project owner on 2026-12-01**, from Phase 4c to here: *before* Phase 3,
+immediately after 2d. The reason is that it is not an independent control - it is the half of
+2c-3's append-only audit trail that makes the other half true, and Phase 3 is where the audit
+trail starts carrying authorization decisions. Retrofitting the privilege split after a phase
+that adds eleven tables' worth of grants is strictly harder than doing it while the schema is
+three tables, and every phase after this one is then written against the privileges it will
+actually run with. It also unblocks two things recorded elsewhere: PostgreSQL RLS as defence in
+depth (Phase 7) is silently ineffective while the connection has `rolbypassrls`, and R6's
+eventual retention job needs a role that can delete from `audit_events` *without* the
+application having that privilege too.
+
+**The gap this closes, and it is the one that undermines another control.** As of 2026-12-01 the
+application connects as `apiguard`, which the `postgres` image creates as a **SUPERUSER** —
+verified, not assumed:
+
+```
+SELECT current_user, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls ...
+ current_user | rolsuper | rolcreatedb | rolcreaterole | rolbypassrls
+ apiguard     | t        | t           | t             | t
+```
+
+It is also the **owner** of both `apiguard` and `apiguard_test`. Three consequences:
+
+1. **The append-only audit trigger from 2c-3 is advisory, not enforced.** A superuser — or the
+   table's owner — can `ALTER TABLE audit_events DISABLE TRIGGER ALL` and then rewrite history
+   freely. The trigger stops application bugs and ordinary SQL injection; it does not stop the
+   role the application itself uses. An audit trail that the compromised process can edit is
+   not evidence.
+2. **`rolbypassrls = true`** means PostgreSQL Row-Level Security — evaluated as defence in depth
+   in Phase 7 — would be silently ineffective for this connection. The control would appear to
+   be configured and would do nothing.
+3. SQL injection anywhere, or any remote code execution in the web process, inherits `DROP
+   TABLE`, `COPY ... FROM PROGRAM` (command execution as the database OS user) and the ability
+   to read every other database on the cluster.
+
+**DoD:**
+- **Two distinct roles**, because they need opposite privileges: a **migration** role that owns
+  the schema and may run DDL, and a **runtime** role with `SELECT`/`INSERT`/`UPDATE`/`DELETE`
+  on exactly the tables it uses and no DDL, no ownership, no `SUPERUSER`, no `BYPASSRLS`, no
+  `CREATEROLE`
+- The runtime role's grant on `audit_events` is **`INSERT` and `SELECT` only** — no `UPDATE`, no
+  `DELETE`, no ownership. This is what turns 2c-3's trigger from advisory into enforced: the
+  application cannot disable a trigger on a table it does not own, and cannot bypass it with a
+  privilege it does not hold. **Two independent mechanisms, which is the point.**
+- `DATABASE_URL` uses the runtime role; `alembic` uses the migration role. The split is visible
+  in configuration, not a convention someone has to remember
+- Tested, not asserted: a test connects as the runtime role and proves `UPDATE audit_events`
+  and `DROP TABLE` are refused **by privilege**, separately from the trigger test
+- `REVOKE` on `PUBLIC` where the defaults are too generous (notably `CREATE` on `public`)
+- The roles are created by a checked-in script, so a fresh clone gets the same privileges rather
+  than whatever the last person typed
+
 ## Phase 3 — Authorization ⚪
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
@@ -407,6 +464,16 @@ demonstrated rather than assumed.
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
 - Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
 - Mass-assignment tests: forbidden fields → 422
+- **Audit coverage is an inventory, not a habit.** Every **state-changing** route (anything
+  that is not a read) either writes an audit event, or appears in an **explicit exemption list
+  with a reason** next to it. A test enumerates **all registered routes** from the app's own
+  router — not a hand-written list, which is the thing that drifts — and fails if a route is
+  neither audited nor exempt. Why mechanically: 2c-3 chose what to audit by thinking about it,
+  which works exactly until the phase that adds eleven routes at once, and the one nobody
+  thought about is the one whose absence from the trail is discovered during an incident. The
+  exemption list is as important as the coverage: "not audited" must be a decision with a
+  reason attached (`token_refreshed` and `rate_limited` already are), never an oversight that
+  looks identical to one.
 - **The first destructive action — workspace deletion or a member role change, whichever lands
   first — requires `auth_time` freshness through the existing 2c-4 gate.** Reuse it; do not build
   a second mechanism. Concretely: depend on `require_fresh_authentication`, read `auth_time` from
@@ -419,10 +486,14 @@ demonstrated rather than assumed.
 ## Phase 4 — Security controls ⚪
 
 **Deliverable:** Request size limits, security headers, security-relevant HTTP hardening, and
-the three items below, carried forward from the 2c-2 report as the owner's decisions
+the two items below, carried forward from the 2c-2 report as the owner's decisions
 (2026-12-01). Rate limiting on the auth routes, the generic error handler, log redaction and
 append-only audit events have **already landed** (2c-2 and 2c-3); what remains here is listed
 explicitly so the phase is not a vague "security controls" bucket.
+
+**4c (least-privilege database roles) is no longer here.** The owner moved it to **Phase 2e**,
+before Phase 3, on 2026-12-01 - it is the enforcing half of 2c-3's audit trail, and Phase 3 is
+where that trail starts carrying authorization decisions. 4a and 4b are unchanged.
 
 ### 4a — Bounded semaphore around Argon2 hashing (API4, T4.3)
 
@@ -467,49 +538,6 @@ argument is weak, but it is an unmetered path that an attacker can generate at w
   of each handler rather than in a dependency
 - `Content-Length` is not trusted on its own (it can lie, and a chunked request has none)
 - The 413/422 body carries the same minimal error shape as everything else
-
-### 4c — Least-privilege database roles (API8, ASVS V1/V14)
-
-**The gap this closes, and it is the one that undermines another control.** As of 2026-12-01 the
-application connects as `apiguard`, which the `postgres` image creates as a **SUPERUSER** —
-verified, not assumed:
-
-```
-SELECT current_user, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls ...
- current_user | rolsuper | rolcreatedb | rolcreaterole | rolbypassrls
- apiguard     | t        | t           | t             | t
-```
-
-It is also the **owner** of both `apiguard` and `apiguard_test`. Three consequences:
-
-1. **The append-only audit trigger from 2c-3 is advisory, not enforced.** A superuser — or the
-   table's owner — can `ALTER TABLE audit_events DISABLE TRIGGER ALL` and then rewrite history
-   freely. The trigger stops application bugs and ordinary SQL injection; it does not stop the
-   role the application itself uses. An audit trail that the compromised process can edit is
-   not evidence.
-2. **`rolbypassrls = true`** means PostgreSQL Row-Level Security — evaluated as defence in depth
-   in Phase 7 — would be silently ineffective for this connection. The control would appear to
-   be configured and would do nothing.
-3. SQL injection anywhere, or any remote code execution in the web process, inherits `DROP
-   TABLE`, `COPY ... FROM PROGRAM` (command execution as the database OS user) and the ability
-   to read every other database on the cluster.
-
-**DoD:**
-- **Two distinct roles**, because they need opposite privileges: a **migration** role that owns
-  the schema and may run DDL, and a **runtime** role with `SELECT`/`INSERT`/`UPDATE`/`DELETE`
-  on exactly the tables it uses and no DDL, no ownership, no `SUPERUSER`, no `BYPASSRLS`, no
-  `CREATEROLE`
-- The runtime role's grant on `audit_events` is **`INSERT` and `SELECT` only** — no `UPDATE`, no
-  `DELETE`, no ownership. This is what turns 2c-3's trigger from advisory into enforced: the
-  application cannot disable a trigger on a table it does not own, and cannot bypass it with a
-  privilege it does not hold. **Two independent mechanisms, which is the point.**
-- `DATABASE_URL` uses the runtime role; `alembic` uses the migration role. The split is visible
-  in configuration, not a convention someone has to remember
-- Tested, not asserted: a test connects as the runtime role and proves `UPDATE audit_events`
-  and `DROP TABLE` are refused **by privilege**, separately from the trigger test
-- `REVOKE` on `PUBLIC` where the defaults are too generous (notably `CREATE` on `public`)
-- The roles are created by a checked-in script, so a fresh clone gets the same privileges rather
-  than whatever the last person typed
 
 ### Carried over from the original Phase 4 scope
 
