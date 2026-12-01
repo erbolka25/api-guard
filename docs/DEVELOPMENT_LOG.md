@@ -4,7 +4,479 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-01 (later) — Phase 2c-2: rate limiting on the auth routes + token cleanup command ✅
+## 2026-12-01 (latest) — Phase 2c-3: audit events, family-bound access tokens, security-events ✅
+
+Two owner decisions landed first, then 2c-3. **Phase 2c is complete.**
+
+### Owner decisions, implemented before any 2c-3 code
+
+**1. The three 2c-2 gaps written into Phase 4** (`792253d`) — a bounded semaphore around Argon2
+hashing, request body size limits plus the unmetered 422 path, and least-privilege database
+roles. Each got a DoD rather than joining a vague "security controls" bucket. Two items were
+flagged for *design before code*: the hash semaphore's refusal status is a real choice (503 and
+429 tell an attacker different things about whether they are throttled or the box is busy), and
+its interaction with the D4 timing equaliser has to be analysed first — a semaphore acquired
+only on the real password path would reintroduce exactly the oracle D4 exists to close, because
+queueing changes response time.
+
+**2. The design correction** (`25b40e3`), below, which is the more important of the two.
+
+### THE CORRECTION: the freshness gate did not hold
+
+Yesterday's design said a thief cannot read the security-events page because the gate requires a
+*fresh password login* and the thief holds only refresh tokens. **That was wrong**, and the way
+it was wrong is the lesson.
+
+An access token is **self-contained**. It carried `sub`, `jti`, `exp`, `iat`, `iss`, `aud`,
+`type` — and nothing tying it to the refresh family it came from. Reuse detection revokes the
+family, which stops the thief **minting new** access tokens and does nothing to the one the
+triggering rotation already handed them: still signed, still unexpired, absent from the `jti`
+deny-list (only logout writes to that). So for up to 15 minutes the thief holds a working
+credential, which is long enough to read the page and learn they were detected — the single
+fact the whole design exists to withhold.
+
+**It also corrects a stronger claim in the 2c-1 log**, which said revoking the family "kills the
+attacker's `R2` as well". True of `R2` *the refresh token*, false of the access token minted
+beside it. Reuse detection ended a thief's ability to **renew** access, not their access. The
+distinction was invisible because every test asked whether a *refresh* still worked.
+
+The freshness gate would not have saved it either. A thief who stole the **login response**
+holds both tokens — they arrive in one JSON body, so a leaked log or a compromised device yields
+both — and that access token's family came from a genuine password verification, so under the
+recorded design's inherited `auth_time` it was *fresh by construction*. More basically, it was a
+gate reading a claim out of a token the attacker is holding, which is the same mistake as
+trusting `sub` without checking the signature, one level up.
+
+**The lesson, recorded because it is why designs get written down before being built:** the
+original reasoning asked *"what does the attacker not have?"* (the password) and stopped. The
+question that catches this is **"what does the attacker still hold that we have not looked
+at?"** — and the answer was a credential this project's own docstrings describe as impossible to
+un-issue.
+
+### Family-bound access tokens (`fid`)
+
+Every access token now carries `fid`, the id of the refresh family it was minted from. It is in
+`REQUIRED_CLAIMS` **and** the independent presence check, and it is parsed to a UUID with the
+same care as `sub` — the value goes straight into a database predicate, so a non-UUID has to be
+a token rejection rather than an exception in the query layer, where it would surface as a 500
+(an availability bug and, since a 500 is distinguishable from a 401, an oracle).
+
+`family_id` is a **required parameter** of `create_access_token` with no default. A default
+would let a caller mint a token with no family, or with a placeholder family nothing ever
+revokes, which is precisely the hole reintroduced by convenience.
+
+The check is one predicate: a family is alive while some row in it has `revoked_at IS NULL`.
+That covers reuse detection, logout **and** a deactivated subject at once, and it needed no new
+state — `refresh_tokens` already recorded the fact. What was missing was a way to **ask**.
+
+**The cost:** one extra indexed lookup per authenticated request. `family_id` is already
+indexed and the query selects a constant with `LIMIT 1`, so it is an index probe that stops at
+the first live row, on a connection already open for the two reads the request does anyway. We
+pay it because a revocation mechanism that takes effect in 15 minutes is not revocation — it is
+a shorter expiry with extra steps. Not merged into the user lookup as a join, because the two
+answer independent questions and fail for different reasons and D6 requires the log to say
+which; if profiling ever demands it, the right shape is one query with three labelled `EXISTS`
+columns, not a join that loses the labels.
+
+**Two things the correction did not anticipate, both found by running it:**
+
+1. **The check's position matters for the log, not for security.** Placed before
+   `get_active_user`, a *deleted* user's token is refused by the family check — deleting a user
+   cascades away their refresh rows — and the log says `token_family_revoked` instead of
+   `token_subject_not_servable / deleted`, collapsing two of D6's six reasons. Caught by the D6
+   test, not by review. Moved after the user lookup, with the reason written into the code so
+   nobody tidies the order back.
+2. **Logout had a second hole of the same shape.** It denies the `jti` of *the token used to
+   make the logout request*. A client that had refreshed first holds an **earlier** access
+   token, unexpired, whose `jti` nobody ever wrote down — and it kept working after "log out".
+   2c-1 closed the obvious version of "logged out is a lie" and left this one. Both mechanisms
+   are now kept: the deny-list survives a purged family, the family check survives a missing
+   deny-list row.
+
+### `audit_events`: append-only in the database, and what that does not buy
+
+Append-only is enforced by **triggers**, not by a convention in the service layer — the service
+layer is what gets a bug, and "we only ever insert" is a statement about today's code rather
+than about the table.
+
+The refusing trigger is **statement-level**, and the second reason is the one that matters:
+`TRUNCATE` does not fire row-level triggers *at all*, so a row-level trigger alone would have
+left the single fastest way to erase the whole table completely unguarded. (It also means
+`DELETE ... WHERE false` is refused rather than silently succeeding, so "did the delete fail?"
+stays a reliable signal.)
+
+Verified against the real database:
+
+```
+UPDATE   -> ERROR: audit_events is append-only: UPDATE is not permitted
+DELETE   -> ERROR: audit_events is append-only: DELETE is not permitted
+TRUNCATE -> ERROR: audit_events is append-only: TRUNCATE is not permitted
+bad type -> ERROR: violates check constraint "ck_audit_events_event_type_allowed"
+```
+
+**What it does not stop is demonstrated, not asserted**, because the application connects as a
+role that owns the table:
+
+```
+ALTER TABLE audit_events DISABLE TRIGGER ALL;   -- ALTER TABLE
+DELETE FROM audit_events;                       -- DELETE 1
+ALTER TABLE audit_events ENABLE TRIGGER ALL;    -- ALTER TABLE
+rows_before: 1    rows_after: 0
+```
+
+Three statements and the history is gone. So the trigger stops application bugs and ordinary SQL
+injection — an injected `DELETE` trips it unless the attacker also thinks to disable it — and
+does not stop anyone who can issue DDL. **Phase 4c is the other half**, and the control is
+marked amber in OWASP_MAPPING rather than green until it lands.
+
+### THE PROBLEM THAT COST THE MOST: `ON DELETE SET NULL` is an `UPDATE`
+
+Migration 0004 shipped with `actor_user_id ON DELETE SET NULL` and a trigger refusing every
+`UPDATE`. **A referential `SET NULL` action is implemented as an `UPDATE`.** So from 0004
+onwards, deleting a user who had ever done anything failed with `audit_events is append-only:
+UPDATE is not permitted` — which is exactly the `ON DELETE RESTRICT` behaviour the model
+docstring **explicitly rejects**, reached by accident through a different mechanism.
+
+It surfaced as **18 failures in `test_register.py`**, all asserting zero users, because the
+`writes_committed` concurrency tests could no longer clean up after themselves and left two
+committed rows in the test database. The failing tests had nothing to do with audit events,
+which is what made it worth chasing rather than patching.
+
+This is not a PostgreSQL detail. It is the direct collision of two requirements that cannot both
+hold unqualified — *rows never change* and *we can remove the actor from old rows* — because
+**anonymisation is a mutation**.
+
+Resolved in migration 0005 by a row-level `UPDATE` trigger permitting exactly one transition:
+every other column byte-identical (`IS NOT DISTINCT FROM`, so NULLs compare equal),
+`actor_user_id` going non-NULL → NULL and never the reverse, **and no `users` row with that id
+existing**. That last condition is what keeps the carve-out narrow and is the reason it is
+acceptable: without it, anyone able to `UPDATE` this table could anonymise history at will —
+erasing *who* from every row while leaving *what* intact, which is most of the value of an audit
+trail. With it, reaching the permitted transition requires the user to already be gone, and
+deleting a user is a far larger and louder act than editing a log line.
+
+Verified:
+
+```
+DELETE FROM users WHERE email IN (...)   -> DELETE 2, audit rows anonymised, events intact
+UPDATE audit_events SET event_type = ... -> ERROR: UPDATE is only permitted to drop the
+                                            actor of a deleted user
+```
+
+The alternative — drop the FK and let `actor_user_id` dangle, like `workspace_id` — gives
+absolute immutability at the cost of making erasure of attribution impossible rather than merely
+unimplemented. Recorded as the opposite trade, because choosing between them is policy.
+
+**A consequence worth knowing:** an append-only table **cannot be cleaned up by a test that
+commits.** The two `writes_committed` concurrency tests therefore leave audit rows in the test
+database permanently. No test in this phase asserts on the whole table — every query is scoped
+to the user the test created — which is the same discipline the endpoint itself needs.
+
+### `clock_timestamp()`, not `now()` (migration 0006)
+
+`event_time` defaulted to `now()`, which in PostgreSQL is **`transaction_timestamp()`**: the
+moment the *transaction* started, identical for every statement inside it. Right for almost
+every column in this schema and wrong for an audit trail.
+
+Two consequences. Two audit rows written in one transaction would be **indistinguishable in
+time** — today at most one row is written per request, so production ordering happens to be
+fine, but Phase 3 writes several per action and would have inherited the bug. And the ordering
+tiebreak is a **random UUID**: `ORDER BY event_time DESC, id DESC` is *stable*, which is all
+keyset pagination needs to avoid duplicating or skipping rows, but when the timestamps tie the
+resulting order is arbitrary rather than chronological — and a user reading their own security
+history in an order unrelated to when things happened is being shown the opposite of what they
+asked for.
+
+Found by the test suite: the first ordering assertion failed because *every* audit row in a test
+shares the fixture transaction's start time.
+
+`clock_timestamp()` is the wall clock at the moment the statement runs. What is given up is
+transaction consistency on this one column, which is the correct trade — an audit event's time
+is a fact about the world, not about our transaction boundaries — so it is changed on this table
+and nowhere else.
+
+### `alembic check` caught a second thing
+
+After 0006, `alembic check` reported `Detected removed index 'ix_audit_events_actor_time'`: the
+index existed in the database (created by raw SQL in 0004) and not in the model's metadata, so
+the **next autogenerate would have wanted to DROP it** — a silent performance cliff on the
+endpoint's keyset query, delivered by a migration nobody would read closely because it looked
+like cleanup. Now declared on the model as well, and `alembic check` reports no drift. This is
+the first use of `alembic check` in the project and it earned its place immediately.
+
+### What is audited, and the two deliberate omissions
+
+**Audited:** `user_registered`, `login_succeeded`, `logout`, `refresh_reuse_detected`, and
+`login_failed` **only for addresses that exist**.
+
+**`login_failed` for an unknown address writes no row.** Two reasons. *An attacker controls the
+volume* — anybody can POST a thousand made-up addresses, and the table is append-only **by
+design**, so there is no cleanup path to lean on: the control that makes it evidence is the same
+control that makes unbounded growth unfixable. An audit table an anonymous caller can inflate is
+a denial-of-service target wearing a compliance badge. And *every row should tie to a real
+account* — `actor_user_id` is what makes a row reachable (the endpoint filters on it, an
+investigation pivots on it), so a row for an address that was never registered has nobody to
+attribute it to and nobody to show it to.
+
+**`rate_limited` and `token_refreshed` are not audited**, for the two halves of the same
+argument. `rate_limited` is entirely attacker-driven, so a row per refusal hands an anonymous
+caller a write amplifier on an append-only table — using the rate limiter, whose whole job is to
+*bound* attacker-driven work, as the trigger. `token_refreshed` is legitimate and relentless:
+every client, every fifteen minutes, forever. It would be the overwhelming majority of rows and
+would bury the handful that mean something — a page where a user scrolls past two hundred "token
+refreshed" lines to find "a session token was reused" has made the important event *harder* to
+see.
+
+Both reduce to one sentence worth keeping: **an audit trail is only evidence if a reader can find
+the signal in it, and only durable if an attacker cannot choose how fast it grows.**
+
+### Fail closed
+
+Every audit insert shares the action's transaction, so if it raises, the action rolls back and
+the caller gets a **500 rather than a 200**. Between "the action did not happen" and "the action
+happened invisibly", the first is recoverable — the client retries — and the second is
+permanent. The cost is stated rather than discovered: **a fault in the audit path is an outage of
+the audited endpoints.** Integrity over availability, which is the right way round for
+authentication and would not obviously be right for a read-only reporting endpoint, so it is a
+decision about *these* events and not a principle.
+
+Tested on logout *and* login. The logout test is the stronger one because the effect is
+observable: after the 500, the refresh family must still be live.
+
+**What that test does and does not prove, stated in the test itself.** The rollback is performed
+*by the test*. In production it is `get_db`'s: the session is yielded from inside
+`with session_factory() as session:`, so when the route raises, FastAPI closes the generator, the
+context manager exits, `Session.close()` runs and the pending work is discarded. The integration
+fixture deliberately overrides `get_db` to hand every request the **same** session — that is
+what keeps a test inside one rolled-back transaction — so the uncommitted revocation survives
+between requests there in a way it never does in a server. Without the explicit rollback, the
+next refresh in the test sees the pending `revoked_at` and reports reuse. So what is proved is
+the part that matters and the part the test can see: **the revocation was never committed.** The
+per-request teardown is a property of `get_db` and SQLAlchemy's context manager, read rather
+than exercised, and it is named here instead of being claimed as covered.
+
+### `GET /users/me/security-events`
+
+**No user identifier exists in the route** — no path parameter, no query parameter, no body
+field. Identity comes from `CurrentUser`, resolved from a verified token in one place. That is
+deliberately stronger than adding an authorization check to `/users/{id}/security-events`: a
+check can be forgotten or be subtly wrong about which id it compares, and the classic API1 bug
+is a handler that loads by a path id and forgets to ask whose it is. Here there is no input to
+get the check wrong about. The scoping predicate also lives in the query's `WHERE` clause, so no
+intermediate value ever holds another user's row — two independent reasons, and a test asserts
+against the **OpenAPI schema** that no `user_id` parameter exists, so the day somebody adds one
+"for admin convenience" it fails.
+
+**Keyset, not `OFFSET`, and the decisive reason is correctness rather than cost.** These rows
+arrive *while the user is reading them* — a login, a failed attempt, a logout. With `OFFSET`, a
+row inserted between page 1 and page 2 shifts everything down, so the last row of page 1 is
+served again as the first row of page 2; a deleted row would skip one. A user auditing their own
+account for signs of intrusion is precisely the person who must not be shown a list that
+silently duplicates or drops entries. The cost argument stands too: `OFFSET n` produces and
+discards *n* rows, so a deep offset is one cheap request for an attacker and an expensive scan
+for us.
+
+The cursor is opaque **by contract, not by obscurity**, and deliberately **unsigned**: signing
+would imply the value is trusted, and it is not — the query is scoped to the authenticated
+caller whatever the cursor contains, so the worst a forged cursor can do is move the caller's own
+window. A test hands user B a cursor built from a year-2999 timestamp and a random id — the most
+permissive cursor there is — and B still sees only B's rows.
+
+The response is a **three-field allow-list** with a server-rendered summary and no raw metadata,
+so the day somebody adds a field to a metadata schema it does not silently appear in an API
+response.
+
+**The first BOLA test in this project**, and its shape is the one Phase 3 should copy: two real
+users, **both with data**, asserting B sees exactly B's events — the right rows, not merely not
+the wrong ones. A filter that returned nothing at all would pass a test that only checked for
+absence.
+
+### Non-vacuity probes (real output)
+
+Round one, mutating application code:
+
+```
+> PROBE A: remove the family-revocation check from get_current_caller
+6 failed, 22 passed in 11.13s
+
+> PROBE B: remove actor_user_id from the security-events WHERE clause (the BOLA filter)
+8 failed, 12 passed in 7.16s
+
+> PROBE C: drop the id tiebreak from the keyset ORDER BY
+20 passed in 6.99s          <- NO FAILURES
+
+> PROBE D: drop the event_type CHECK constraint from the model
+27 passed in 2.93s          <- NO FAILURES
+```
+
+**Two probes found gaps, and one of them was in my own probe design.** Probe D was simply wrong:
+the `CHECK` constraint lives in the *database*, and removing it from `__table_args__` changes
+nothing at runtime — `__table_args__` only feeds autogenerate. Probe C was a real discovery:
+removing `id` from the `ORDER BY` changes nothing because `ix_audit_events_actor_time` is
+`(actor_user_id, event_time DESC, id DESC)`, so an index scan supplies that order whether the
+query asks for it or not. The tiebreak in the `ORDER BY` is **redundant with today's index** and
+protects only against the index changing.
+
+What is *not* redundant is the `id` in the **cursor comparison**, and nothing covered it. Added
+`test_events_sharing_a_timestamp_are_each_served_exactly_once` — three rows with an identical
+`event_time`, walked one page at a time so every boundary falls inside the tie — then re-probed
+against the database:
+
+```
+> PROBE C': compare the cursor on event_time only, dropping the id tiebreak
+1 failed, 20 passed in 8.02s
+  FAILED test_events_sharing_a_timestamp_are_each_served_exactly_once
+
+> PROBE D': drop the event_type CHECK constraint from the DATABASE
+1 failed, 26 passed in 3.23s
+  FAILED test_an_event_type_outside_the_allow_list_is_refused_by_the_database
+
+> PROBE E': drop the append-only triggers from the DATABASE
+5 failed, 22 passed in 3.09s
+  FAILED test_update_on_audit_events_is_refused_by_the_database
+  FAILED test_delete_on_audit_events_is_refused_by_the_database
+  FAILED test_truncate_on_audit_events_is_refused_by_the_database
+  FAILED test_anonymisation_is_refused_while_the_user_still_exists
+  FAILED test_attribution_cannot_be_invented_or_moved
+
+> PROBE F': drop the keyset index from the DATABASE
+21 passed in 7.31s          <- correct: correctness must not depend on an index
+```
+
+Probe F' passing is the right result and worth stating: the index is a **performance** control,
+and every correctness property holds without it. A test that failed when the index was dropped
+would be testing the query plan.
+
+Schema restored and verified afterwards: `2 triggers, 1 check, 1 index`. `git status --short`
+empty, so no probe was left in the tree.
+
+### Test results (real output)
+
+```
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+
+> .venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+
+> .venv\Scripts\python.exe -m pytest -v
+============================ 364 passed in 44.80s =============================
+
+> for i in 1..20: pytest -q tests/integration/test_refresh_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+
+> for i in 1..20: pytest -q tests/integration/test_register_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+```
+
+364 = 307 before this phase + **57 new**: 8 family-bound-token tests, 27 audit-event tests, 21
+security-events tests, and 1 extra case the missing-claim test picked up automatically because it
+is parametrised over `REQUIRED_CLAIMS` itself and `fid` joined the tuple. No skips, no
+deselections.
+
+### Dependency audit (real output)
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+exit=0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+exit=0
+```
+
+**No dependency was added**, again. `uuid`, `base64`, `hashlib`, SQLAlchemy and Pydantic cover
+all of it.
+
+### The database role the application uses today
+
+Asked for explicitly, and the answer is the reason Phase 4c exists:
+
+```
+SELECT current_user, session_user, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls ...
+ current_user | session_user | rolsuper | rolcreatedb | rolcreaterole | rolbypassrls
+ apiguard     | apiguard     | t        | t           | t             | t
+
+SELECT d.datname, pg_get_userbyid(d.datdba) AS owner ...
+ apiguard      | apiguard
+ apiguard_test | apiguard
+```
+
+The application connects as **`apiguard`, a SUPERUSER with `rolbypassrls`, which also owns both
+databases.** `POSTGRES_USER` in the `postgres` image creates a superuser; nothing in this project
+ever created a lesser role. Three consequences: the append-only trigger is advisory (demonstrated
+above); the Row-Level Security evaluation planned for Phase 7 would appear configured and do
+nothing, because `rolbypassrls` is set; and SQL injection or RCE in the web process inherits
+`DROP TABLE`, `COPY ... FROM PROGRAM` (command execution as the database OS user) and read access
+to every other database on the cluster.
+
+### Problems found and fixed
+
+1. **`ON DELETE SET NULL` vs the append-only trigger** — the big one, written up above. Found via
+   18 unrelated failures in `test_register.py`.
+2. **The family check's position collapsed two of D6's six log reasons.** Caught by the D6 test.
+3. **`now()` is `transaction_timestamp()`**, so every audit row in one transaction shares a time
+   and the user-visible ordering fell back to a random UUID. Found by an ordering assertion.
+4. **`alembic check` found a model/database index drift** that would have had the next
+   autogenerate drop the endpoint's index.
+5. **Two of my own non-vacuity probes were badly designed** (mutating the model where the control
+   lives in the schema), and fixing them exposed a genuine coverage gap in the cursor comparison.
+6. **Two of my own tests tripped the real rate limits** — nine failed logins against one address
+   is six more than 2c-2 permits. Raised through `Settings`, which is legitimate where overriding
+   the Argon2 floor would not be: the limiter's numbers are policy configuration, not a security
+   floor, which is exactly why production refuses `RATE_LIMIT_ENABLED=false` but accepts any
+   limit.
+7. **`TestClient` re-raises server exceptions by default**, so the fail-closed tests saw a
+   `RuntimeError` instead of the 500 the server really sent. Fixed with
+   `raise_server_exceptions=False`, which is also the only way to assert the 500 body does not
+   narrate the cause.
+
+### What was NOT checked
+
+- **The append-only trigger is advisory today** (see the role above). Demonstrated, not
+  theorised. Nothing in this phase tests what a *least-privileged* role can do, because no such
+  role exists yet — Phase 4c.
+- **No retention or deletion policy** (accepted risk **R6**). The table grows forever, nothing
+  measures it, nothing alerts on it, and a wrong event is permanent — the only remedy would be a
+  second row saying so, which nothing writes.
+- **A thief reads the security-events page until detection fires** (accepted risk **R7**). The
+  window is theft-until-next-refresh, which is R2's window, and this phase does not shorten it.
+- **No notification push.** The page is pull-only — no email, no device notification — so the gap
+  between a theft and the owner noticing is bounded by their curiosity. There is no email channel
+  in this project.
+- **No freshness claim.** Deliberately not implemented; the reasoning and the trap (stamping
+  `auth_time` at rotation instead of at password verification, which fails open and silently) are
+  in THREAT_MODEL R7.
+- **Audit writes are not tested under concurrency.** Two simultaneous logins by one user write
+  two rows, which is correct by construction (independent inserts, no shared predicate), but it
+  is reasoned rather than raced — the same gap 2a had before its concurrency proof.
+- **`workspace_id` has no foreign key** until Phase 3, so nothing stops a garbage value in it.
+  Nothing writes it yet.
+- **The `event_time` ordering is approximate under clock adjustment.** Neither
+  `clock_timestamp()` nor `now()` is monotonic if the cluster's clock moves, and neither is commit
+  order. True of every timestamp column in this schema.
+- **`alembic check` is not in CI**, so the drift it caught today is caught only when somebody runs
+  it. Phase 2d.
+- **No test for a user with thousands of events.** Pagination is correct at page sizes of 1-3 over
+  a dozen rows; nothing exercises the index at a scale where a plan change would show.
+- **Audit rows accumulate in the test database** and cannot be removed, because the trigger is
+  real. Harmless — they are anonymised and carry no secrets — but it means the test database grows
+  with every `writes_committed` run.
+- **Nothing verifies that every audited action is audited.** The tests assert that the five
+  implemented events fire; nothing fails if a *future* security-relevant action is added without
+  an audit call. That is the route-inventory shape of test, and it belongs in Phase 5.
+
+### Next task
+
+**Phase 2d — full git-history secret scan, first push to GitHub, CI.** Not started. The scan has
+to happen *before* the first push: once history is on a remote, a secret in an old commit is not
+removable by deleting a file — it has to be rotated, possibly after it has already been cloned or
+indexed.
+
+---
+
+## 2026-12-01 (phase 2c-2) — Phase 2c-2: rate limiting on the auth routes + token cleanup command ✅
 
 Three owner decisions landed first as one commit, then 2c-2.
 
