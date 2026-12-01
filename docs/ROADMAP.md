@@ -36,7 +36,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 done; 2c-2/2d not started)
+## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4 done; 2d not started)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, refresh tokens with rotation and revocation, `get_current_user` dependency, `GET /api/v1/users/me`.
 
@@ -288,18 +288,113 @@ Full write-up in THREAT_MODEL.md under CORRECTION; the missed threat is now T2.9
       notification — so the window between a theft and the owner noticing is bounded by their
       curiosity. Not scheduled; there is no email channel in this project.
 
+### Phase 2c-4 — Step-up authentication freshness on the security-events endpoint ✅ Done (2026-12-01)
+
+**Deliverable:** a `refresh_token_families` table (migration 0007) giving every login session a
+row that carries `auth_time` — the moment the **password** was verified — and a freshness
+requirement on `GET /api/v1/users/me/security-events`: a valid, unrevoked family **and** a
+password verification within `SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES` (default 10, bounded 1–60),
+read from the **database** and never from a token claim.
+
+**Why it exists.** It narrows accepted risk **R7**, which 2c-3 left open: before reuse detection
+fires, a thief holding an access token from a live family is indistinguishable from the owner and
+can read the owner's history — including whether anything has been detected yet. The `fid` check
+cannot see them, because the family really is alive.
+
+**Why it is the gate 2c-3 rejected, built differently.** The 2c-3 correction rejected a freshness
+gate on two grounds. One of them — that it would read a claim out of a token the attacker holds —
+is a reason to build it differently, and this version reads server state. The other — that `fid`
+closes the hole the gate was aimed at — still stands, and this gate is aimed at the *adjacent*
+window instead. Full write-up in THREAT_MODEL.md.
+
+**DoD:**
+- [x] `refresh_token_families(id, user_id, auth_time, created_at, revoked_at)`, and
+      `refresh_tokens.family_id` is now a real **foreign key**, so a token cannot name a session
+      that does not exist
+- [x] Migration 0007 backfills existing families from the rows that imply them: `auth_time` =
+      `MIN(created_at)`, revoked **only** when every token in the family is revoked (which is
+      exactly the old predicate, so existing sessions answer the same as before), and
+      `GROUP BY family_id, user_id` so a family spanning two users fails **loudly**
+- [x] `auth_time` is written by `start_session()` **only**, called from exactly one place (the
+      login route, after `authenticate_user()` returns). `issue_token_pair(family_id=None)` was
+      renamed to `start_session()` so that "a new session" is no longer expressed by *omitting*
+      an argument
+- [x] Rotation carries the family forward by reference and has **no** parameter, keyword or clock
+      that could reach `auth_time`
+- [x] The fail-open trap in the schema change is handled in **two** independent ways: an unknown
+      `family_id` reads as **revoked** (so a forged `fid` and a purged family both refuse), and
+      cleanup deletes a family as soon as its last token row is gone. The old predicate ("no live
+      token row remains") was fail-closed *by accident* for a purged family; the new one would be
+      fail-**open** there
+- [x] `revoke_family()` revokes the parent row **and** the token rows — not redundant: reuse
+      detection asks whether the presented token's own row was already revoked, so leaving the
+      rows live would turn detected reuse into "unknown token" and stop the audit event being
+      written
+- [x] The `fid` check is now one **primary-key** lookup instead of an indexed scan
+- [x] A stale session gets **401** with `WWW-Authenticate: Bearer
+      error="insufficient_user_authentication", max_age="600"` (RFC 9470) and the **same generic
+      body** as every other 401. 401 rather than 403 because the deficiency is in the
+      authentication and the caller can fix it by re-entering their password; 403 is RFC 6750's
+      `insufficient_scope`, where re-authenticating cannot help
+- [x] The cost of that header is recorded rather than hidden: it is the one place this project
+      sends an RFC 6750 error code, so this 401 is distinguishable. It is not a *new* oracle —
+      `GET /users/me` already answers 200 for a live token — and the body stays byte-identical
+- [x] **The gate is a gate, not an expiry**: a stale caller still passes `GET /users/me` and can
+      still rotate, asserted. Otherwise this setting would silently become the maximum session
+      length
+- [x] Time is a request dependency (`deps.get_now`), so one request has one instant and the
+      tests own the clock. It governs `auth_time` and the comparison **only**: tokens keep the
+      wall clock, because an `iat` from a faked-forward clock is an `ImmatureSignatureError` from
+      PyJWT — found on the first run of the new tests
+- [x] Behavioural tests, **no sleeps**: a fresh login reads 200; the **same** token is refused
+      once the login is too old; 30 rotations over 30 minutes stay stale; 10 rotations leave
+      `auth_time` **byte-identical** with no second family; a stolen refresh token rotated 12
+      times never becomes fresh; a new password login creates a new family with a later
+      `auth_time`; two sessions of one user have **independent** `auth_time`; the **configured**
+      window is the one enforced
+- [x] Structural tests (`tests/unit/test_auth_time_invariant.py`): `auth_time` has **exactly one
+      writer** in the whole application and it is inside `start_session()`; no `UPDATE` statement
+      sets it; the column is declared exactly once so the other two cannot pass vacuously. A
+      behavioural test can only prove *today's* rotation path leaves it alone
+- [x] **Non-vacuity probe, and it found a real hole.** Making rotation stamp `auth_time` left the
+      rotation tests **passing**: a buggy rotation writes the wall clock, and the fake clock
+      started at the wall clock too, so the bug's instant and the login's instant were the same
+      one. Fixed by starting the test clock 12 hours **behind** the wall clock (a wall-clock write
+      then lands in its future and reads as fresh) and by adding a second rotation test that uses
+      **no injected clock at all** and ages the session by backdating `auth_time`. After the fix
+      the probe fails **6** tests; the endpoint had been returning 200 with the user's sign-in
+      history
+- [x] `alembic check` reports no model/database drift
+- [x] `ruff check .` clean, **384/384** tests pass (170 unit, 214 integration), concurrency
+      **20/20**, `pip-audit` clean on both locks
+- [ ] **Accepted risk R7 (narrowed, not closed):** freshness does **nothing** in the first N
+      minutes after a genuine login — a token stolen inside that window belongs to a session
+      whose password really was just verified, so it *is* fresh. What covers that case is the
+      `fid` check plus reuse detection. Freshness and `fid` cover adjacent windows and neither
+      covers the other's. THREAT_MODEL R7.
+- [ ] **Open:** a thief who stole the **password** passes every gate, now and under any future
+      design.
+- [ ] **Open:** the gate is still pull-only — no push notification exists, so time-to-discovery
+      is bounded by the owner's curiosity.
+- [ ] **Open:** freshness depends on this deployment's clock. A backwards clock step makes recent
+      sessions read fresh for the length of the step (a negative age is deliberately admitted),
+      and nothing here detects clock tampering by someone who already controls the host.
+
 ### Phase 2c — complete (2026-12-01)
 
-All three sub-phases are done: 2c-1 (refresh rotation, reuse detection, logout, revocation),
+All four sub-phases are done: 2c-1 (refresh rotation, reuse detection, logout, revocation),
 2c-2 (rate limiting, token cleanup command), 2c-3 (audit events, family-bound access tokens,
-security-events endpoint). **364 tests**, `ruff` clean, both concurrency tests 20/20,
+security-events endpoint), 2c-4 (a row per session carrying `auth_time`, and step-up freshness
+on the security-events endpoint). **384 tests**, `ruff` clean, both concurrency tests 20/20,
 `pip-audit` clean on both locks.
 
 Seven accepted risks are open and documented with revisit conditions: **R1** (registration
 enumeration, now bounded), **R2** (concurrent refresh reads as theft), **R3** (cleanup has a
 tool but no schedule), **R4** (limiter state is per process — one uvicorn worker), **R5**
 (per-email throttle can slow a victim), **R6** (no audit retention policy), **R7** (a thief
-reads the security page until detection fires). Two controls are **amber pending Phase 4c**: the
+reads the security page until detection fires — **narrowed** by 2c-4 from "until the owner's
+next refresh" to "the first 10 minutes after the login that produced the stolen session", and
+still accepted because a token stolen inside that window is fresh by construction). Two controls are **amber pending Phase 4c**: the
 append-only trigger is advisory while the app connects as a database superuser, and that is
 demonstrated rather than assumed.
 

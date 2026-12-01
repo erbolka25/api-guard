@@ -735,25 +735,107 @@ including here, immediately rather than within its remaining 15 minutes. So the 
 **from the theft until the owner's next refresh**, which is exactly R2's window. Nothing in this
 phase shortens it, and the phase does not claim to.
 
-**Why the obvious mitigation was dropped.** The original design (recorded and corrected earlier
-in this document) gated the endpoint on a *fresh password login*, reasoning that a thief holds
-tokens and not the password. That reasoning was wrong in two ways: a thief who stole the login
-*response* holds both tokens, and the access token's family came from a genuine password
-verification — so under an inherited `auth_time` it would be "fresh" by construction. And more
-basically, it was a gate reading a claim out of a token the attacker is holding, rather than
-checking server state.
+**Why the obvious mitigation was dropped — and what was built instead (2c-4).** The original
+design (recorded and corrected earlier in this document) gated the endpoint on a *fresh password
+login*, reasoning that a thief holds tokens and not the password. That reasoning was wrong in two
+ways: a thief who stole the login *response* holds both tokens, and the access token's family
+came from a genuine password verification — so under an inherited `auth_time` it would be "fresh"
+by construction. And more basically, it was a gate reading a claim out of a token the attacker is
+holding, rather than checking server state.
 
-A freshness gate could still be added **on top of** the family check, and it would narrow this
-risk: it would require a thief to act within N minutes of a real password login rather than at
-any point before the owner's next refresh. It is not implemented because getting the inheritance
-rule wrong — stamping `auth_time` at rotation instead of at password verification — produces a
-gate that is permanently open for exactly the attacker it is meant to stop, and that failure is
-silent. The weaker, simpler control that checks server state shipped first on purpose.
+**Phase 2c-4 implemented the gate anyway, differently**, and it is written up in full in the next
+section. The short version: the freshness fact lives in the **database** (`auth_time` on the
+family row), not in a claim; it is read on every request to this endpoint; and it is written by
+exactly one function, which runs only after a password verifies. That addresses the second
+objection completely and the first one partially — a thief who steals the login response is still
+fresh until the window passes, which is the residual below.
 
-**Also unmitigated:** a thief who stole the **password** passes every gate, now and under any
-future design. That is not a gap in this endpoint; it is what a stolen password means.
+**What is left of R7 after 2c-4**, and the risk stays **accepted** rather than closed:
 
-**Revisit when:** a freshness claim is introduced for another reason (a re-authentication
-requirement on a destructive action would need one), at which point gating this endpoint on it
-is nearly free.
+- **The window is narrowed, not removed.** It was "from the theft until the owner's next
+  refresh". It is now "from the theft until `SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES` after the
+  login that produced the stolen session" — 10 minutes by default. A token stolen *inside* that
+  window is fresh by construction, because it belongs to a session whose password really was
+  verified moments ago. Freshness cannot distinguish the thief from the owner there; what covers
+  that case is the `fid` check plus reuse detection, which end the session the moment the owner
+  refreshes.
+- **A thief who steals the password passes every gate**, now and under any future design. That
+  is not a gap in this endpoint; it is what a stolen password means.
+- **It is still pull-only.** Nothing notifies the owner, so the time to discovery is bounded by
+  their curiosity.
+
+**Revisit when:** a re-authentication requirement is needed on a destructive action (Phase 3's
+workspace deletion is the obvious candidate), at which point the same `auth_time` already exists
+and gating that action is nearly free.
+
+### Step-up authentication freshness — the Phase 2c-4 design (decided and built 2026-12-01)
+
+**What it is.** `GET /api/v1/users/me/security-events` now requires two things, not one:
+
+1. a valid access token whose family is not revoked — the `fid` check, on every request;
+2. a **password verification within the last `SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES`** (default
+   10, bounded 1–60), read from `refresh_token_families.auth_time` **in the database**.
+
+**Why it was built after being rejected.** The CORRECTION above rejected a freshness gate for two
+reasons. The first — that it would be a claim the attacker is holding — is a reason to build it
+differently, not a reason not to build it. The second — that the `fid` check closes the hole the
+gate was aimed at — is still true, and this gate is not aimed at the same hole. It is aimed at
+what R7 has left: the window *before* detection, where the `fid` check sees nothing because the
+family is genuinely alive.
+
+**The property the whole thing rests on, and the one way to break it.** `auth_time` must mean
+"when the password was verified" and must survive rotation untouched. If a refresh could stamp a
+new `auth_time`, the holder of a stolen refresh token would renew their own freshness forever —
+the gate would be permanently open for precisely the attacker it exists to refuse, and it would
+fail **silently**, with every endpoint still answering 200. So the design is arranged to make
+that write hard to add rather than merely absent:
+
+- a family is a row (`refresh_token_families`, migration 0007), so the value has one home;
+- `start_session()` is the only function that writes it, and it is called from exactly one place
+  — the login route, after `authenticate_user()` has returned;
+- rotation receives the family by **reference** and has no parameter, keyword or clock that could
+  reach `auth_time`;
+- the read side selects the **column, not the row**, so no caller holds an object it could assign
+  to;
+- the request's clock is one dependency, so the instant written at login and the instant compared
+  against it come from the same reading.
+
+**Why 401 and not 403.** The deficiency is in the *authentication*, not in the caller's
+permissions. 403 says "I know who you are and you still may not", which tells a correct client
+there is nothing to retry; here there is exactly one thing to retry — the password — and a `401`
+with a `WWW-Authenticate` challenge is how HTTP says that (RFC 9110). RFC 9470 standardises this
+exact case as a 401 with `error="insufficient_user_authentication"`, while RFC 6750 reserves 403
+for `insufficient_scope`, where re-authenticating cannot help. There is a practical half too: a
+client that cannot tell "stale" from "invalid" will try to refresh, which can never restore
+freshness, and then retry — an infinite loop. The error code is what breaks it.
+
+**The cost of that header, stated plainly.** Everywhere else this project refuses RFC 6750 error
+codes, so that expiry, a bad signature, a wrong audience and a revoked family are
+indistinguishable. This response is distinguishable: it tells the caller their token is otherwise
+*good*. That is a real disclosure and it is not a new one — `GET /users/me` already answers 200
+for a live token and 401 for a dead one, so the same fact is available from any endpoint. The
+body stays byte-identical to every other 401; only the machine-readable challenge differs.
+
+**What it is not.** Not an expiry: a stale caller still passes every other route and can still
+rotate. If staleness logged people out, this setting would silently become the maximum session
+length, and the first operator to notice would raise it to 60 minutes and take the control with
+it.
+
+**WHAT WAS NOT CHECKED / what this does not protect.**
+
+- **Freshness does nothing in the first N minutes after a genuine login.** A token stolen inside
+  that window belongs to a session whose password was verified moments ago, so it *is* fresh, and
+  this gate admits it. What covers that case is the `fid` check plus reuse detection: the moment
+  the owner refreshes, the family dies and every access token minted from it stops working
+  everywhere. Freshness and `fid` cover adjacent windows and neither covers the other's.
+- **A stolen password defeats it entirely.** The holder logs in and is fresh.
+- **No push notification exists**, so the owner still learns nothing until they look.
+- **Not load- or concurrency-tested** beyond the existing suite: the gate adds one primary-key
+  lookup on one endpoint, and no measurement of its cost under load was taken (load testing is
+  out of scope by project rule).
+- **The clock is this deployment's own.** A backwards clock step makes recent sessions read as
+  fresh for the length of the step (a negative age is deliberately not refused, see
+  `require_fresh_authentication`), and a forwards step makes live sessions stale early. Nothing
+  here detects clock tampering by someone who already controls the host.
+
 

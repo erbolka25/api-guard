@@ -4,7 +4,196 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-01 (latest) — Phase 2c-3: audit events, family-bound access tokens, security-events ✅
+## 2026-12-01 (latest) — Phase 2c-4: a row per session, and step-up authentication freshness ✅
+
+Built on top of the `fid` check from earlier today. The requirement came from the owner, in
+response to the correction below: the freshness gate 2c-3 rejected, implemented **against the
+database instead of against a token claim**, and aimed at the window `fid` cannot see.
+
+### The conflict I was asked to explain before changing anything
+
+The schema had `family_id` as a **bare UUID column on `refresh_tokens`** with no parent row, so a
+"family" existed only as a value shared by a rotation chain. A session therefore had nowhere to
+keep a session-level fact, and `auth_time` is exactly that: it belongs to the login, not to any
+one token in the chain. Stored on the token rows it would have to be **copied forward by
+rotation** — and rotation is precisely the code path that must never be able to change it.
+
+So a parent table is the right move, and it has one trap that is worth more than the refactor:
+
+- the old revocation predicate was *"a family is revoked when no live token row remains"*. For a
+  family whose rows had all been **purged**, that answered **revoked** — fail-closed, by
+  accident;
+- the natural new predicate, `refresh_token_families.revoked_at IS NOT NULL`, is **fail-open** in
+  that same case: the parent row outlives its tokens and reads as alive.
+
+Handled with two independent mechanisms, either sufficient today: an unknown `family_id` reads as
+**revoked** (so a forged `fid` and a purged family both refuse), and cleanup deletes a family as
+soon as its last token row is gone. The second one is also what keeps the new table bounded —
+without it, it grows by one row per login forever, and it is the parent of the hottest check in
+the system.
+
+Second conflict, with an existing rule rather than with the schema: **this project refuses RFC
+6750 error codes** so that every authentication failure is indistinguishable. RFC 9470's
+`error="insufficient_user_authentication"` is one. It is sent anyway, with the reasoning and the
+cost written at the point of exception (`app/api/deps.py::_stale_authentication`): the
+distinguishable 401 tells a caller their token is otherwise good, which is not a new oracle
+because `GET /users/me` already answers 200 for a live token and 401 for a dead one — and without
+it a correct client cannot tell "re-enter your password" from "your token is broken", so it
+refreshes forever against a gate that rotation can never satisfy. The **body** keeps the rule.
+
+### What was built
+
+- `refresh_token_families(id, user_id, auth_time, created_at, revoked_at)`, migration 0007, and
+  `refresh_tokens.family_id` is now a real FK. The backfill reconstructs existing families from
+  the rows that imply them (`auth_time = MIN(created_at)`, revoked only when **every** token is
+  revoked — exactly the old predicate, so existing sessions answer the same as before — and
+  `GROUP BY family_id, user_id` so a family spanning two users fails loudly instead of picking
+  an owner).
+- `issue_token_pair(family_id=None)` → **`start_session()`**: "a new session" is no longer
+  expressed by *omitting* an argument. It is the only function in the application that writes
+  `auth_time`, and it is called from exactly one place — the login route, after
+  `authenticate_user()` has returned.
+- `GET /users/me/security-events` requires a live family **and** `auth_time` within
+  `SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES` (default 10, bounded 1–60), read from the database.
+- The `fid` check became one **primary-key** lookup. `revoke_family()` now revokes the parent row
+  **and** the token rows — not redundancy: reuse detection asks whether the presented token's own
+  row was already revoked, so leaving the rows live would turn detected reuse into "unknown
+  token" and the audit event would stop being written.
+- Time became a request dependency (`deps.get_now`), so one request has one instant.
+
+### Four real problems, all found by running it
+
+**1. A faked-forward clock mints tokens PyJWT refuses.** The first version threaded the injected
+instant into token minting as well, for a consistent timeline. The suite rejected it immediately:
+
+```
+{"level": "WARNING", "logger": "app.api.deps", "msg": "token_rejected", "error_type": "ImmatureSignatureError"}
+```
+
+An `iat` in the future is immature. The injected instant now governs `auth_time` and the
+comparison **only**; tokens keep the wall clock, which they are verified against. In production
+the two are one reading, so nothing is given up — and in the suite the separation is what lets a
+test age a *session* without aging the *token*, which is the exact state the gate exists to
+distinguish.
+
+**2. The rotation tests were VACUOUS, and the probe is what said so.** Making rotation stamp a new
+`auth_time` — the bug the whole design is arranged to prevent — left them **passing**. The reason
+is worth keeping: a buggy rotation writes `datetime.now(tz=UTC)`, the *wall* clock, and `FakeNow`
+started at the wall clock too. The bug's instant and the login's instant were therefore the same
+one, so advancing only the gate's clock left the session stale either way and the test that exists
+to catch exactly that bug could not see it.
+
+Fixed two ways. `FakeNow` now starts **12 hours behind** the wall clock, so a wall-clock write to
+`auth_time` lands in its *future*, reads as fresh, and fails loudly; and a second rotation test
+uses **no injected clock at all**, aging the session by backdating `auth_time` and running the
+application on the real clock. With the bug re-injected afterwards:
+
+```
+FAILED tests/integration/test_auth_freshness.py::test_rotating_every_minute_for_thirty_minutes_does_not_keep_the_session_fresh
+FAILED tests/integration/test_auth_freshness.py::test_ten_rotations_leave_auth_time_byte_identical
+FAILED tests/integration/test_auth_freshness.py::test_rotation_does_not_renew_freshness_on_the_real_clock_either
+FAILED tests/integration/test_auth_freshness.py::test_a_stolen_refresh_token_never_becomes_fresh
+FAILED tests/unit/test_auth_time_invariant.py::test_auth_time_is_written_in_exactly_one_place
+FAILED tests/unit/test_auth_time_invariant.py::test_no_update_statement_touches_the_family_row_s_auth_time
+6 failed, 11 passed in 11.74s
+```
+
+and the failure message of the first one is the whole point — the endpoint answered **200** with
+the user's sign-in history:
+
+```
+AssertionError: {"events":[{"event_type":"login_succeeded","event_time":"2026-12-01T13:47:17.938989Z","summary":"Signed in successfully."}],"next_cursor":null}
+```
+
+The structural test named the second writer directly:
+
+```
+AssertionError: auth_time must have exactly one writer, found: [('services/token_service.py', 162, 'keyword'), ('services/token_service.py', 326, 'keyword')]
+```
+
+Reverted with `git checkout --`; 17 passed afterwards.
+
+**3. "Byte-identical bodies" cannot be asserted on raw bytes here.** Every error body carries the
+request's own `X-Request-ID`, so two 401s are never byte-identical. The test compares the field
+*set* and every field except `request_id`, which is the property D6 is actually about.
+
+**4. A fixture was building a session the application could never produce.** `add_refresh_token`
+in the purge tests inserted a token with `family_id=uuid.uuid4()` and no family. The FK caught it,
+and the fix is not "satisfy the FK": such a token is refused by the `fid` check, so the purge
+assertions would have been made against rows that cannot occur.
+
+### Why 401 and not 403 (asked, and worth writing down)
+
+The deficiency is in the **authentication**, not in the caller's permissions. 403 means "I know
+who you are and you still may not", which tells a correct client there is nothing to retry. Here
+there is exactly one thing to retry — the password — and RFC 9110 pairs 401 with a
+`WWW-Authenticate` challenge that says *how* to authenticate. RFC 9470 standardises this exact
+case as a 401 with `error="insufficient_user_authentication"`; RFC 6750 reserves 403 for
+`insufficient_scope`, where re-authenticating cannot help because the problem is what the caller
+may do rather than how long ago they proved who they are.
+
+### Results (real output)
+
+```
+.venv\Scripts\ruff.exe check .
+All checks passed!
+
+.venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+
+.venv\Scripts\python.exe -m pytest -q
+384 passed in 116.94s (0:01:56)
+
+.venv\Scripts\python.exe -m pytest -q -m "not integration"
+170 passed, 214 deselected in 11.43s
+
+tests/integration/test_refresh_concurrency.py, 20 consecutive runs
+clean runs: 20/20
+
+.venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+.venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+```
+
+### WHAT WAS NOT CHECKED
+
+- **Freshness does not protect the first N minutes after a genuine login.** A token stolen inside
+  that window belongs to a session whose password really was just verified, so it **is** fresh and
+  this gate admits it. What covers that case is the `fid` check plus reuse detection: the moment
+  the owner refreshes, the family dies and every access token minted from it stops working
+  everywhere. Freshness and `fid` cover **adjacent** windows and neither covers the other's. R7 is
+  narrowed, not closed.
+- **A thief who stole the password passes every gate.** Nothing here changes that.
+- **No push notification**, so time-to-discovery is still bounded by the owner's curiosity.
+- **Clock dependence.** A backwards clock step makes recent sessions read fresh for the length of
+  the step — a negative age is deliberately admitted rather than refused, because refusing would
+  turn an NTP correction into a logout for everyone who logged in during the skew. Nothing here
+  detects clock tampering by someone who already controls the host.
+- **No load or timing measurement.** The gate adds one primary-key lookup on one endpoint and its
+  cost under load was not measured (load testing is out of scope by project rule).
+- **The migration's backfill was not tested against a large table.** It ran against the dev and
+  test databases, which hold a handful of families; `INSERT ... SELECT ... GROUP BY` over a
+  production-sized `refresh_tokens` would hold a transaction open for as long as it takes, and
+  nothing here measures that.
+- **The structural tests read Python source only.** A write through raw SQL, a dynamic `setattr`,
+  or a migration would not be seen. Raw SQL is already refused by Ruff S608 and the project's no
+  string-built-SQL rule; a migration is reviewed as DDL.
+- **Downgrading 0007 loses every `auth_time`** and cannot reconstruct it for families created
+  after the migration. Noted in the migration's `downgrade()` docstring; not exercised beyond
+  reading it.
+
+### Next task
+
+Phase 2d (CI), or Phase 3 (authorization). Two items from this phase belong to whichever comes
+first: the `refresh_token_families` cleanup is still only reachable through
+`python -m app.scripts.purge_tokens` (R3 — a command is not a schedule), and the step-up
+`auth_time` now exists, so gating a destructive Phase 3 action on it is nearly free and should be
+decided when that action is designed rather than bolted on after.
+
+---
+
+## 2026-12-01 — Phase 2c-3: audit events, family-bound access tokens, security-events ✅
 
 Two owner decisions landed first, then 2c-3. **Phase 2c is complete.**
 

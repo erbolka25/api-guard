@@ -70,16 +70,19 @@ Notes:
 
 ## Scheduled maintenance: expired token cleanup
 
-`refresh_tokens` and `revoked_access_tokens` accumulate rows that can no longer affect any
-decision, and the second of the two is read on **every authenticated request**. One command
-removes them:
+`refresh_tokens`, `revoked_access_tokens` and `refresh_token_families` accumulate rows that can
+no longer affect any decision, and `revoked_access_tokens` is read on **every authenticated
+request**. One command removes them:
 
 ```powershell
 .venv\Scripts\python.exe -m app.scripts.purge_tokens
-# purge_tokens: OK refresh_tokens_deleted=0 revoked_access_tokens_deleted=0
+# purge_tokens: OK refresh_tokens_deleted=0 revoked_access_tokens_deleted=0 refresh_token_families_deleted=0
 ```
 
-It prints two counts and exits `0`, or prints the exception **type** and exits `1`. No token,
+It prints three counts and exits `0`, or prints the exception **type** and exits `1`. The third
+count is sessions that have fully aged out — a family is deleted once its last token row is gone,
+which is also what keeps the family check **fail-closed**: an unknown family id reads as revoked,
+so a parent row must never be left behind without its chain. No token,
 digest or row content is ever printed: cron mails its output and schedulers ship it to log
 aggregators, both of which have weaker access control than the database the rows came from.
 

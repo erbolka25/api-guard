@@ -8,7 +8,7 @@ Threat IDs (T1.1 etc.) refer to [THREAT_MODEL.md](THREAT_MODEL.md). "Planned" me
 
 **Status column key:** ⚪ not started · 🟡 partly implemented, with the gap named · ✅ implemented *and* covered by a passing test. Nothing is marked ✅ on the strength of code alone.
 
-## Implementation status after Phase 2c-3 (2026-12-01)
+## Implementation status after Phase 2c-4 (2026-12-01)
 
 | Control | Status | Evidence |
 |---|---|---|
@@ -66,6 +66,10 @@ Threat IDs (T1.1 etc.) refer to [THREAT_MODEL.md](THREAT_MODEL.md). "Planned" me
 | Pagination cannot duplicate or skip rows (API4 + correctness) | ✅ | Keyset on `(event_time, id)`, not `OFFSET`: these rows arrive *while the user is reading them*, and with `OFFSET` a row inserted between pages serves the last row of page 1 again as the first row of page 2. `limit` validated 1-50 (51 → 422), cursor length-bounded, every decode failure one 422 and never a 500. Non-vacuity: dropping `id` from the **cursor comparison** fails the tied-timestamp test. |
 | Audit event times mean when the event happened | ✅ | `clock_timestamp()`, not `now()` - `now()` is `transaction_timestamp()`, so two events in one transaction would share a timestamp and their displayed order would be decided by a random UUID tiebreak. Migration 0006, found by the test suite. |
 | The security-events response is an allow-list | ✅ | Three fields: type, time, and a server-rendered sentence. **No raw metadata**, so a field added to a metadata schema cannot surface in an API response. No row ids, no addresses, no IPs (none are stored). |
+| Step-up freshness on the security-events endpoint (ASVS 5.0 V2 re-authentication, RFC 9470) | ✅ | Reading one's own security history requires a **password verification within 10 minutes**, read from `refresh_token_families.auth_time` in the **database** and never from a token claim. 401 with `WWW-Authenticate: Bearer error="insufficient_user_authentication", max_age="600"` and the same generic body as every other 401. Narrows R7 from "until the owner's next refresh" to "the first minutes after a real login". |
+| Rotation cannot renew freshness | ✅ | `auth_time` is written by `start_session()` only, which runs only after a password verifies. Pinned behaviourally (30 rotations over 30 minutes stay stale; 10 rotations leave the value byte-identical; a stolen token rotated 12 times never becomes fresh) **and** structurally (`tests/unit/test_auth_time_invariant.py`: exactly one writer in the whole application, no `UPDATE` setting it). Non-vacuity: stamping `auth_time` at rotation fails **6** tests. |
+| The freshness gate is not an expiry | ✅ | A stale caller still passes `GET /users/me` and can still rotate — asserted, because if staleness logged people out then this setting would silently become the maximum session length and the first operator to meet it would raise it to 60. |
+| Family revocation has a single source of truth | ✅ | `refresh_token_families` (migration 0007); the `fid` check is now one **primary-key** lookup. The old predicate ("no live token row remains") was fail-closed by accident for a purged family and the new one is fail-**open** there, so an unknown `family_id` reads as revoked **and** cleanup deletes a family as soon as its last token row is gone. Two mechanisms, either sufficient today. |
 | Model and database schema agree | ✅ | `alembic check` reports no drift. Added after it caught `ix_audit_events_actor_time` existing in the database but not the model - the next autogenerate would have **dropped** it, a silent performance cliff delivered by a migration that looked like cleanup. |
 
 ---
