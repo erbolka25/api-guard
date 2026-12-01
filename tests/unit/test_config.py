@@ -83,7 +83,9 @@ def test_secrets_are_masked_in_repr(strong_secret: str) -> None:
         ("access_token_expire_minutes", 61),
         ("refresh_token_expire_days", 0),
         ("refresh_token_expire_days", 31),
-    ],
+        ("security_events_max_auth_age_minutes", 0),
+        ("security_events_max_auth_age_minutes", 61),
+    ]
 )
 def test_token_lifetimes_outside_their_bounds_are_rejected(field: str, value: int) -> None:
     """Both lifetimes are bounded at BOTH ends, and each bound is a refusal with a reason.
@@ -94,6 +96,11 @@ def test_token_lifetimes_outside_their_bounds_are_rejected(field: str, value: in
     constantly *and* there is a second credential to steal. The refresh ceiling (30 days)
     exists because a stolen refresh token that is never used cannot be caught by reuse
     detection, so expiry is the only thing that eventually closes that door.
+
+    The step-up freshness window (2c-4) is bounded here too, although it is not a lifetime: a
+    window of 0 would make the security-events endpoint permanently unreachable, and a window
+    past an hour stops meaning "recently" at all. The reasoning is next to the field, and the
+    accepted ends of the range are pinned in the test below.
     """
     with pytest.raises(ValidationError):
         make_settings(**{field: value})
@@ -103,6 +110,25 @@ def test_token_policy_defaults() -> None:
     settings = make_settings()
     assert settings.access_token_expire_minutes == 15
     assert settings.refresh_token_expire_days == 7
+    assert settings.security_events_max_auth_age_minutes == 10
+
+
+def test_the_freshness_window_is_bounded_at_both_ends() -> None:
+    """The step-up window (2c-4), and why each end is a refusal rather than a reflex.
+
+    A floor of 1 minute because 0 would make ``GET /users/me/security-events`` permanently
+    unreachable - an outage dressed as a control, the same mistake as a rate limit of 0 - and
+    because a window shorter than a minute would expire while the page is being read, which is
+    how a step-up gate gets deleted by whoever is on call.
+
+    A ceiling of 60 minutes because the point of the gate is that the caller must have proved
+    the password *recently*: stretch the window far enough and "fresh" converges on
+    "authenticated at all", which is the state the gate exists to be different from. It also
+    matches the access token's own ceiling, so the gate can never be looser than the credential
+    it gates.
+    """
+    assert make_settings(security_events_max_auth_age_minutes=1)
+    assert make_settings(security_events_max_auth_age_minutes=60)
 
 
 def test_the_refresh_lifetime_reaches_the_token_config() -> None:

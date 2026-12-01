@@ -92,6 +92,28 @@ class Settings(BaseSettings):
     #     eventually closes that door. 30 days is the longest we are willing to leave it open.
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
     refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
+    # How recently the PASSWORD must have been verified before a caller may read their own
+    # security events (step-up / re-authentication freshness, RFC 9470). It belongs in this
+    # block because it is only meaningful next to the two lifetimes above: it is measured from
+    # the login that created the session, NOT from the age of the token presented, so a client
+    # that refreshes every 14 minutes for a week never becomes fresh again.
+    #
+    # Why 10 minutes by default. Long enough that a user who logs in, reads their profile and
+    # then opens their security history is not challenged twice in one sitting; short enough
+    # that it is an awkward window for somebody holding a stolen token to be sitting in. The
+    # value is a usability/exposure dial and nothing in the code depends on its exact size.
+    #
+    # The bounds are refusals, not pydantic reflex:
+    #   - floor 1 minute: 0 would make the endpoint permanently unreachable - an outage dressed
+    #     as a control, the same mistake as a rate limit of 0 - and anything under a minute
+    #     would expire while the page is being read, which is how a step-up gate gets removed
+    #     by whoever is on call.
+    #   - ceiling 60 minutes: above an hour the gate stops bounding anything. The point is that
+    #     the attacker must act inside a short window after a REAL password login; stretch the
+    #     window far enough and "fresh" converges on "authenticated at all", which is the state
+    #     this setting exists to be different from. 60 also matches the access token's own
+    #     ceiling, so the gate can never be looser than the credential it gates.
+    security_events_max_auth_age_minutes: int = Field(default=10, ge=1, le=60)
     # Who signs the access token and who may accept it. These are not secrets - they travel in
     # every token in plaintext - but they must be CHECKED, which is what makes a token minted
     # by a staging deployment or a sibling service sharing the key unusable here. Defaults are

@@ -14,7 +14,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import CurrentUser
+from app.api.deps import CurrentUser, FreshCaller
 from app.db.session import get_db
 from app.schemas.audit import SecurityEventPage, SecurityEventRead
 from app.schemas.user import UserRead
@@ -57,10 +57,18 @@ def read_current_user(current_user: CurrentUser) -> UserRead:
     "/me/security-events",
     response_model=SecurityEventPage,
     summary="The authenticated caller's own security events",
-    responses={422: {"description": "Invalid limit or cursor"}},
+    responses={
+        401: {
+            "description": (
+                "Not authenticated, or the password was verified too long ago "
+                '(WWW-Authenticate: Bearer error="insufficient_user_authentication")'
+            )
+        },
+        422: {"description": "Invalid limit or cursor"},
+    },
 )
 def read_my_security_events(
-    current_user: CurrentUser,
+    caller: FreshCaller,
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[
         int,
@@ -111,10 +119,35 @@ def read_my_security_events(
     detection kills the family, every access token minted from it stops working - here and
     everywhere else.
 
-    The honest remainder: **before** detection, a thief holding a valid access token from a
-    live family is indistinguishable from the owner and can read this page. That window is
-    "from the theft until the owner's next refresh", which is R2's window, and nothing in this
-    phase shortens it. A thief who stole the *password* reads everything regardless.
+    What narrows the window before detection: step-up freshness
+    -----------------------------------------------------------
+    ``FreshCaller`` adds a second requirement on top of the family check (2c-4): the **password**
+    must have been verified within ``SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES`` (default 10), read
+    from the session's row in the database and never from a token claim. A caller who is merely
+    *authenticated* is not enough, because every access token in the system traces back to some
+    login; what is required is a *recent* one.
+
+    The property the whole gate rests on is that **rotation cannot renew it**. ``auth_time`` is
+    written only by ``start_session``, which runs only after a password verifies, so a thief who
+    refreshes a stolen family every minute for a week never becomes fresh. Getting that
+    inheritance rule backwards - stamping ``auth_time`` at rotation - would produce a gate that
+    is permanently open for exactly the attacker it is meant to stop, and it would fail
+    silently, which is why there is a test asserting the value is byte-identical after ten
+    rotations and another asserting it has exactly one assignment site in the application.
+
+    A stale session gets **401** with ``WWW-Authenticate: Bearer
+    error="insufficient_user_authentication"`` (RFC 9470) and the same generic body as every
+    other 401 - 401 rather than 403 because the deficiency is in the authentication and the
+    caller can fix it by re-entering their password, which is what a challenge means. The
+    reasoning, and the cost of making this one 401 distinguishable, is in
+    ``app/api/deps.py:_stale_authentication``.
+
+    The honest remainder: within those minutes, a thief holding a valid access token from a
+    live family is indistinguishable from the owner and can read this page. Freshness narrows
+    R7's window from "until the owner's next refresh" to "the first few minutes after a real
+    login", and does not close it - a token stolen inside that window is fresh by construction,
+    and what covers it is the ``fid`` check plus reuse detection. A thief who stole the
+    *password* reads everything regardless, now and under any future design.
 
     What the response deliberately does not contain
     -----------------------------------------------
@@ -138,7 +171,7 @@ def read_my_security_events(
             ) from None
 
     events, next_cursor = list_security_events(
-        db, current_user, limit=limit, cursor=parsed_cursor
+        db, caller.user, limit=limit, cursor=parsed_cursor
     )
     return SecurityEventPage(
         events=[

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
@@ -22,7 +23,11 @@ from app.core.security import AccessTokenClaims, TokenConfig, decode_access_toke
 from app.db.session import get_db
 from app.models.user import User
 from app.services.auth_service import SubjectNotServable, get_active_user
-from app.services.token_service import is_access_token_revoked, is_token_family_revoked
+from app.services.token_service import (
+    family_authentication_time,
+    is_access_token_revoked,
+    is_token_family_revoked,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +59,93 @@ def _unauthenticated() -> HTTPException:
         detail=_UNAUTHENTICATED_DETAIL,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def _stale_authentication(max_age: timedelta) -> HTTPException:
+    """The RFC 9470 step-up challenge: "you are authenticated, but not recently enough".
+
+    **Why 401 and not 403.** The deficiency is in the *authentication*, not in the caller's
+    permissions. 403 means "I know who you are and you still may not" - a statement about
+    authorisation, and one that tells a correct client there is nothing to retry. Here there is
+    something to retry, and exactly one thing: verify the password again. 401 is the status
+    whose job is to say that, and RFC 9110 pairs it with a ``WWW-Authenticate`` challenge
+    describing *how* - which is precisely what the ``error`` parameter below does. RFC 9470
+    ("OAuth 2.0 Step Up Authentication Challenge", 2023) standardises this exact case as a 401
+    with ``error="insufficient_user_authentication"``; 403 is reserved by RFC 6750 for
+    ``insufficient_scope``, where re-authenticating would not help because the problem is what
+    the caller is allowed to do rather than how long ago they proved who they are.
+
+    There is also a practical half. A client that cannot distinguish "stale" from "invalid"
+    does the wrong thing with either status: on 403 it reports a permissions error to a user
+    whose password would have fixed it, and on a *bare* 401 it tries to refresh - which cannot
+    restore freshness by construction - and then retries, which is an infinite loop. The error
+    code is what breaks that loop.
+
+    **The cost, stated because this project refuses RFC 6750 error codes everywhere else.**
+    ``get_current_caller`` deliberately sends a bare ``Bearer`` challenge for every
+    authentication failure, so that expiry, a bad signature, a wrong audience and a revoked
+    family are indistinguishable. This response is distinguishable: it tells the caller their
+    token is otherwise *good* and the session is merely old. For a thief holding a stolen
+    access token that is a real disclosure - but not a new one: they learn the same thing from
+    any other endpoint, since ``GET /users/me`` answers 200 for a valid token and 401 for a
+    dead one. The oracle exists with or without this header, so the header costs nothing an
+    attacker did not already have, and it buys a correct client the one fact it cannot guess.
+
+    The body stays byte-identical to every other 401 in this file. Only the challenge differs,
+    which is where RFC 9470 puts it and where a machine - not a person - reads it.
+
+    ``max_age`` is echoed in seconds, as RFC 9470 allows, so a client knows how fresh is fresh
+    enough instead of discovering it by retrying. It discloses a configured policy value, which
+    is not a secret: the window is the same for every account and knowing its size does not
+    widen it.
+    """
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        # The SAME body as every other 401 here. The gate must not narrate to the caller; the
+        # machine-readable reason belongs in the challenge header.
+        detail=_UNAUTHENTICATED_DETAIL,
+        headers={
+            "WWW-Authenticate": (
+                'Bearer error="insufficient_user_authentication", '
+                f'max_age="{int(max_age.total_seconds())}"'
+            )
+        },
+    )
+
+
+def get_now() -> datetime:
+    """The request's single instant, as one overridable dependency.
+
+    Why a dependency rather than ``datetime.now(tz=UTC)`` at each point of use:
+
+    - **One request, one instant.** FastAPI caches a dependency's result per request, so the
+      time written to a new family's ``auth_time`` and the time a gate compares against are the
+      same reading. Two calls to ``datetime.now()`` in one request are two different instants,
+      and a control measured in minutes that is implemented in microseconds-apart readings is
+      only *accidentally* consistent.
+    - **The freshness tests need a clock they own.** Freshness is a property measured in
+      minutes, and a suite that slept for them would either take real minutes or force the
+      window down to a value nobody would deploy - in which case the thing under test stops
+      being the thing that ships. The same argument the rate limiter's clock already makes.
+
+    It is overridden with ``app.dependency_overrides``, which is the seam this project already
+    uses for the database session, rather than a ``clock=`` parameter on ``create_app`` that
+    would exist solely to be overridden. Production has exactly one correct clock and no
+    configuration that can change it.
+    """
+    return datetime.now(tz=UTC)
+
+
+def get_max_auth_age(request: Request) -> timedelta:
+    """How recently the password must have been verified, from the app's own settings.
+
+    Read per request from ``app.state`` rather than from process-wide settings, for the same
+    reason as ``get_token_config``: a test can build an app with a different window and prove
+    that the *configured* value is the one enforced, which a test that reached into the
+    dependency could not.
+    """
+    minutes: int = request.app.state.settings.security_events_max_auth_age_minutes
+    return timedelta(minutes=minutes)
 
 
 def get_token_config(request: Request) -> TokenConfig:
@@ -189,3 +281,83 @@ def get_current_user(
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
 CurrentCaller = Annotated[AuthenticatedCaller, Depends(get_current_caller)]
+
+
+def require_fresh_authentication(
+    caller: CurrentCaller,
+    db: Annotated[Session, Depends(get_db)],
+    now: Annotated[datetime, Depends(get_now)],
+    max_age: Annotated[timedelta, Depends(get_max_auth_age)],
+) -> AuthenticatedCaller:
+    """Authenticate the caller **and** require a recent password verification (RFC 9470).
+
+    This is a second gate, not a replacement for the first. It depends on
+    :func:`get_current_caller`, so everything that applies to every authenticated request has
+    already happened: the signature, the claim set, the ``jti`` deny-list, the subject lookup,
+    and the ``fid`` family check. Only then does it ask one more question - *how long ago did
+    somebody prove they knew the password for this session?*
+
+    The two gates catch different attackers, and the order matters for understanding them, not
+    for safety:
+
+    - The **family check** (every request) is what kills a stolen session the moment reuse
+      detection fires, logout happens, or the subject stops being servable. It acts on server
+      state the attacker cannot influence.
+    - **Freshness** (this route only) bounds the window *before* detection fires. A thief
+      holding a token from a live family is indistinguishable from the owner - that is accepted
+      risk R7 - so the only thing left to require is something a token holder cannot renew: the
+      age of the password verification that started the session. Rotation cannot refresh it
+      (``start_session`` is the one writer of ``auth_time``), so a thief who refreshes a stolen
+      family every minute for a week is never fresh.
+
+    **Read from the database, never from the token.** The first version of this design carried
+    an ``auth_time`` claim and was rejected for it: a claim is a value the attacker is holding,
+    and a gate that reads one is the same mistake as trusting ``sub`` without checking the
+    signature. See the CORRECTION section of ``docs/THREAT_MODEL.md``.
+
+    What this does **not** do, so it is not overclaimed: it does nothing in the first
+    ``max_age`` minutes after a genuine login - a token stolen in that window is fresh by
+    construction, and what covers that case is the ``fid`` check plus reuse detection, not this.
+    And it does nothing at all against an attacker who has the password, who can simply log in.
+    """
+    auth_time = family_authentication_time(db, caller.claims.family_id)
+    if auth_time is None:
+        # Unreachable: get_current_caller has already refused a family with no live row, on
+        # this same transaction. Treated as a refusal rather than as "fresh", because the
+        # alternative is a gate that opens when its input is missing - and the generic 401 is
+        # right here rather than the step-up challenge, since there is no session to step up.
+        logger.error(
+            "authentication_freshness_unknown_family",
+            extra={
+                "user_id": str(caller.user.id),
+                "family_id": str(caller.claims.family_id),
+            },
+        )
+        raise _unauthenticated()
+
+    age = now - auth_time
+    if age > max_age:
+        # Not a security event on its own - this is what an honest user sees when they come
+        # back to the page an hour later - so the log line carries the age and nothing more
+        # alarming. A burst of these from one user is the interesting pattern, which is why the
+        # age is recorded rather than just the fact.
+        logger.info(
+            "authentication_too_old",
+            extra={
+                "user_id": str(caller.user.id),
+                "family_id": str(caller.claims.family_id),
+                "auth_age_seconds": int(age.total_seconds()),
+                "max_auth_age_seconds": int(max_age.total_seconds()),
+            },
+        )
+        raise _stale_authentication(max_age)
+
+    # A negative age (``auth_time`` in the future) reads as fresh and is deliberately not
+    # refused. The only way to produce one is this deployment's own clock moving backwards, and
+    # refusing would turn an NTP correction into a logout for everybody who logged in during
+    # the skew - while admitting it costs at most one window's worth of freshness on sessions
+    # we created ourselves.
+    return caller
+
+
+FreshCaller = Annotated[AuthenticatedCaller, Depends(require_fresh_authentication)]
