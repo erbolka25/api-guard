@@ -88,7 +88,10 @@ def main(*, session_factory: SessionFactory | None = None) -> int:
     print(
         "purge_tokens: OK "
         f"refresh_tokens_deleted={counts.refresh_tokens} "
-        f"revoked_access_tokens_deleted={counts.revoked_access_tokens}"
+        f"revoked_access_tokens_deleted={counts.revoked_access_tokens} "
+        # A session that has fully aged out: its last token row was deleted by this run. It is
+        # still a count and still identifies nobody.
+        f"refresh_token_families_deleted={counts.refresh_token_families}"
     )
     return EXIT_OK
 

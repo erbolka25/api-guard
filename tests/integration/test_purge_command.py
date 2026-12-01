@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import generate_refresh_token
-from app.models.token import RefreshToken, RevokedAccessToken
+from app.models.token import RefreshToken, RefreshTokenFamily, RevokedAccessToken
 from app.models.user import User
 from app.scripts.purge_tokens import EXIT_FAILED, EXIT_OK, main
 
@@ -29,13 +29,22 @@ pytestmark = pytest.mark.integration
 
 
 def add_refresh_token(db: Session, user: User, *, age_days: int) -> tuple[str, str]:
-    """Insert a refresh-token row expiring ``age_days`` ago (negative = in the future)."""
+    """Insert a refresh-token row expiring ``age_days`` ago (negative = in the future).
+
+    The family row is created too, and not only because the foreign key demands it: a token
+    whose family does not exist is refused by the `fid` check, so a fixture that skipped it
+    would be building a session the application could never have produced - and the purge
+    assertions would then be made against rows that cannot occur.
+    """
     plaintext, digest = generate_refresh_token()
+    family = RefreshTokenFamily(user_id=user.id, auth_time=datetime.now(tz=UTC))
+    db.add(family)
+    db.flush()
     db.add(
         RefreshToken(
             user_id=user.id,
             token_hash=digest,
-            family_id=uuid.uuid4(),
+            family_id=family.id,
             expires_at=datetime.now(tz=UTC) - timedelta(days=age_days),
         )
     )
@@ -151,3 +160,4 @@ def test_running_it_twice_is_harmless(
     second = capsys.readouterr().out
     assert "refresh_tokens_deleted=0" in second
     assert "revoked_access_tokens_deleted=0" in second
+    assert "refresh_token_families_deleted=0" in second

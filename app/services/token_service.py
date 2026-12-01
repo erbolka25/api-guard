@@ -39,6 +39,15 @@ mitigation is a client that serialises its own refreshes, not a weaker server.
 
 Why ``expires_at`` is inherited rather than extended on rotation
 ----------------------------------------------------------------
+What a family is, since 2c-4
+----------------------------
+A family is a row (``refresh_token_families``), not just a shared UUID. It carries the one fact
+a session has that no individual token does: ``auth_time``, the moment the **password** was
+verified. Writing it is the exclusive job of :func:`start_session`; rotation carries the family
+forward by reference and has no way to touch it. That asymmetry is the step-up freshness control
+in ``GET /users/me/security-events`` - a caller who refreshes a stolen family forever never gets
+a newer ``auth_time``, because nothing in the refresh path can write one.
+
 A rotated token keeps the expiry of the token it replaced, so ``REFRESH_TOKEN_EXPIRE_DAYS`` is
 an **absolute maximum session lifetime**, not a sliding window. A sliding window is more
 convenient and is what most implementations do, but it means an attacker who keeps a stolen
@@ -67,7 +76,7 @@ from app.core.security import (
     hash_refresh_token,
 )
 from app.models.audit import AuditEventType
-from app.models.token import RefreshToken, RevokedAccessToken
+from app.models.token import RefreshToken, RefreshTokenFamily, RevokedAccessToken
 from app.models.user import User
 from app.services.audit_service import ReuseDetectedMetadata, record_event
 from app.services.auth_service import SubjectNotServable, get_active_user
@@ -96,33 +105,66 @@ class IssuedTokens:
 class PurgeCounts:
     refresh_tokens: int
     revoked_access_tokens: int
+    # Families whose last token row was deleted by the same purge. Counted separately rather
+    # than folded into the number above, because a family and a token dying are different
+    # events: one is "a session has fully aged out", the other is "one link of a chain has".
+    refresh_token_families: int
 
 
 # --------------------------------------------------------------------------- issuing
 
 
-def issue_token_pair(
+def start_session(
     db: Session,
     user: User,
     config: TokenConfig,
     *,
-    family_id: uuid.UUID | None = None,
-    expires_at: datetime | None = None,
+    now: datetime | None = None,
 ) -> IssuedTokens:
-    """Mint an access token and a refresh token, recording only the refresh token's digest.
+    """Begin a new session: create its family, then mint the first token pair.
 
-    ``family_id`` is None at login (a new session starts a new family) and carries the existing
-    family through a rotation. ``expires_at`` is likewise None at login, where it is computed
-    from the policy, and carries the family's original expiry through a rotation - see the
-    module docstring on why rotation does not extend it.
+    **Call this only after a password has been verified.** It is the one function in the
+    application that writes ``auth_time``, and that is the entire freshness control:
 
-    The caller commits. Rotation has to revoke the old row and insert the new one in **one**
-    transaction, so committing here would split that in half and leave a window in which a
-    live session has no usable token at all.
+    - ``auth_time`` records *when the password was verified*, so the step-up gate on
+      ``GET /users/me/security-events`` measures the age of a real authentication event rather
+      than the age of whatever token the caller happens to be holding.
+    - Rotation reaches the family by **reference** (``_issue_pair_with_row(family_id=...)``) and
+      has no parameter, no keyword and no code path that could write ``auth_time``. A thief
+      refreshing a stolen family therefore never becomes fresh, however often they refresh.
+
+    This used to be ``issue_token_pair(family_id=None)``, where "a new session" was expressed by
+    *omitting* an argument. That was renamed deliberately: the function that mints the password's
+    freshness must be impossible to call by accident, and a default-valued parameter is how it
+    would have been. A ``start_session`` in a diff is a question a reviewer asks; a missing
+    keyword argument is not.
+
+    ``now`` is the request's single instant (``app.api.deps.get_now``), and it is used for
+    **exactly one value**: ``auth_time``. The tokens themselves are stamped from the wall clock
+    inside ``_issue_pair_with_row``, deliberately:
+
+    - ``auth_time`` is the input to a decision made *later*, by a gate that reads the same
+      dependency. Both readings therefore come from one clock, which is what makes a window
+      measured in minutes mean anything.
+    - ``iat`` and ``exp`` are about the token's own validity and are checked by **PyJWT against
+      the real clock**. Stamping them from an injected instant was the first version of this,
+      and the test suite refused it immediately: a token minted at a faked-forward instant has
+      an ``iat`` in the future, which PyJWT rejects with ``ImmatureSignatureError``. In
+      production the two clocks are the same reading, so nothing is given up - and in the suite
+      the separation is what allows a test to age a *session* without aging the *token*, which
+      is precisely the state this gate exists to distinguish.
+
+    The caller commits. A login commits the session and its audit row together; rotation has to
+    revoke the old row and insert the new one in **one** transaction, so committing here would
+    split that in half and leave a window in which a live session has no usable token.
     """
-    issued, _row = _issue_pair_with_row(
-        db, user, config, family_id=family_id, expires_at=expires_at
-    )
+    now = now or datetime.now(tz=UTC)
+    family = RefreshTokenFamily(user_id=user.id, auth_time=now)
+    db.add(family)
+    # flush, not commit: the family needs its primary key before a token can point at it, and
+    # the FK on refresh_tokens.family_id means an un-flushed family would fail the insert.
+    db.flush()
+    issued, _row = _issue_pair_with_row(db, user, config, family_id=family.id, expires_at=None)
     return issued
 
 
@@ -131,22 +173,33 @@ def _issue_pair_with_row(
     user: User,
     config: TokenConfig,
     *,
-    family_id: uuid.UUID | None,
+    family_id: uuid.UUID,
     expires_at: datetime | None,
 ) -> tuple[IssuedTokens, RefreshToken]:
-    """As :func:`issue_token_pair`, but also hands back the persisted row.
+    """Mint a pair inside an existing family, and hand back the persisted row.
 
     Only rotation needs the row, to set ``replaced_by_id`` on the token it replaces. It is kept
     private so that nothing outside this module holds a ``RefreshToken`` object: a caller with
     one is a caller that can write to ``revoked_at`` directly, bypassing the conditional-update
     discipline that makes revocation atomic.
+
+    ``family_id`` is **required and non-optional**, and it used to fall back to a fresh
+    ``uuid.uuid4()`` when omitted. That fallback is gone: with a families table, an invented id
+    names a family that has no row, and - because an unknown family reads as *revoked* - the
+    token would be dead on arrival. Worse, before the parent table existed the same fallback
+    produced a token belonging to a family nothing could ever revoke. Either way the caller
+    must now have created a family (``start_session``) or be carrying one forward (rotation).
+
+    The timestamps here come from the wall clock and are deliberately **not** overridable: a
+    token's ``iat`` and ``exp`` are verified against the real clock by PyJWT, so a token stamped
+    from any other clock is a token that fails verification (see ``start_session``).
     """
     now = datetime.now(tz=UTC)
     plaintext, token_hash = generate_refresh_token()
     row = RefreshToken(
         user_id=user.id,
         token_hash=token_hash,
-        family_id=family_id or uuid.uuid4(),
+        family_id=family_id,
         expires_at=expires_at or now + timedelta(days=config.refresh_token_expire_days),
     )
     db.add(row)
@@ -247,10 +300,33 @@ def rotate_refresh_token(db: Session, presented: str, config: TokenConfig) -> Is
         )
         raise InvalidRefreshTokenError
 
+    if is_token_family_revoked(db, claimed.family_id):
+        # Unreachable through this module's own code paths: revoke_family() revokes the parent
+        # row and every live token row in one statement pair, so a claimable (live) token
+        # cannot belong to a revoked family. It is checked anyway, because since 2c-4 the
+        # session's liveness has TWO representations - the parent row and the token rows - and
+        # a future change that revokes only the parent (which is what "family revocation is one
+        # row" invites) would otherwise let rotation keep a revoked session alive indefinitely.
+        # The parent row is the authority; this is the line that says so.
+        revoke_family(db, claimed.family_id)
+        db.commit()
+        logger.error(
+            "refresh_rejected_family_revoked",
+            extra={
+                "user_id": str(claimed.user_id),
+                "family_id": str(claimed.family_id),
+            },
+        )
+        raise InvalidRefreshTokenError
+
     issued, new_row = _issue_pair_with_row(
         db,
         user,
         config,
+        # The family is carried forward by reference. Note what is NOT here: anything that
+        # could write `auth_time`. Rotation inherits the password verification time of the
+        # login that started the family, which is what stops a stolen family from refreshing
+        # its way back to "fresh".
         family_id=claimed.family_id,
         # Inherited, not recomputed: the family has an absolute lifetime (module docstring).
         expires_at=claimed.expires_at,
@@ -345,11 +421,29 @@ def revoke_family(db: Session, family_id: uuid.UUID) -> int:
     which is what an investigation needs - overwriting them would erase the moment the session
     actually died.
     """
+    now = datetime.now(tz=UTC)
+    # The parent row first, because it is the authority the `fid` check and rotation consult.
+    # If this transaction were somehow torn between the two statements - it cannot be, they
+    # share one transaction - the order that survives is the one where the session is already
+    # refused while a token row still looks live, rather than the reverse.
+    db.execute(
+        update(RefreshTokenFamily)
+        .where(RefreshTokenFamily.id == family_id, RefreshTokenFamily.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    # The token rows are revoked as well, and that is NOT redundant book-keeping: reuse
+    # detection works by asking whether the presented token's own row was already revoked
+    # (see _handle_unclaimable_token). Leaving the rows live would mean a replay of a token
+    # from a dead family reported as "unknown token" instead of as reuse, and the one audit
+    # event the user has no other way to learn about would stop being written.
     result = db.execute(
         update(RefreshToken)
         .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
-        .values(revoked_at=datetime.now(tz=UTC))
+        .values(revoked_at=now)
     )
+    # Still the TOKEN count, not a session count: callers log it and the logout audit event
+    # records it, and "how many live tokens did this kill" is the number an investigation asks
+    # of a revocation. A family is always exactly one row, so counting that would be a constant.
     return result.rowcount
 
 
@@ -399,51 +493,88 @@ def revoke_access_token(db: Session, claims: AccessTokenClaims) -> None:
 
 
 def is_token_family_revoked(db: Session, family_id: uuid.UUID) -> bool:
-    """True if this refresh family has no live token left, i.e. the session is over.
+    """True if this session is over: one primary-key lookup on ``refresh_token_families``.
 
     What "revoked" means here, exactly
     ----------------------------------
-    A family is alive while **some** row in it has ``revoked_at IS NULL``. During normal use
-    that is always true: rotation revokes the presented token and inserts its replacement in
-    the same transaction, so the family always has exactly one live row. It becomes false only
-    when something revoked the whole family at once - reuse detection, a logout, or a subject
-    that stopped being servable - because :func:`revoke_family` sets ``revoked_at`` on every
-    remaining row.
+    The family's own row is the authority. A session is over when that row has a
+    ``revoked_at`` - set by :func:`revoke_family` on reuse detection, on logout, and on a
+    subject that stopped being servable - **or when there is no such row at all**.
 
-    So this single predicate covers all three, and it covers them without any new state: the
-    `refresh_tokens` table already recorded the fact. Nothing had to be written to make access
-    tokens revocable; what was missing was a way to *ask*, which is the ``fid`` claim.
+    "No row reads as revoked" is the fail-closed half of this function, and it covers two
+    different things at once:
+
+    - a **forged or stale ``fid``**: a family id the server never issued, or one whose session
+      has been deleted. There is nothing to be alive, so the answer is "over". The alternative -
+      treating an unknown family as alive - would make the whole check bypassable by inventing
+      a UUID, which is the one input an attacker fully controls.
+    - a **purged** family: cleanup deletes a family once its last token row is gone. Without
+      this clause the parent row would have to be kept forever to keep answering, or its
+      absence would read as alive.
+
+    How this changed in 2c-4, and the trap in the change
+    ----------------------------------------------------
+    Until 2c-4 the predicate was *"is there any live row in this family"*, over
+    ``refresh_tokens``. That was correct and it was also fail-closed by accident: a family whose
+    rows had all been purged had no live row, so it read as revoked. Replacing it with the
+    parent row's ``revoked_at`` is **fail-open** unless the missing-row case is handled, because
+    a parent row outliving its tokens reads as alive. Two mechanisms keep the new version
+    closed: the clause above, and cleanup deleting childless families in the same transaction
+    it deletes their tokens. Either one alone would be enough today, which is the point.
 
     The cost, and why we pay it
     ---------------------------
-    **One extra indexed lookup on every authenticated request.** ``family_id`` is already
-    indexed, and the query selects a constant with ``LIMIT 1``, so it is an index probe that
-    stops at the first live row rather than a count. It joins two reads the request already
-    does - the ``jti`` deny-list and the user row - on a connection that is already open, so it
-    is a third probe and not a third round trip to a new server.
+    **One primary-key lookup on every authenticated request** - cheaper than the indexed scan
+    it replaces, and it joins two reads the request already does (the ``jti`` deny-list and the
+    user row) on a connection that is already open.
 
     We pay it because the alternative is the 15-minute window described in
     ``docs/THREAT_MODEL.md``: reuse detection fires, the family dies, and the thief's access
     token keeps opening every endpoint until it expires on its own. A revocation mechanism that
-    takes effect in 15 minutes is not revocation; it is a shorter expiry with extra steps. The
-    same reasoning already justified consulting the database for the user on every request
-    (``get_active_user``) rather than trusting the token's claims, and this is the same trade
-    one table over.
+    takes effect in 15 minutes is not revocation; it is a shorter expiry with extra steps.
 
     **Why not a join** with the user lookup, which would make it one query instead of two:
     because they answer independent questions and fail for different reasons, and the log has
     to say which. Merged, a single "not authorised" outcome would cover a deleted user, a
     deactivated user and a dead session - and distinguishing those is exactly what decision D6
-    is about. One index probe is a cheap price for keeping three causes distinguishable in the
-    log. If profiling ever says otherwise, the right move is a single query with three labelled
+    is about. If profiling ever says otherwise, the right move is one query with three labelled
     ``EXISTS`` columns, not a join that loses the labels.
     """
     live = db.scalar(
-        select(RefreshToken.id)
-        .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
-        .limit(1)
+        select(RefreshTokenFamily.id).where(
+            RefreshTokenFamily.id == family_id, RefreshTokenFamily.revoked_at.is_(None)
+        )
     )
     return live is None
+
+
+def family_authentication_time(db: Session, family_id: uuid.UUID) -> datetime | None:
+    """When the password was verified for this session, or None if there is no such session.
+
+    This is the read half of the step-up freshness gate, and three things about it are
+    deliberate.
+
+    **It reads the database, not a claim.** An ``auth_time`` claim inside the access token would
+    be free to check and worthless: the token is held by whoever is making the request, and the
+    first version of this design was rejected for exactly that reason (the CORRECTION section in
+    ``docs/THREAT_MODEL.md``). A claim says what was true when it was signed, and the thing we
+    need to know - how long ago the password was verified for this session - is a fact the
+    server already stores.
+
+    **It selects the column, not the row.** Nothing is loaded into the session that a caller
+    could be tempted to write to, which is the same discipline as
+    :func:`is_access_token_revoked` and the reason ``RefreshTokenFamily`` objects do not escape
+    this module. A caller holding the row could assign ``auth_time``; a caller holding a
+    ``datetime`` cannot.
+
+    **None means "no such family", not "fresh".** The caller must treat it as a refusal. In
+    practice it is unreachable - the family check in ``get_current_caller`` has already run on
+    the same transaction - but a function whose empty answer could be read as success is one
+    refactor away from a gate that opens when the session is missing.
+    """
+    return db.scalar(
+        select(RefreshTokenFamily.auth_time).where(RefreshTokenFamily.id == family_id)
+    )
 
 
 def is_access_token_revoked(db: Session, jti: str) -> bool:
@@ -472,6 +603,13 @@ def purge_expired_tokens(db: Session, now: datetime | None = None) -> PurgeCount
     - A **deny-list row** past ``expires_at`` names an access token that ordinary ``exp``
       verification now rejects unaided. The row is dead weight, and deleting it is what keeps
       the deny-list bounded rather than growing for the lifetime of the deployment.
+    - A **family with no token rows left** is a session that has fully aged out: every token in
+      it has expired and been deleted, and the access tokens minted from it expired hours or
+      days earlier (minutes against days). Deleting it is not optional book-keeping, for two
+      reasons. It is what keeps ``refresh_token_families`` bounded - otherwise it grows by one
+      row per login forever, and it is the parent of the hottest check in the system. And it is
+      what keeps :func:`is_token_family_revoked` fail-closed: an empty family left behind would
+      be a row saying "this session is alive" with nothing left that could ever revoke it.
 
     **Not scheduled yet.** Nothing calls this on a timer: there is no scheduler in this project
     (no cron, no Celery, no APScheduler), and adding one is a deployment decision, not a code
@@ -487,14 +625,33 @@ def purge_expired_tokens(db: Session, now: datetime | None = None) -> PurgeCount
     denied_deleted = db.execute(
         delete(RevokedAccessToken).where(RevokedAccessToken.expires_at < cutoff)
     ).rowcount
+    # AFTER the token delete and in the same transaction, so "has no tokens" is evaluated
+    # against the rows this purge just removed. Keyed on absence rather than on an expiry of
+    # its own: a family has no expiry, its tokens do, and the longest-lived token in the chain
+    # is what decides when the session is really gone.
+    #
+    # It cannot catch a session that is being created concurrently. A family and its first
+    # token are inserted in one transaction, so another connection either sees both or neither -
+    # and if it sees both, the token is unexpired and NOT EXISTS is false. There is no
+    # interleaving in which this statement deletes a live session's parent row.
+    families_deleted = db.execute(
+        delete(RefreshTokenFamily).where(
+            ~select(RefreshToken.id)
+            .where(RefreshToken.family_id == RefreshTokenFamily.id)
+            .exists()
+        )
+    ).rowcount
     db.commit()
     logger.info(
         "expired_tokens_purged",
         extra={
             "refresh_rows_deleted": refresh_deleted,
             "denylist_rows_deleted": denied_deleted,
+            "family_rows_deleted": families_deleted,
         },
     )
     return PurgeCounts(
-        refresh_tokens=refresh_deleted, revoked_access_tokens=denied_deleted
+        refresh_tokens=refresh_deleted,
+        revoked_access_tokens=denied_deleted,
+        refresh_token_families=families_deleted,
     )

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import CurrentCaller, get_token_config
+from app.api.deps import CurrentCaller, get_now, get_token_config
 from app.api.rate_limit import (
     LOGIN_SCOPE,
     REFRESH_SCOPE,
@@ -37,10 +38,10 @@ from app.services.auth_service import (
 )
 from app.services.token_service import (
     InvalidRefreshTokenError,
-    issue_token_pair,
     revoke_access_token,
     revoke_session,
     rotate_refresh_token,
+    start_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,6 +107,11 @@ def login(
     request: Request,
     db: Annotated[Session, Depends(get_db)],
     token_config: Annotated[TokenConfig, Depends(get_token_config)],
+    # The request's single instant. It is written to the new family's `auth_time`, which is the
+    # value the step-up gate on /users/me/security-events later measures against - so the
+    # reading that starts the freshness window and the reading that judges it come from one
+    # clock. See app/api/deps.py:get_now.
+    now: Annotated[datetime, Depends(get_now)],
 ) -> TokenPairResponse:
     """Authenticate and mint a short-lived access token plus a refresh token.
 
@@ -182,7 +188,13 @@ def login(
 
     # A fresh family: this login is a new session, unrelated to any other the user may have
     # open, so revoking one later must not disturb the rest.
-    issued = issue_token_pair(db, user, token_config)
+    #
+    # This is the ONLY call to start_session in the application, and therefore the only place
+    # `auth_time` is ever written - which is what makes "freshness means a recent password
+    # verification" true rather than aspirational. It sits here, after authenticate_user() has
+    # returned a user, so there is no ordering in which a family is created without a password
+    # having verified.
+    issued = start_session(db, user, token_config, now=now)
     record_event(
         db,
         AuditEventType.LOGIN_SUCCEEDED,

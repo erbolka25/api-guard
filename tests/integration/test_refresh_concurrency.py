@@ -39,14 +39,14 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.security import TokenConfig, hash_refresh_token
-from app.models.token import RefreshToken
+from app.models.token import RefreshToken, RefreshTokenFamily
 from app.models.user import User
 from app.schemas.user import UserCreate
 from app.services.auth_service import register_user
 from app.services.token_service import (
     InvalidRefreshTokenError,
-    issue_token_pair,
     rotate_refresh_token,
+    start_session,
 )
 
 # writes_committed: unlike almost every other integration test, these really commit. The marker
@@ -103,6 +103,12 @@ def clean_slate(engine: Engine) -> object:
             .where(~RefreshToken.user_id.in_(select(User.id)))
         )
         assert orphans == 0, "concurrency tests left orphaned refresh tokens behind"
+        orphan_families = session.scalar(
+            select(func.count())
+            .select_from(RefreshTokenFamily)
+            .where(~RefreshTokenFamily.user_id.in_(select(User.id)))
+        )
+        assert orphan_families == 0, "concurrency tests left orphaned token families behind"
 
 
 @pytest.fixture
@@ -111,7 +117,7 @@ def committed_session(engine: Engine, clean_slate: object) -> tuple[uuid.UUID, s
     config = _token_config()
     with Session(engine, autoflush=False, expire_on_commit=False) as session:
         user = register_user(session, UserCreate(email=EMAIL, password=PASSWORD))
-        issued = issue_token_pair(session, user, config)
+        issued = start_session(session, user, config)
         session.commit()
         return user.id, issued.refresh_token
 

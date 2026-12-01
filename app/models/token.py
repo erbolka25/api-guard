@@ -42,6 +42,108 @@ from app.db.base import Base
 JTI_LENGTH = 32
 
 
+class RefreshTokenFamily(Base):
+    """One login session, as a row. The parent of a rotation chain.
+
+    Until 2c-4 a "family" had no row anywhere: ``refresh_tokens.family_id`` was a bare UUID
+    column and the family's existence was implied by the tokens carrying it. Two things forced
+    a real parent table, and only the second one is a feature:
+
+    1. **A family-level fact needed somewhere to live.** ``auth_time`` is a property of the
+       *session*, not of any one token in it - it is the moment the password was verified, and
+       it has to survive every rotation unchanged. Stored on the token rows it would have to be
+       copied forward by rotation, which is precisely the code path that must never be able to
+       change it. A column nobody copies cannot be copied wrongly.
+    2. **Revocation and the ``fid`` check become one row and one primary-key lookup**, instead
+       of "is there any live row in this family" over a secondary index.
+
+    What that second point changed about an existing control, written here because it is a
+    fail-open risk and not a refactor
+    ---------------------------------------------------------------------------------------
+    The old predicate - *a family is revoked when no live token row remains* - answered
+    "revoked" for a family whose rows had all been **deleted** by cleanup, because a family
+    with no rows has no live row. That was fail-closed by accident. The obvious new predicate
+    (``revoked_at IS NOT NULL`` on this row) is **fail-open** in the same situation: the parent
+    row would outlive its tokens and read as alive.
+
+    Two things keep the new check fail-closed, and both are deliberate:
+
+    - A ``family_id`` naming no row here reads as **revoked**, not as unknown (see
+      :func:`app.services.token_service.is_token_family_revoked`), so a forged ``fid`` and a
+      purged family both refuse.
+    - Cleanup deletes a family as soon as it has no token rows left (see
+      :func:`app.services.token_service.purge_expired_tokens`), so a parent row never outlives
+      its chain in the first place.
+
+    Still no IP address and no user agent, for the reasons in the module docstring. This table
+    is exactly where "last seen from" would be easy to add, and it is still not added.
+    """
+
+    __tablename__ = "refresh_token_families"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        # CASCADE for the same reason as on refresh_tokens: a session must not outlive its
+        # owner. The two cascades overlap - deleting a user reaches refresh_tokens directly and
+        # again through this table - which is harmless, and is what makes either path safe to
+        # change later without the other quietly becoming load-bearing.
+        ForeignKey(
+            "users.id", ondelete="CASCADE", name="fk_refresh_token_families_user_id_users"
+        ),
+        nullable=False,
+        # PostgreSQL does not index a foreign key column automatically, and this is the index
+        # "revoke every session this user has" will use when Phase 3 needs it.
+        index=True,
+    )
+
+    # The moment the **password** was verified for the session this family represents.
+    #
+    # This single column is the freshness control, so three of its properties are
+    # load-bearing:
+    #
+    # - It is written **once**, by the one function that runs after a successful password
+    #   verification (``start_session``). Rotation copies the family *reference* and never
+    #   writes here, so a token obtained by refreshing inherits the original verification time
+    #   instead of a new one. A gate that can be refreshed by refreshing is not a gate: the
+    #   holder of a stolen refresh token would renew their own freshness forever, which is
+    #   exactly the attacker this control exists for. That failure mode is silent - everything
+    #   keeps working - which is why there is a test asserting the value is byte-identical
+    #   after ten rotations, and another asserting this is the only assignment site in the
+    #   application.
+    # - It is **read from here**, never from a token claim. The first design of this gate put
+    #   an `auth_time` claim in the access token, which is a value the attacker is holding -
+    #   the same mistake as trusting `sub` without checking the signature, one level up. See
+    #   the CORRECTION section of docs/THREAT_MODEL.md.
+    # - It is NOT nullable and has no server default. A family with no recorded verification
+    #   time would have to be treated as either infinitely fresh or never fresh, and whichever
+    #   answer was chosen would apply to rows nobody meant to create.
+    auth_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # Deliberately a separate column from auth_time, although at insert they are the same
+    # instant. They mean different things: this is row metadata written by the database's
+    # clock, while auth_time is a security fact written by the application's clock at the
+    # moment the password verified. Merged into one column, the first feature that wants to
+    # "touch" a session row - a last-seen timestamp, a device label - would silently reset the
+    # freshness window of every session it touched.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    # NULL means the session is live. Set by revoke_family() on logout, on reuse detection, and
+    # on a subject that stopped being servable. A nullable timestamp rather than a boolean, for
+    # the same reason as on the token rows: an investigation asks *when*.
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self) -> str:
+        # No auth_time. It is not a credential, but a repr lands in logs and debuggers, and the
+        # habit in this project is that security-relevant values travel only where needed.
+        return f"RefreshTokenFamily(id={self.id!r}, revoked={self.revoked_at is not None!r})"
+
+
 class RefreshToken(Base):
     """One issued refresh token. The plaintext is never stored - only its SHA-256 digest.
 
@@ -80,10 +182,28 @@ class RefreshToken(Base):
         String(REFRESH_TOKEN_HASH_LENGTH), unique=True, nullable=False
     )
 
-    # Shared by every token in one login's rotation chain. Indexed because revoking a family is
-    # not a rare administrative action - it runs on every logout and on every reuse detection,
-    # i.e. exactly when the system is under attack and least wants a sequential scan.
-    family_id: Mapped[uuid.UUID] = mapped_column(PgUUID(as_uuid=True), nullable=False, index=True)
+    # Shared by every token in one login's rotation chain, and since 2c-4 a real foreign key:
+    # the family has a row of its own, so a token can no longer name a session that does not
+    # exist. Before the FK, a bug writing a stray UUID here produced a token belonging to a
+    # family nothing could ever revoke - which is the failure mode the `fid` claim exists to
+    # prevent, reintroduced one table over.
+    #
+    # The index stays. It is no longer what the revocation *check* uses (that is now a
+    # primary-key lookup on the parent), but it is still what revoke_family()'s UPDATE and the
+    # cleanup DELETE use, and both run at the worst possible moment - a logout, or reuse
+    # detection while the system is under attack.
+    family_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey(
+            "refresh_token_families.id",
+            # CASCADE so that deleting a dead session takes its chain with it, and so cleanup
+            # can never leave a token row pointing at nothing.
+            ondelete="CASCADE",
+            name="fk_refresh_tokens_family_id_refresh_token_families",
+        ),
+        nullable=False,
+        index=True,
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

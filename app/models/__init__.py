@@ -6,7 +6,7 @@ produces an empty migration.
 """
 
 from app.models.audit import AUDIT_EVENT_TYPES, AuditEvent, AuditEventType
-from app.models.token import RefreshToken, RevokedAccessToken
+from app.models.token import RefreshToken, RefreshTokenFamily, RevokedAccessToken
 from app.models.user import User
 
 __all__ = [
@@ -14,6 +14,7 @@ __all__ = [
     "AuditEvent",
     "AuditEventType",
     "RefreshToken",
+    "RefreshTokenFamily",
     "RevokedAccessToken",
     "User",
 ]
