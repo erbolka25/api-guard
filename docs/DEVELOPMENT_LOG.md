@@ -4,7 +4,390 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-01 — Phase 2c-1 re-verification after an interrupted session ✅
+## 2026-12-01 (later) — Phase 2c-2: rate limiting on the auth routes + token cleanup command ✅
+
+Three owner decisions landed first as one commit, then 2c-2.
+
+### Owner decisions, implemented before any 2c-2 code (`7cc2cee`)
+
+**1. Reuse-detection visibility: no reason code in any API response; a freshness-gated
+security-events endpoint in 2c-3.** The rejection is the part worth keeping. Reuse detection
+fires exactly when two parties hold one token, and whoever presents it second gets the 401 — so
+the caller being told *"your family was revoked because a token was reused"* is at least as
+likely to be the thief as the victim. That converts a silent control into a notification that
+the attacker was detected, which is the one fact that tells them to act now or fall back to the
+credentials still working. A control that announces itself to whoever triggers it has taught the
+attacker how to avoid triggering it.
+
+The replacement channel is gated on something the thief does not have. In the T2.6 scenario they
+hold **refresh tokens**, not the password — if they had the password the refresh family would be
+redundant to them — so a page readable only after a *fresh password login* selects for the owner,
+and can then be as specific as the user needs.
+
+One detail decides whether that gate is real, and it is recorded in THREAT_MODEL before the
+implementation exists: **"fresh" must mean the time of the password verification that produced
+this token's family**, carried as an `auth_time`-shaped claim and *inherited unchanged through
+rotation*. A token minted by rotation must not refresh it, or a thief refreshing in a loop stays
+permanently fresh and reads the page describing their own detection. "This caller is
+authenticated" is no gate at all, because every token in the system traces back to a login.
+
+Its limits went in with it rather than after: pull-only (no email, so the window between theft
+and discovery is bounded by the user's curiosity rather than by anything we control), useless
+against an attacker who holds the password, and it does not make R2 go away — the user is told
+what we observed, not which of theft and a second browser tab it was.
+
+**2. Cleanup gets a management command. No new dependency, no in-process scheduler.** The
+in-process timer looks free and is not: the API runs behind N uvicorn workers, so each would
+start its own and "purge hourly" in the source silently becomes N overlapping purges per hour —
+a number that appears nowhere in the code, because the code says one. It would also tie data
+retention to the lifetime of the *web* process, so a scale-to-zero or a restart loop stops
+cleanup without reporting it, which is a control that fails silently exactly when the system is
+already unhealthy. And it would mean a dependency to re-implement cron.
+
+**3. Mutation testing in Phase 5, scoped to `app/core/security.py` and the token service.**
+Those two modules are where a passing suite is most likely to be lying. 2b and 2c-1 each verified
+non-vacuity by hand, once — the right check on the wrong mechanism, because it ran on one
+afternoon and nothing re-runs it. Scoped rather than whole-repo because the suite pays real
+Argon2 cost by D3, and a run nobody waits for is a run nobody does.
+
+### Why a sliding window and not a fixed one
+
+A fixed window is one integer plus a start time and is what most tutorials show. Its flaw is the
+boundary: with a limit of 5 per minute, an attacker sends 5 at `11:00:59` and 5 more at
+`11:01:00` — ten attempts in two seconds, every one of them inside the rules. **The effective
+limit is 2N per window, and the doubling happens exactly when somebody is trying.**
+
+The usual objection to a sliding log is memory, and here it does not apply, because the log is
+self-bounding: once a key holds `limit` timestamps the next attempt is refused and *nothing is
+appended*. One key can never hold more than `limit` floats, however long the flood lasts. With a
+limit of 5 that is five floats.
+
+The dimension that *is* unbounded is the number of **keys**, and that is the one an attacker
+controls — the keys come from a source address and from an email in a request body. An uncapped
+table would make the control that exists to prevent resource exhaustion the cheapest way to
+exhaust the process's memory (T4.5). So insertion into a full table sweeps expired entries first
+(free: they cannot change any answer, and in ordinary traffic this is the only step that ever
+runs) and then evicts LRU.
+
+**Eviction is itself an attack on the limiter, and LRU is what makes it survivable.** Flood
+enough distinct emails and some victim's counter is discarded, resetting their allowance. But
+the attacker's own per-IP key is touched on every request they send, so it is by construction the
+*most* recently used entry and the last thing eviction reaches — they would have to evict their
+own counter to clear a victim's. Degraded, not defeated. LFU would resist better and was
+rejected: it needs a frequency counter per key, which is more state in the structure whose size
+is the problem, and the decisive argument is that the real fix is the shared store (R4), not a
+cleverer eviction policy for state that a restart erases anyway.
+
+The honest cost of refusing-without-appending is that there is no penalty box: a persistent
+attacker gets a fresh burst as the window rolls off rather than being pushed further back. That
+is asserted by a test rather than left implicit, because the alternative — extending the window
+on every refusal — would let anyone who knows a victim's email keep that victim permanently
+saturated, which is R5 with the brakes off.
+
+### `time.monotonic`, not `time.time`
+
+A wall clock can jump backwards: NTP correction, a VM resuming from suspend, somebody fixing a
+timezone. A backwards jump would make every live window look like it started in the future, and
+the limiter would **fail open** — the direction a security control must never fail. Monotonic
+time cannot go backwards. The price is that it is meaningless across processes and across
+restarts, which costs nothing here because the state is already per-process (R4).
+
+### Three methods on the interface, not one
+
+`check` / `record` / `hit`, because the two rules on `/auth/login` need different things and
+collapsing them would make one of the two wrong. The per-IP rule counts *every* attempt, so the
+route wants check-and-count in one step (`hit`). The per-email rule counts **failures only**, so
+it must `check` before the outcome is known and `record` afterwards only if the password was
+wrong. A single `hit()` would count a successful login as an attempt against the account — the
+rule protecting an account would throttle the account's owner for using it, under exactly the
+conditions that look like normal life (a phone and a laptop both signing in).
+
+`hit()` does both under a **single** lock acquisition, because `check()` then `record()` from the
+route would reintroduce the race the lock exists for.
+
+The lock is not optional. FastAPI runs synchronous route handlers in a worker **thread pool**, so
+several requests really do reach this object at once; without it, two threads can both read
+`limit - 1` and both be allowed. That race produces a limit which is occasionally off by one
+under precisely the load an attacker generates, and never in a single-threaded test — which is
+why there is one test with 40 real threads on a barrier.
+
+### Why the limit is checked before the Argon2 verify
+
+This is the control, not a micro-optimisation. By decision D3 every login pays a real Argon2id
+verify — ~24 ms of CPU and a genuine 19 MiB allocation — and by the timing equaliser it pays that
+**even for addresses that do not exist**, so an attacker does not even need valid addresses to
+spend it. Checked after authentication, a refused request would still have paid in full: 100
+concurrent attempts is ~1.9 GiB resident and every core busy. The limiter would be bounding
+*guessing* while doing nothing at all about *resource consumption*, and T4.3 is half the reason
+the endpoint needs a limit.
+
+That ordering is why the checks are called explicitly at the top of each route handler rather
+than declared as `dependencies=[Depends(...)]`. A dependency is tidier and would make the
+ordering a property of FastAPI's resolution order — true today, invisible in the route, and
+verifiable only by someone who already knows the framework's internals. The cost is that a new
+auth route could forget to call them, which belongs to Phase 5's route inventory test.
+
+### Two rules on two axes, because neither sees the other's attack
+
+- **Per IP, counting every attempt.** The only rule that notices one origin trying a thousand
+  accounts once each. No per-account counter can see that: every account received one attempt.
+- **Per email, counting failures only.** The only rule that still works when the attempts arrive
+  from a thousand different addresses, which is what a botnet is. Every per-IP counter sees one
+  request and is perfectly happy.
+
+`test_the_two_login_rules_fire_independently` asserts they trip at **different attempt counts**.
+That specific assertion is what proves there are genuinely two rules: if one were accidentally
+enforcing the other's numbers, both halves would still refuse eventually and the suite would pass
+with a single control wearing two names.
+
+### Throttling, never lockout
+
+Lockout disables the account after N failures and needs something — an admin, a timer, an email
+link — to re-enable it. That hands an attacker a **persistent** denial of service for one request
+per victim, against any address they can guess, and addresses are discoverable by design. It also
+creates an unlock flow, which becomes its own attack surface: a helpdesk to socially engineer, or
+an "unlock" link that is a password reset wearing a different name.
+
+Throttling sets no state on the account at all. `is_active` is never touched — asserted on the
+**row**, not inferred from a 200, because a future change that flipped it would still return 401s
+during the window and look identical from outside — and the allowance returns on its own. The
+failure mode degrades and self-heals instead of latching.
+
+The cost is **R5**: an attacker who knows an address can spend that address's failure allowance
+and slow the owner's logins. Kept anyway, and the honest statement is in THREAT_MODEL: *there is
+no configuration of these two rules that resists both distributed guessing and distributed
+targeted throttling.* They pull in opposite directions. We chose the side where the failure is
+lost availability rather than a cracked password, and the 15-minute window (rather than an hour)
+is where that concession is actually made.
+
+### `X-Forwarded-For` is ignored by default
+
+It is a request header. Anyone can send it, with any value. A limiter that believes it
+unconditionally has **no per-IP limit at all** — the attacker increments the header on every
+request, lands in a fresh bucket each time, and the control reports healthy while counting
+nothing. It is worse than merely useless: it also lets them attribute their traffic to an address
+of their choosing and throttle a chosen third party (T4.4).
+
+So the header is read only when the direct peer is in `TRUSTED_PROXIES`, which is **empty by
+default** — a deployment with no proxy is correct by doing nothing, and a deployment with one has
+to say so. When the peer *is* trusted, the list is walked **from the right**, skipping trusted
+hops, and the first remaining entry is the client. Right-to-left matters: the rightmost entries
+were appended by infrastructure we control, the leftmost were supplied by the original caller.
+Taking the **first** entry — the common implementation, and what most tutorials show — is
+equivalent to trusting the client, because a caller can send `X-Forwarded-For: 1.2.3.4` and have
+their own address appended after it. A candidate that does not parse as an IP address is
+discarded, because otherwise the caller is writing arbitrary strings of arbitrary length straight
+into the table whose size is bounded on purpose.
+
+Both halves are tested. `test_a_spoofed_x_forwarded_for_does_not_escape_the_per_ip_limit` alone
+would also pass if the header were simply never read, which is not the behaviour we want — so
+`test_the_header_is_believed_when_the_peer_is_a_trusted_proxy` pins the other direction.
+
+A matching start-up refusal went in with it: a `TRUSTED_PROXIES` entry that is not a valid IP
+address refuses the boot, **in every environment**. The typo fails *safe* in the narrow sense,
+and that is exactly why it cannot be tolerated — the operator who added the entry believes the
+header is honoured, it is not, so every request behind that proxy is attributed to the proxy's own
+address and the entire internet shares one bucket. The per-IP limits then throttle all legitimate
+users together, and the deployment has a self-inflicted outage whose cause is a silently ignored
+string in a config file. A CIDR range is in the test's parametrisation on purpose: it is the most
+plausible mistake, because it is what the equivalent setting accepts in several other frameworks.
+
+### Why the email is hashed into the key
+
+The limiter's keyspace would otherwise be a plaintext directory of every address anybody has
+tried to log in as, sitting in process memory and in any heap dump or core file taken from it. It
+is **data minimisation, not secrecy**: the digest is unkeyed and the space of email addresses is
+guessable, so anyone who can read the keys and wants a specific address confirmed can hash it
+themselves. It removes the bulk-readable list, and that is all it claims to do.
+
+What keeps the keyspace and `normalize_email` from drifting apart is not the docstring but
+`test_the_same_address_in_a_different_case_shares_one_bucket`. Without it, a caller who forgot to
+normalise would hand out a fresh allowance per capitalisation — a free multiplier on the
+per-email limit that no comment would catch.
+
+### `RATE_LIMIT_ENABLED` is refused in production
+
+The flag exists so a developer can poke at the API by hand without tripping a limit. In
+production it is the difference between bounded and unbounded guessing, and a control that can be
+switched off by one environment variable **will** be switched off by one environment variable —
+during an incident, by somebody debugging a 429, at 3am. Refusing to start is the only moment
+that decision is visible.
+
+Note this is treated *differently* from the Argon2 floor (D3), which applies in every environment
+including tests. The asymmetry is deliberate and is recorded in a test: a weak hashing parameter
+buys a developer nothing but faster tests and weakens a stored credential, while a disabled
+limiter locally protects a database of fake users from nobody. For the same reason, the limiter's
+*numbers* are ordinary configuration rather than a floor — so the test suite overriding them is
+legitimate, where overriding Argon2 would not be.
+
+### The cleanup command
+
+`python -m app.scripts.purge_tokens`. Output is two counts and a status, nothing else, because
+cron mails its output and schedulers ship it to log aggregators — both with weaker access control
+than the database the rows came from. An exception prints its **type** and not its message: a
+psycopg connection failure can echo the connection string back (host, user, database), and in
+this project a secret that reaches any output is a secret that gets rotated (see the Phase 1
+incident above). The type is enough to tell "database unreachable" from "schema wrong"; the detail
+belongs in the application log, which passes through the redaction filter. The test feeds it an
+exception whose message contains a fake password and asserts that string never appears in stdout
+or stderr.
+
+`main()` takes an optional `session_factory` — the same injection seam `create_app` uses for
+`Settings` — so the tests hand in a factory bound to their rolled-back transaction. The
+alternative is driving a subprocess against a database it commits to for real: slower, and a test
+that leaves debris when it fails.
+
+### Non-vacuity probes (real output)
+
+```
+> probe A: remove the per-IP check from /auth/login
+7 failed, 2 passed in 5.72s
+
+> probe B: remove the per-email check from /auth/login
+3 failed, 6 passed in 3.76s
+
+> probe C: enforce both limits AFTER authenticate_user (i.e. after Argon2)
+1 failed, 8 passed in 4.07s
+  FAILED test_argon2_is_not_called_for_a_rate_limited_request
+```
+
+Probe C is the one that matters most, and the number to notice is **1**. Every limit still fires
+when the checks run after the hash, so every other test in the file still passes — which is
+exactly why it would have shipped unnoticed without a test aimed at the ordering specifically.
+One test failing, and that test, says the ordering is guarded and says what guards it.
+
+`git status --short` was empty after restoring, so no probe was left in the tree.
+
+### Test results (real output)
+
+```
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+
+> .venv\Scripts\python.exe -m pytest -v
+============================ 307 passed in 40.67s =============================
+
+> for i in 1..20: pytest -q tests/integration/test_refresh_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+
+> for i in 1..20: pytest -q tests/integration/test_register_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+```
+
+307 = 229 before this phase + 78 new: 23 limiter unit tests, 29 settings/wiring unit tests, 22
+rate-limit integration tests, 4 purge-command tests. No skips, no deselections.
+
+### Dependency audit (real output)
+
+```
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+exit=0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+exit=0
+```
+
+**No dependency was added.** `collections.deque`, `threading.Lock`, `time.monotonic`,
+`hashlib` and `ipaddress` are the entire mechanism. This was a constraint, not an accident: the
+obvious packages (`slowapi`, `limits`) would each have brought a dependency tree into the
+authentication path to implement about eighty lines of arithmetic.
+
+### Problems found and fixed
+
+**1. Building an app silently destroyed the test's log capture.** Two logging assertions failed
+while the exact event they were looking for sat visible in the captured stdout. `create_app()`
+calls `configure_logging()`, which **replaces the root logger's handlers** — and the new
+`rate_limited` fixture is a factory called from inside the test body, so it always ran *after*
+`captured_logs` had installed its buffer, throwing that buffer away. The existing log tests never
+hit this because their app is built during fixture setup, before the capture.
+
+The fix restores the root handlers around `create_app()` in the fixture, the same shape as the
+Argon2 restore already in `app_factory`: **building an application must not reconfigure the test
+harness around it.** Worth recording because of the failure mode — the assertions were made
+against an empty string, so they failed *honestly*, but a weaker assertion (`"token" not in
+text`) would have **passed** against that same empty string. A test that proves an absence has to
+prove it against a buffer that was actually being written to.
+
+**2. One of my own tests measured the wrong control.** `test_the_per_email_rule_counts_failures_
+and_not_successes` logs in successfully several times before failing twice. Those successes are
+counted against the **per-IP** rule — correctly, it counts every attempt — so with the default
+test limit of 5 the per-IP rule fired first and the test was asserting the per-email rule while
+exercising the other one. Fixed by raising the per-IP limit out of the way, which is the same
+isolation technique `nth_email()` exists for and which I had applied everywhere except there.
+The generalisable lesson: with two rules on one endpoint, every test of one of them has to state
+how the other was kept out of the way, or the test name is a claim the test does not support.
+
+**3. Access tokens do not cross apps; refresh tokens do.** The logout test logged in through the
+default `client` fixture and logged out through the rate-limited one, and got
+`InvalidSignatureError`. Every app built by `make_settings()` gets a fresh random `SECRET_KEY`, so
+a JWT signed by one is rightly refused by another — the signature check working as designed. The
+refresh test, doing the same cross-app thing, passed, because refresh tokens are **opaque and
+database-backed** (D5): they carry no signature, so the only thing that has to agree between the
+two apps is the shared session. A small, clean demonstration of the difference between a
+self-validating credential and a stateful one.
+
+**4. `main()` owns the session it is given.** `test_the_output_contains_no_token_digest_or_
+identifier` raised `DetachedInstanceError` reading `user.id` *after* calling the command: the
+command's `with session_factory() as session` closes the session on the way out, expunging every
+ORM instance. That ownership is correct for the production path, where the command really does
+open and close its own session, so the test reads the ids it needs beforehand and says why.
+
+### What was NOT checked
+
+- **The limiter's state is per process** (accepted risk R4) and nothing here tests the behaviour
+  with more than one worker, because with more than one worker the behaviour *is* the risk: the
+  configured numbers hold only at one worker. Untested because it is unfixable without the shared
+  store, not because it is unimportant.
+- **No Redis implementation exists.** The interface is written so one is a substitution, and that
+  claim is reasoned, not demonstrated — nothing has ever been substituted for
+  `InMemoryRateLimiter`. The first real implementation is where an interface's seams get found.
+- **Nothing under load.** Two or forty threads in a test is not contention at scale, and measuring
+  that would be load testing, which is permanently out of scope. So the lock's cost under real
+  concurrency is unmeasured — it is a few microseconds of dict and deque work with no I/O inside
+  it, but that is an argument, not a measurement.
+- **No test for limiter behaviour across a clock that jumps.** `time.monotonic` is used precisely
+  so it cannot, and the tests use a fake clock that only moves forward. A test that drove the
+  clock backwards would be testing a situation monotonic time forbids.
+- **IPv6 is accepted in `TRUSTED_PROXIES` but no request test uses an IPv6 peer.** The validator
+  is tested with `::1` and `2001:db8::1`; the forwarding path is only exercised over IPv4.
+- **No CIDR support in `TRUSTED_PROXIES`.** Exact addresses only, and a CIDR entry is *refused* at
+  start-up rather than silently ignored. A deployment behind a pool of proxies must list them.
+- **422 requests are not counted.** A malformed body is rejected by FastAPI's validation before
+  the handler runs, so it never reaches the limiter. Those requests hash nothing and write nothing,
+  so the resource argument is weak — but it is a path that is not rate limited, and it is a path
+  an attacker can generate.
+- **`/auth/logout` is deliberately not limited** (reasoning in the route docstring and tested as a
+  decision), so an authenticated caller can make unbounded deny-list writes. Bounded by the fact
+  that they must already hold a live credential.
+- **Nothing limits total concurrent in-flight Argon2 hashes.** The limiter bounds requests per key
+  per window, not simultaneous memory use. 10 permitted logins arriving in the same millisecond
+  still allocate ~190 MiB at once, and the per-IP limit does not see ten different source
+  addresses as one event. A concurrency semaphore around hashing is the control for that and does
+  not exist.
+- **The per-email log event carries no account identifier**, only a truncated digest — by design,
+  because resolving the account is the work the refusal exists to avoid. The consequence is that
+  an operator cannot tell *from the log alone* which account is being attacked. Per-account
+  visibility is 2c-3's job.
+- **R5 is not detectable today.** An attacker slowing a victim down looks, in the logs, like
+  per-email refusals clustering on one digest. Nothing alerts on that, and the victim is told
+  nothing — they see a 429 indistinguishable from the service being busy.
+- **No audit table.** 2c-2 adds one more structured *log* event (`rate_limit_exceeded`). A log can
+  be rotated away, filtered or never shipped. Phase 2c-3.
+- **Cleanup is still not scheduled** (R3). The command exists and is tested; the crontab line is
+  in the README and nothing in this repository can detect a deployment that omits it.
+- **No HTTPS**, unchanged from 2c-1. A rate limit keyed on a source address means nothing against
+  an attacker who can read and replay the credentials in transit.
+
+### Next task
+
+**Phase 2c-3 — append-only `audit_events` + `GET /users/me/security-events`.** Not started. The
+design, including the freshness-gate detail that decides whether it works, is in THREAT_MODEL.
+
+---
+
+## 2026-12-01 (earlier) — Phase 2c-1 re-verification after an interrupted session ✅
 
 No code changed. The previous session was interrupted **while writing the Phase 2c-1 final
 report**, so the question this session had to answer first was not "is the code good" but "is
