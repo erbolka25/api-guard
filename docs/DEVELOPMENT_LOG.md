@@ -4,7 +4,91 @@ Newest entries at the top.
 
 ---
 
-## 2026-11-30 (latest) — Phase 2c-1: refresh tokens, rotation, reuse detection, logout ✅
+## 2026-12-01 — Phase 2c-1 re-verification after an interrupted session ✅
+
+No code changed. The previous session was interrupted **while writing the Phase 2c-1 final
+report**, so the question this session had to answer first was not "is the code good" but "is
+anything only in the working tree". It was not: `git status --porcelain` was empty and `git log`
+ended at `418caff docs: log phase 2c-1 and mark its DoD honestly`. Every piece of 2c-1 — the
+migration, the service, the routes, the tests, the docs — was already committed as its own
+logical step. The interruption cost the *report*, not the work. That is the per-step commit rule
+paying for itself: the recovery was a re-run, not a reconstruction.
+
+Every number below was produced in this session. **None was copied from the interrupted one**,
+because a figure reused across a crash is a figure nobody has actually seen hold twice.
+
+### Environment note
+
+The Docker daemon was not running at session start (`docker compose up -d` failed with
+`failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine`). Docker
+Desktop lives at `C:\Users\user\AppData\Local\Programs\DockerDesktop\`, not under
+`C:\Program Files\`. Started it, waited for the daemon, then brought the container up. Recorded
+because "integration tests fail" and "the daemon is down" look identical from the pytest output,
+and an environment failure is a failure, not a pass.
+
+Both databases were already at head — `alembic upgrade head` and `alembic -x db=test upgrade
+head` each reported no migration to run, confirming `0003` was applied before the interruption
+and not left half-done.
+
+### Re-verification results (real output)
+
+```
+> .venv\Scripts\ruff.exe check .
+All checks passed!
+
+> .venv\Scripts\python.exe -m pytest -m "not integration" -q
+111 passed, 118 deselected in 2.65s
+
+> .venv\Scripts\python.exe -m pytest -v
+============================ 229 passed in 20.47s =============================
+
+> for i in 1..20: pytest -q tests/integration/test_refresh_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+
+> for i in 1..20: pytest -q tests/integration/test_register_concurrency.py
+PASSED RUNS: 20 / 20   FAILED RUNS: 0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements.lock
+No known vulnerabilities found
+EXIT: 0
+
+> .venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock
+No known vulnerabilities found
+EXIT: 0
+```
+
+229 is the same total as the 2c-1 entry, and the split is unchanged: 111 unit + 118 integration.
+The wall time differs (20.47s vs 29.42s) because the machine was otherwise idle this time; the
+test count is the number that carries meaning, not the duration.
+
+The register concurrency file was run 20× as well, which the 2c-1 entry did not do — it ran 20×
+only on the refresh race. Phase 2a's race is older code and nothing in 2c-1 touched it, but
+"older and untouched" is an argument, and the point of these runs is that a race either survives
+repetition or it does not.
+
+### What this session did NOT establish
+
+- **A 20× pass is not proof of correctness under concurrency.** It is 20 samples from one
+  machine, one PostgreSQL version, one isolation level (READ COMMITTED), and one scheduler. It
+  raises confidence that the race is not *frequently* lost; it cannot show the window is closed.
+  The argument for closure is the conditional `UPDATE`, and the tests exist to catch that
+  argument being wrong — not to replace it.
+- **`pip-audit` clean is a statement about today.** It means no advisory *published and indexed
+  so far* matches these pins. It will be false the day one is, with no commit of ours in between.
+  Phase 2d moves this to a schedule for exactly that reason.
+- **Nothing new was tested.** The ten gaps listed under "What was NOT checked" in the 2c-1 entry
+  are all still open, unchanged — rate limiting, the audit table, scheduled cleanup, the
+  reuse-detection notification path, the untested family/logout races, load, non-default
+  isolation levels, rotation storms, HTTPS, and cookie transport. Re-running a suite closes none
+  of them, and R2 and R3 remain unchecked on the DoD.
+
+### Next task
+
+**Phase 2c-2 — rate limiting on the auth routes.** Not started.
+
+---
+
+## 2026-11-30 — Phase 2c-1: refresh tokens, rotation, reuse detection, logout ✅
 
 Four owner decisions landed first, one commit each, then 2c-1.
 
