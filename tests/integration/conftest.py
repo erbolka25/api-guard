@@ -20,6 +20,8 @@ from __future__ import annotations
 import io
 import logging
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass
 
 import pytest
 from fastapi import FastAPI
@@ -32,11 +34,14 @@ from sqlalchemy.orm import Session
 from app.core import security
 from app.core.config import Settings
 from app.core.logging import build_handler
+from app.core.rate_limit import InMemoryRateLimiter
 from app.db.session import get_db
 from app.main import create_app
 from app.models.user import User
+from tests.clock import FakeClock
 from tests.conftest import make_settings
 from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTER_PATH
+from tests.integration.rate_limit_helpers import TEST_LIMITS
 
 
 @pytest.fixture(scope="session")
@@ -189,3 +194,78 @@ def register(client: TestClient, db_session: Session, email: str) -> User:
     row = db_session.scalar(select(User).where(User.email == email))
     assert row is not None
     return row
+
+
+# ------------------------------------------------------------------ rate-limit fixtures
+
+
+@dataclass(frozen=True)
+class LimitedApi:
+    """A TestClient whose limiter runs on a clock the test owns."""
+
+    client: TestClient
+    clock: FakeClock
+    app: FastAPI
+
+
+@pytest.fixture
+def rate_limited(
+    test_database_url: SecretStr, db_session: Session
+) -> Iterator[Callable[..., LimitedApi]]:
+    """Build an app with the tiny test limits and a controllable clock.
+
+    Two things here are worth justifying.
+
+    **The limits come from Settings**, through ``make_settings(**TEST_LIMITS)``, not from
+    reaching into the limiter. That is the point of the tests that use this: they prove the
+    *configured* numbers are the ones enforced. A test that constructed its own ``Rule`` would
+    pass even if the route ignored the configuration entirely.
+
+    **The clock is substituted by replacing ``app.state.rate_limiter``** after the app is
+    built, rather than by threading a clock parameter through ``create_app``. Deliberate:
+    production has exactly one correct clock, and a ``clock=`` parameter on the application
+    factory would exist solely to be overridden in tests - the kind of seam that eventually
+    gets used for something else. Swapping a whole object on ``app.state`` is the same seam
+    ``dependency_overrides`` already is, and it is visible as a substitution rather than
+    disguised as configuration.
+
+    ``peer`` sets the address the ASGI transport reports, which is how the trusted-proxy tests
+    arrange for ``request.client.host`` to be a proxy rather than ``testclient``.
+    """
+    original_params = security.current_params()
+    stack = ExitStack()
+
+    def build(*, peer: str | None = None, **overrides: object) -> LimitedApi:
+        settings = make_settings(
+            database_url=test_database_url.get_secret_value(),
+            **{**TEST_LIMITS, **overrides},
+        )
+        # create_app() calls configure_logging(), which REPLACES the root logger's handlers.
+        # This factory is called from inside the test body, so by then the captured_logs
+        # fixture has already installed its buffer - and without this restore, building the app
+        # would silently throw that buffer away and every log assertion below would be made
+        # against an empty string. Same shape as the Argon2 restore in app_factory: building an
+        # application must not reconfigure the test harness around it.
+        root = logging.getLogger()
+        previous_handlers, previous_level = root.handlers, root.level
+        application = create_app(settings)
+        root.handlers, root.level = previous_handlers, previous_level
+
+        application.dependency_overrides[get_db] = lambda: db_session
+
+        clock = FakeClock()
+        application.state.rate_limiter = InMemoryRateLimiter(
+            clock=clock, max_entries=settings.rate_limit_max_entries
+        )
+
+        client_kwargs = {"client": (peer, 44_321)} if peer is not None else {}
+        client = stack.enter_context(TestClient(application, **client_kwargs))
+        return LimitedApi(client=client, clock=clock, app=application)
+
+    try:
+        yield build
+    finally:
+        stack.close()
+        # create_app installs process-wide Argon2 parameters; restore them for the same reason
+        # app_factory does, so an app built here cannot change what later tests pay per hash.
+        security.configure_password_hashing(original_params)

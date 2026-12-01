@@ -20,20 +20,7 @@ from app.core.rate_limit import (
     email_key,
     ip_key,
 )
-
-
-class FakeClock:
-    """A monotonic clock under the test's control."""
-
-    def __init__(self, now: float = 1000.0) -> None:
-        self.now = now
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
+from tests.clock import FakeClock
 
 RULE = Rule(limit=5, window_seconds=60)
 KEY = "login:ip:198.51.100.7"
