@@ -14,12 +14,13 @@ absence.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.models.audit import AuditEventType
+from app.models.audit import AuditEvent, AuditEventType
 from app.models.user import User
 from app.services.security_events_service import (
     DEFAULT_LIMIT,
@@ -145,8 +146,6 @@ def test_a_forged_cursor_cannot_reach_another_users_events(
     login_pair(client, EMAIL, PASSWORD)
     login(client, email=EMAIL, password=WRONG_PASSWORD)
     b_pair = login_pair(client, OTHER_EMAIL, PASSWORD)
-
-    from datetime import UTC, datetime
 
     permissive = encode_cursor(datetime(2999, 1, 1, tzinfo=UTC), uuid.uuid4())
     payload = fetch(client, b_pair["access_token"], cursor=permissive).json()
@@ -319,6 +318,57 @@ def test_an_exact_page_boundary_does_not_advertise_an_empty_next_page(
 
     assert len(payload["events"]) == 2
     assert payload["next_cursor"] is None
+
+
+def test_events_sharing_a_timestamp_are_each_served_exactly_once(
+    client: TestClient, db_session: Session, user: User
+) -> None:
+    """The reason ``id`` is in the ordering and in the cursor comparison.
+
+    ``event_time`` has microsecond resolution, but rows written close enough together - or
+    inserted with an explicit time, as here - can tie. With only ``event_time`` in the cursor
+    comparison, a page boundary that lands inside a tie either serves a row twice or skips one,
+    which is the exact bug keyset pagination exists to avoid.
+
+    Three tied rows walked one page at a time, so every boundary falls inside the tie.
+
+    Honest note on what this does **not** demonstrate: removing ``id`` from the ``ORDER BY``
+    alone does not break it, because ``ix_audit_events_actor_time`` is
+    ``(actor_user_id, event_time DESC, id DESC)`` and an index scan supplies that order anyway.
+    The tiebreak in the query is therefore redundant *with today's index* and protects against
+    the index changing. What this test does pin is the **cursor comparison**, which is not
+    redundant with anything.
+    """
+    tied = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    for _ in range(3):
+        event = AuditEvent(
+            actor_user_id=user.id,
+            event_type=AuditEventType.LOGIN_SUCCEEDED,
+            event_time=tied,
+            event_metadata={},
+        )
+        db_session.add(event)
+    db_session.flush()
+
+    pair = login_pair(client, EMAIL, PASSWORD)
+
+    seen: list[str] = []
+    cursor: str | None = None
+    for _page in range(8):
+        params: dict[str, object] = {"limit": 1}
+        if cursor is not None:
+            params["cursor"] = cursor
+        payload = fetch(client, pair["access_token"], **params).json()
+        seen.extend(event["event_time"] for event in payload["events"])
+        cursor = payload["next_cursor"]
+        if cursor is None:
+            break
+    else:
+        pytest.fail("pagination did not terminate")
+
+    # 3 tied rows + the login this test performed.
+    assert len(seen) == 4, f"expected every event exactly once, got {len(seen)}"
+    assert sum(1 for time in seen if time.startswith("2026-06-01T12:00:00")) == 3
 
 
 @pytest.mark.parametrize(
