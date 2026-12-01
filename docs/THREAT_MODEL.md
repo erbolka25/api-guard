@@ -365,6 +365,66 @@ than left for someone to discover from a support ticket.
 client is racing by design and should be fixed — or, if a client genuinely cannot serialise,
 when we are willing to design a *bounded, audited* grace window with its own threat analysis.
 
+### Making reuse detection visible to the user — the Phase 2c-3 design (decided 2026-12-01)
+
+**The gap this closes.** Reuse detection (T2.6) revokes the family and writes a log line. Nobody
+tells the user. What they experience is an unexplained logout — which is *also* exactly what R2's
+false positive looks like. A genuine theft and a benign double-refresh are indistinguishable to
+the only person who could act on the difference.
+
+**Rejected: a reason code in the API response.** The obvious fix is to say why — a code on the
+401, or on the next login. It was rejected, and the reason is worth stating because the fix looks
+free:
+
+- Every auth failure body in this API is byte-identical by construction (D6, T2.4). A reason code
+  is a deliberate hole in that property.
+- **The party holding a revoked token is at least as likely to be the attacker as the victim.**
+  Reuse detection fires precisely when two parties hold the same token; whichever presents it
+  second gets the 401. Telling that caller "this family was revoked because a token was reused"
+  is telling the thief that they were *detected*, which is the one fact that converts a silent
+  control into a prompt: act now, or fall back to the credentials still working.
+- Detection is only useful while it is quiet. A control that announces itself to whoever triggers
+  it has told the attacker how to avoid triggering it next time.
+
+**Chosen (Phase 2c-3): an append-only `audit_events` table and `GET /api/v1/users/me/security-events`,
+readable only after a *fresh password login*.**
+
+The design turns on who can read the channel, not on what it says. A thief in the T2.6 scenario
+holds **refresh tokens**. They do not hold the password — if they did, the refresh family would be
+redundant to them. So a channel gated on *recent proof of the password* is readable by the account
+owner and not by the holder of a stolen token family, and the same message can therefore be as
+specific as the user needs without being a disclosure to the attacker.
+
+**What "fresh" has to mean, named now so it gets designed rather than improvised.** Not "this
+caller is authenticated" — every access token in the system traces back to a login, so that gate
+is no gate at all. It has to be the time of the **password verification** that produced this
+token's family, carried as a claim (an `auth_time`-shaped value) and required by the endpoint to
+be within a short window. A token obtained by *rotation* inherits its family's original
+verification time, so a thief refreshing continuously never becomes fresh. That is the property
+the whole design rests on, and it is the one a careless implementation would break by stamping
+`auth_time` at rotation.
+
+**What this does NOT solve, recorded before it is built:**
+
+- **It is pull-only.** There is no push channel — no email, no device notification — so a user who
+  never opens the page learns nothing, and the window between theft and discovery is bounded by
+  the user's curiosity rather than by anything we control.
+- **It does nothing against an attacker who has the password.** They can pass the freshness gate
+  and read the same page. This control bounds a stolen-*token* attacker only; a stolen-*password*
+  attacker is a different problem addressed by throttling (2c-2) and the breached-password check
+  that is still an open gap.
+- **It does not make R2 go away.** The user is told their session was ended because a token was
+  reused. Whether that was a thief or their own second browser tab is still not something we can
+  determine — the event is reported honestly as what we observed, not as a verdict.
+
+**Why an append-only table and not the existing log lines.** The 2c-1 events are *logs*. A log can
+be rotated away, filtered, or never shipped off the box, and the redaction filter that protects it
+is deliberately broad enough to eat fields it was not aimed at (it already redacted a revocation
+*count* once, see DEVELOPMENT_LOG). A security-events view is meant to be **evidence a user acts
+on**, and evidence whose retention is a logging configuration is not evidence. The table records
+what happened — event type, time, user, family id — and never a token, never a digest, never a
+password.
+
 ### R3 — Token cleanup is not scheduled (ACCEPTED, Phase 2c-1)
 
 **The risk.** `purge_expired_tokens()` exists and is tested, but nothing calls it on a timer:
@@ -387,6 +447,29 @@ faster, and is the one that would be noticed first.
 purged reports as `refresh_token_unknown` rather than `refresh_token_reuse_detected`. Both are a
 401, and keeping rows forever to improve a log message is not a trade worth making — but it does
 mean reuse detection has a horizon, and the horizon is the retention period.
+
+**The chosen shape, decided 2026-12-01: a management command, run by the deployment's scheduler.**
+`python -m app.scripts.purge_tokens` (Phase 2c-2) calls the existing function, prints counts, and
+exits 0 or 1. Scheduling it belongs to cron, a systemd timer or a Kubernetes CronJob — to the
+environment, not to this repository.
+
+**Why not an in-process scheduler thread**, which is the convenient answer and was rejected:
+
+- The API runs behind **N uvicorn workers**, and each would start its own timer. "Purge hourly"
+  in the code silently becomes "N purges per hour" in production, overlapping, each issuing the
+  same `DELETE` against the same rows — a number nobody wrote down and nobody would find in the
+  source, because the source says one.
+- It ties data retention to the lifetime of the **web** process. Scale the deployment to zero
+  overnight, or restart-loop on a bad config, and cleanup stops without anything reporting that
+  it has — a control that fails silently when the system is already unhealthy.
+- It would mean a new dependency (APScheduler or similar) for behaviour that every deployment
+  platform already provides, enlarging the supply-chain surface to re-implement cron.
+
+**R3 is still ACCEPTED, not closed.** A command is not a schedule. What changes is that cleanup
+moves from "nothing in existence can run this" to "one line in the deployment's crontab", and the
+line is written out in the README so it is a copy, not a design exercise. The residual risk is
+now precisely: *a deployment that does not add that line still grows both tables forever*, and
+nothing in this repository can detect that from the inside.
 
 **Revisit when:** the deployment story is decided (Phase 7/8), or either table passes a size
 worth measuring. Scheduling it is a one-line change wherever the scheduler lives.

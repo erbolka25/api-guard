@@ -140,14 +140,64 @@ retrofitted into it. Nothing else was renumbered.
 - [ ] **Open (R3):** cleanup is **not scheduled** — no scheduler exists in this project. Both
       tables grow with use. THREAT_MODEL R3.
 
-### Phase 2c-2 — Rate limiting on auth routes ⚪
+### Phase 2c-2 — Rate limiting on auth routes + token cleanup command ⚪
+
+**Deliverable:** `app/core/rate_limit.py` (in-memory fixed-window limiter behind an interface a
+shared store can replace), per-IP and per-email limits on the three unauthenticated auth routes,
+a `TRUSTED_PROXIES` setting that decides whether `X-Forwarded-For` is believed at all, and
+`python -m app.scripts.purge_tokens` as the tool R3 was missing.
+
+**Audit events moved to Phase 2c-3** (owner's decision, 2026-12-01). They were listed here, but
+an append-only audit table and the endpoint that exposes it are a schema change plus an
+authorization design (freshness-gated reads), not a side effect of adding a limiter.
 
 **DoD:**
-- Per-IP limit on `/auth/register`, `/auth/login` **and `/auth/refresh`** (an unauthenticated
-  endpoint that performs a database write on every call)
-- N+1th attempt in the window → 429
-- Audit event written on login success and failure
-- Bounds accepted risk **R1** (registration enumeration, THREAT_MODEL §8)
+- [ ] Limiter behind a small interface, so a Redis-backed implementation is a substitution rather
+      than a rewrite. **No new dependency.**
+- [ ] Clock **injected**, so no test sleeps to cross a window boundary
+- [ ] **Memory is bounded:** an attacker cycling through millions of distinct emails cannot grow
+      the limiter without limit. Capped, with expired entries evicted. Asserted by a test.
+- [ ] `/auth/login` limited per client IP (**all** attempts) **and** per normalised email
+      (**failed** attempts only)
+- [ ] `/auth/register` limited per client IP — bounds accepted risk **R1**
+- [ ] `/auth/refresh` limited per client IP
+- [ ] Over the limit → **429** with a `Retry-After` header and a generic body
+- [ ] The rate-limit check runs **before** the Argon2 verify, so a rejected request costs no
+      hashing work
+- [ ] **Throttling, not lockout:** no account is ever disabled by failed attempts
+- [ ] The 429 for a non-existent email is **byte-identical** to the 429 for a real one
+- [ ] `X-Forwarded-For` is ignored unless the direct peer is in `TRUSTED_PROXIES` (default empty).
+      Test: a client spoofing the header per request does **not** escape the per-IP limit
+- [ ] `python -m app.scripts.purge_tokens` prints counts only, exits 0/1, sample cron line in the
+      README
+- [ ] Non-vacuity: disabling the limiter check on `/login` makes the 429 tests fail
+- [ ] `ruff check .` clean, full suite green, both concurrency tests 20×, `pip-audit` on both locks
+- [ ] Accepted risks **R4** (per-process limiter state) and **R5** (per-email throttle can slow a
+      victim) written up in THREAT_MODEL
+
+### Phase 2c-3 — Append-only audit events + `/users/me/security-events` ⚪
+
+**Deliverable:** an `audit_events` table (append-only), audit rows written on login success,
+login failure, logout, rotation and reuse detection, and `GET /api/v1/users/me/security-events`
+readable **only after a fresh password login**.
+
+**Why it is its own phase.** It closes the gap 2c-1 recorded as its most uncomfortable item: a
+real refresh-token theft and R2's false positive are indistinguishable *to the user*. The design
+— including why a reason code in an API response was rejected, and why "fresh" has to mean the
+time of the password verification rather than the time of the last token — is recorded in
+THREAT_MODEL.md so it is designed before it is built.
+
+**DoD:**
+- [ ] `audit_events` is append-only (no update or delete path in application code) and contains
+      no token, no digest and no password
+- [ ] Rows written for login success/failure, logout, rotation and reuse detection
+- [ ] `GET /users/me/security-events` returns **only the caller's own** events
+- [ ] The freshness gate is on the time of the **password verification**, and a token obtained by
+      rotation does **not** refresh it — asserted by a test that rotates repeatedly and still
+      gets refused
+- [ ] Reading another user's events is impossible by construction (scoped in the `WHERE` clause)
+- [ ] Documented limits restated in the report: pull-only (no push channel), and useless against
+      an attacker who holds the password
 
 ### Phase 2d — GitHub push + CI ⚪
 
@@ -211,6 +261,14 @@ is the same reasoning as the Phase 5 secret-leak guard — a control nobody runs
 - Every in-scope row in `OWASP_MAPPING.md` links to at least one passing test
 - Inventory test fails when an undocumented route is added
 - Suite runs with a single command against the lab
+- **Mutation testing**, scoped to `app/core/security.py` and `app/services/token_service.py`
+  only (owner's decision, 2026-12-01). These two modules hold the controls where a passing test
+  suite is most likely to be lying: the hashing and token-verification primitives, and the
+  conditional `UPDATE` that makes rotation atomic. Phases 2b and 2c-1 each verified non-vacuity
+  **by hand**, once, by deliberately breaking the code and watching tests fail — which is the
+  right check and the wrong mechanism, because it ran on one afternoon and nothing re-runs it.
+  Scoped rather than whole-repo deliberately: mutation testing is slow (this suite pays real
+  Argon2 cost, D3), and a run nobody waits for is a run nobody does.
 - **Secret-leak guard: pytest fails if any `.env` secret value appears in captured output.** Closes the detection gap behind the Phase 1 password leak, which was found by reading output by hand and not by any automated check (see the security note in DEVELOPMENT_LOG.md).
 
 ## Phase 6 — API Guard CLI ⚪
