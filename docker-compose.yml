@@ -22,6 +22,15 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
       # Read by docker/postgres/init/01-create-test-db.sh on first start.
       POSTGRES_TEST_DB: ${POSTGRES_TEST_DB:?set POSTGRES_TEST_DB in .env}
+      # Read by docker/postgres/init/02-create-roles.sh (Phase 2e / decision D7), both on
+      # first initialisation and on every manual re-run:
+      #   docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
+      # They live in the container's environment rather than being passed as script arguments
+      # so that the passwords never appear in `ps` inside the container. The trade-off is that
+      # `docker inspect` shows them, which is already true of POSTGRES_PASSWORD and is why
+      # these are generated values in a gitignored .env rather than anything reused elsewhere.
+      APIGUARD_OWNER_PASSWORD: ${APIGUARD_OWNER_PASSWORD:?set APIGUARD_OWNER_PASSWORD in .env}
+      APIGUARD_APP_PASSWORD: ${APIGUARD_APP_PASSWORD:?set APIGUARD_APP_PASSWORD in .env}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
