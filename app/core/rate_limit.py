@@ -67,6 +67,7 @@ import hashlib
 import math
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -162,6 +163,32 @@ def email_key(scope: str, normalized_email: str) -> str:
     """
     digest = hashlib.sha256(normalized_email.encode("utf-8")).hexdigest()
     return f"{scope}:email:{digest}"
+
+
+def user_key(scope: str, user_id: uuid.UUID) -> str:
+    """Namespaced key for a per-**authenticated-caller** rule.
+
+    The third dimension, after IP and email, and the one with the strongest guarantee of the
+    three. An IP is cheap to change (a proxy, a phone, a cloud instance) and an email in a
+    request body is whatever the caller typed. A user id comes from a **verified access token**,
+    resolved against the live database on every request, so the only way to get a fresh
+    allowance is to authenticate as a different account - which costs a registration, and
+    registration has its own per-IP limit.
+
+    That is why the member-add endpoint is limited on this dimension rather than on IP. The
+    thing being bounded there is accepted risk **R9**: an owner or admin can learn whether an
+    address is registered. A per-IP bound would be no bound at all against a caller who can
+    change address, while the account is the thing they cannot change for free.
+
+    **Not hashed, unlike `email_key`.** The hash on email keys is data minimisation: it stops the
+    limiter's keyspace becoming a plaintext directory of every address anybody has tried, which
+    would sit in process memory and in any core dump taken from it. A user id is not personal
+    data in that sense - it is a random, server-generated UUID that is already in the subject
+    claim of every access token and in every log line this application writes - so hashing it
+    would cost a digest per request and remove nothing an attacker who could read the keyspace
+    did not already have.
+    """
+    return f"{scope}:user:{user_id}"
 
 
 class RateLimiter(ABC):
@@ -369,3 +396,7 @@ class RateLimitPolicy:
     login_email: Rule
     register_ip: Rule
     refresh_ip: Rule
+    # Phase 3a. The only rule keyed on the authenticated caller rather than on something the
+    # caller controls - see `user_key` for why that dimension is the right one for this endpoint,
+    # and THREAT_MODEL R9 for what it is bounding.
+    member_add_user: Rule

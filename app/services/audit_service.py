@@ -190,6 +190,7 @@ def record_event(
     metadata: _Metadata,
     resource_type: str | None = None,
     resource_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID | None = None,
 ) -> AuditEvent:
     """Add one audit row to the caller's transaction. **Does not commit.**
 
@@ -231,6 +232,16 @@ def record_event(
         event_type=event_type,
         resource_type=resource_type,
         resource_id=resource_id,
+        # Which tenant the action happened in, for the events that have one. Defaults to None so
+        # that every pre-Phase-3 call site stays correct without being touched: a login is not
+        # scoped to a workspace, and a column that had to be filled in with a meaningless value
+        # would be a column whose NULLs no longer mean anything.
+        #
+        # Passed as a parameter rather than assigned on the returned object afterwards, which was
+        # the first version of this. Assigning after the fact means the row is INSERTed without
+        # it and then UPDATEd - and `audit_events` is append-only, so that UPDATE is refused by
+        # the trigger. The signature is the only correct place for it.
+        workspace_id=workspace_id,
         # mode="json" so UUIDs and datetimes become strings rather than objects psycopg would
         # have to guess about. The dict is exactly the schema's declared fields - nothing else
         # can be in it, because extra="forbid" refused it at construction.
