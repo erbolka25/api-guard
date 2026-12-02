@@ -12,7 +12,7 @@ A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, boun
 
 ## Status
 
-**Work in progress.** Phases 0–2c-4 and 2d are done; 2e (least-privilege database roles) is next.
+**Work in progress.** Phases 0–2c-4, 2d and 2e are done; Phase 3 (authorization) is next.
 Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
@@ -26,8 +26,8 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 | 2c-3 | Append-only audit events, family-bound access tokens (`fid`), `GET /users/me/security-events` | ✅ |
 | 2c-4 | A row per login session carrying `auth_time`, and step-up freshness (RFC 9470) on that endpoint | ✅ |
 | 2d | Full-history secret scan, first push, CI (test / audit / secrets) | ✅ |
-| 2e | Least-privilege database roles | ⚪ next |
-| 3 | Authorization: workspaces, memberships, notes, the permission matrix | ⚪ |
+| 2e | Least-privilege database roles: a runtime role that owns nothing, a migration role that owns the schema, and a start-up check | ✅ |
+| 3 | Authorization: workspaces, memberships, notes, the permission matrix | ⚪ next |
 | 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
@@ -39,7 +39,8 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - `GET /api/v1/users/me` — a three-field allow-list, resolved from the token in exactly one place in the codebase
 - `GET /api/v1/users/me/security-events` — the caller's own sign-ins, failed sign-ins, sign-outs and detected token reuse; keyset pagination, no user identifier anywhere in the route, and a **recent password verification** required (step-up, RFC 9470)
 - `GET /api/v1/health` and the readiness probe
-- 384 tests (170 unit, 214 integration), `ruff` clean, `alembic check` clean, `pip-audit` clean on both locks — all three re-run by CI on every push, every pull request, and weekly
+- The application connects to PostgreSQL as a role that **owns nothing and can create nothing**, holds `INSERT` and `SELECT` only on the audit table, and it **asks the database to confirm that at start-up** rather than trusting the setup script — refusing to serve in production if the answer is wrong
+- 417 tests (180 unit, 237 integration), `ruff` clean, `alembic check` clean, `pip-audit` clean on both locks — all three re-run by CI on every push, every pull request, and weekly
 
 Not built yet: workspaces, notes, anything multi-tenant, and the CLI. Phase 3 onwards.
 
@@ -74,7 +75,13 @@ py -3.13 -m venv .venv
 
 # 2. Local config. Copy the template, then replace EVERY CHANGE_ME value.
 Copy-Item .env.example .env
-.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(24))"   # -> POSTGRES_PASSWORD (also put it in both *_DATABASE_URL lines)
+#    FOUR generated values, not one. The database has three roles with three jobs (decision
+#    D7): a bootstrap superuser, a schema owner used only by alembic, and the runtime role the
+#    application connects as. Separate passwords are the whole point — a leak of the
+#    application's credential must not hand over the ability to run DDL.
+.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(24))"   # -> POSTGRES_PASSWORD
+.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(24))"   # -> APIGUARD_OWNER_PASSWORD (and both MIGRATION_*_URL lines)
+.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(24))"   # -> APIGUARD_APP_PASSWORD   (and both *_DATABASE_URL lines)
 .venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(64))"   # -> SECRET_KEY
 notepad .env
 
@@ -82,16 +89,25 @@ notepad .env
 docker compose up -d
 docker compose ps        # wait until the db service shows "healthy"
 
-# 4. Migrations (dev DB, then test DB)
+# 4. Migrations (dev DB, then test DB). These run as the SCHEMA OWNER, via
+#    MIGRATION_DATABASE_URL / TEST_MIGRATION_DATABASE_URL. There is deliberately no fallback
+#    to DATABASE_URL: a fallback would let a machine that forgot the variable migrate as the
+#    runtime role and leave every table owned by it, silently, reporting success.
 .venv\Scripts\alembic.exe upgrade head
 .venv\Scripts\alembic.exe -x db=test upgrade head
 
-# 5. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
+# 5. Grant the runtime role its table privileges, now that the tables exist. The script ran
+#    once automatically when the volume was created — before there was anything to grant on —
+#    so it runs again here, and after any later migration that adds a table. Idempotent and
+#    self-repairing: re-running it also REMOVES a privilege somebody granted by hand.
+docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
+
+# 6. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
 .venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 
-# 6. Tests and lint
+# 7. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
-.venv\Scripts\python.exe -m pytest                         # everything (needs step 3)
+.venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-5)
 .venv\Scripts\ruff.exe check .
 ```
 
@@ -106,6 +122,8 @@ Notes:
 
 - The test database is created by `docker/postgres/init/01-create-test-db.sh` **only when the volume is first created**. If you change `POSTGRES_TEST_DB` later, recreate the volume with `docker compose down -v`. That **deletes all dev data**.
 - Integration tests refuse to run unless `TEST_DATABASE_URL` points to a database whose name ends in `_test` and differs from the dev database.
+- **The test suite runs as the runtime role**, the same one production uses. That is deliberate: a grant the code needs and does not have is then a failing test rather than a 500 after deployment. Nine tests are marked `db_owner` and connect as the schema owner instead — six because their subject is a database trigger that only fires for a role that *holds* the privilege, three because deleting a user is an operator's act the application never performs. The reason is written next to each one.
+- **After a migration that adds a table, re-run the role script** (step 5). Default privileges deliberately grant nothing on a new table, so `tests/integration/test_database_privileges.py` fails first and names it, and a forgotten grant shows up as a red test instead of a `permission denied` in production.
 - `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, `CORS_ORIGINS` containing `*`, or `RATE_LIMIT_ENABLED=false`. It also refuses, in **every** environment, if a `TRUSTED_PROXIES` entry is not a valid IP address.
 - The auth routes are rate limited per source address, and `/auth/login` additionally per email address (failed attempts only). `X-Forwarded-For` is **ignored** unless the direct peer is listed in `TRUSTED_PROXIES`, which is empty by default — so behind a reverse proxy you must set it, or every request will be attributed to the proxy and all your users will share one bucket. The limiter's state is **per process**, so the MVP runs with a single uvicorn worker (accepted risk R4).
 
@@ -152,13 +170,23 @@ grows both tables forever, and nothing inside the application can detect that.
 Written out rather than left in the threat model, because a reader deciding whether to trust this
 code should not have to go looking. Each one links to its full write-up.
 
-**The application connects to PostgreSQL as a database superuser that owns its tables.** This is
-the limitation that undermines another control: the append-only audit trigger from 2c-3 is
-therefore **advisory**, not enforced — the role the application itself uses can run
-`ALTER TABLE audit_events DISABLE TRIGGER ALL` and rewrite history, which is demonstrated by a
-test rather than assumed. `rolbypassrls` is also true, so row-level security would be silently
-ineffective. **Phase 2e** splits this into a migration role and a runtime role and is the next
-phase of work.
+**Erasing the audit trail still only requires the migration credential — which the application
+never loads.** Phase 2e closed the version of this that mattered: the application connects as
+`apiguard_app`, which owns nothing and has `INSERT` and `SELECT` only on `audit_events`, so the
+three statements that used to erase the history are now refused by privilege as well as by the
+trigger (`must be owner of table audit_events`, `permission denied for table audit_events`).
+What remains is that `apiguard_owner` owns the tables and can therefore disable the trigger, and
+the bootstrap superuser can do anything. That is what the split is *for* — the power was moved
+onto credentials the running process does not hold, and in production the app refuses to start if
+the role it *did* load owns any table — but it is not the same as nobody being able to do it.
+There is also **no tamper-evidence**: no second copy, no off-host shipping, no hash chain, so an
+actor who does hold the owner's credential leaves no trace of the edit. Full statement in
+[THREAT_MODEL](docs/THREAT_MODEL.md) under "What remains of T2.10".
+
+**One runtime role reaches both the development and the test database** (accepted risk **R8**):
+the split is runtime-versus-migration, not per-database. Both hold fixtures and fake users on a
+port published to `127.0.0.1` only, and making it per-database would stop the test suite running
+as the role production uses — which is the property the phase was moved earlier to get.
 
 Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MODEL.md#8-known-residual-risks-accepted-for-mvp)):
 
@@ -179,6 +207,9 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   login, logout and reuse detection, forever, with nothing measuring it. Deferred to Phase 7/8,
   because retention is a deployment decision and building the mechanism first would quietly
   become the policy.
+- **R8** — one runtime role has `CONNECT` on both the development and the test database. Per-database
+  roles would double the credentials and stop the suite running as production's role; the suite
+  refuses to start unless `TEST_DATABASE_URL` names a `*_test` database that differs from the dev one.
 - **R7** — a thief holding a stolen access token can read the owner's security-events page until
   detection fires. Narrowed by 2c-4's freshness gate to roughly the first 10 minutes after the
   login that produced the stolen session, and **not closed**: a token stolen inside that window

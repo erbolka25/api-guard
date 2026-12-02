@@ -36,7 +36,7 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 - [x] Data survives `docker compose down` + `up -d` (named volume mounted at `/var/lib/postgresql`, correct for the postgres:18 `PGDATA=/var/lib/postgresql/18/docker` layout).
 - [x] Test DB exists and is separate from dev (distinct OIDs; a table created in `apiguard_test` is invisible in `apiguard`).
 
-## Phase 2 — Authentication 🟡 In progress (2a, 2b, 2c-1 … 2c-4, 2d done; 2e not started)
+## Phase 2 — Authentication ✅ Done (2a, 2b, 2c-1 … 2c-4, 2d, 2e)
 
 **Deliverable:** `User` model + migration, signup, login, Argon2id hashing, JWT access tokens, refresh tokens with rotation and revocation, `get_current_user` dependency, `GET /api/v1/users/me`.
 
@@ -471,13 +471,22 @@ Everything else in this phase is cheap to redo; that is not.
 - [x] **CI green on the first run**, all three jobs, with real output: `384 passed in 31.81s`,
       `No new upgrade operations detected.` (both databases), `All checks passed!`,
       `No known vulnerabilities found` (both locks), `74 commits scanned. no leaks found`
-- [ ] **Open: branch protection is not configured.** Nothing prevents a direct push to `main`
-      or a push that skips CI; the workflow reports, it does not gate. For a single-author
-      private repository that is a stated choice rather than an oversight, and it is the first
-      thing to add if a second contributor appears
-- [ ] **Open: nothing updates the action pins.** That is the cost of SHA pinning, and it is the
-      half people forget: a pinned action is frozen, security fixes included. No Dependabot or
-      Renovate configuration exists yet, so the pins go stale silently
+- [ ] **Open: branch protection is not configured, and on this plan it cannot be** (owner
+      decision **D8**, 2026-12-02). Verified rather than assumed — both the branch-protection
+      and the rulesets API answer the same thing for a private repository on the free plan:
+      `403 {"message":"Upgrade to GitHub Pro or make this repository public to enable this
+      feature."}`. Rulesets were checked as well as branch protection, because a reader would
+      reasonably assume rulesets are the way round the first 403. They are not. So the workflow
+      reports and does not gate. **Deferred to the moment the repository goes public**, at which
+      point: require the `test`, `audit` and `secrets` checks, block force-push and deletion on
+      `main`, and do each phase on a branch opened as a PR for the owner to merge
+- [x] **Closed (2026-12-02): nothing updated the action pins.** That is the cost of SHA pinning
+      and the half people forget — a pinned action is frozen, security fixes included.
+      `.github/dependabot.yml` now watches `github-actions` only, weekly, grouped into one PR
+      (owner decision **D9**). `pip` is deliberately excluded: the locks are regenerated
+      deliberately, `pip-audit` already watches both on push, PR and a weekly schedule, and a
+      bot resolving dependencies would skip the provenance check a new transitive package is
+      supposed to get
 - [ ] **Open: the gitleaks image's provenance was verified by registry namespace and OCI labels
       only.** The digest is pinned and the labels name the upstream repository, but no signature
       or SLSA attestation was verified (`cosign` is not installed, and installing it was out of
@@ -486,7 +495,7 @@ Everything else in this phase is cheap to redo; that is not.
       purpose, so CI and `docker-compose.yml` cannot drift apart. The trade is stated rather
       than hidden: that tag can move
 
-### Phase 2e — Least-privilege database roles ⚪
+### Phase 2e — Least-privilege database roles ✅ Done (2026-12-02)
 
 **Moved earlier by the project owner on 2026-12-01**, from Phase 4c to here: *before* Phase 3,
 immediately after 2d. The reason is that it is not an independent control - it is the half of
@@ -524,21 +533,73 @@ It is also the **owner** of both `apiguard` and `apiguard_test`. Three consequen
    to read every other database on the cluster.
 
 **DoD:**
-- **Two distinct roles**, because they need opposite privileges: a **migration** role that owns
-  the schema and may run DDL, and a **runtime** role with `SELECT`/`INSERT`/`UPDATE`/`DELETE`
-  on exactly the tables it uses and no DDL, no ownership, no `SUPERUSER`, no `BYPASSRLS`, no
-  `CREATEROLE`
-- The runtime role's grant on `audit_events` is **`INSERT` and `SELECT` only** — no `UPDATE`, no
-  `DELETE`, no ownership. This is what turns 2c-3's trigger from advisory into enforced: the
-  application cannot disable a trigger on a table it does not own, and cannot bypass it with a
-  privilege it does not hold. **Two independent mechanisms, which is the point.**
-- `DATABASE_URL` uses the runtime role; `alembic` uses the migration role. The split is visible
-  in configuration, not a convention someone has to remember
-- Tested, not asserted: a test connects as the runtime role and proves `UPDATE audit_events`
-  and `DROP TABLE` are refused **by privilege**, separately from the trigger test
-- `REVOKE` on `PUBLIC` where the defaults are too generous (notably `CREATE` on `public`)
-- The roles are created by a checked-in script, so a fresh clone gets the same privileges rather
-  than whatever the last person typed
+- [x] **Two distinct roles**, because they need opposite privileges: a **migration** role that
+      owns the schema and may run DDL, and a **runtime** role with
+      `SELECT`/`INSERT`/`UPDATE`/`DELETE` on exactly the tables it uses and no DDL, no
+      ownership, no `SUPERUSER`, no `BYPASSRLS`, no `CREATEROLE`.
+      Read back from `pg_roles` after the bootstrap, both `f` across the board:
+      `apiguard_app | f | f | f | f | f | t` and `apiguard_owner | f | f | f | f | f | t`
+      (super / createdb / createrole / bypassrls / replication / canlogin). Ownership of all
+      six tables and both trigger functions moved to `apiguard_owner`; `apiguard_app` owns 0.
+- [x] The runtime role's grant on `audit_events` is **`INSERT` and `SELECT` only** — no
+      `UPDATE`, no `DELETE`, no ownership. `information_schema.table_privileges` read back:
+      `audit_events | INSERT, SELECT`. **Two independent mechanisms:** as `apiguard_app` the
+      statement is refused by the grant and the trigger never fires; as `apiguard_owner` the
+      grant permits it and the trigger refuses it. Both halves are tested, separately, and the
+      trigger tests are marked `db_owner` so which role proves which layer is explicit.
+- [x] `DATABASE_URL` uses the runtime role; `alembic` uses `MIGRATION_DATABASE_URL`. Visible in
+      configuration, and with **no fallback** — `alembic/env.py` exits naming the variable
+      rather than quietly migrating as the runtime role.
+- [x] Tested, not asserted: `tests/integration/test_database_privileges.py` (23 tests) connects
+      as the runtime role and asserts the **real error text**, not merely that something
+      raised. `DISABLE TRIGGER ALL` → `must be owner of table audit_events`;
+      `DELETE`/`TRUNCATE` → `permission denied for table audit_events`; `CREATE TABLE` →
+      `permission denied for schema public`; `DROP TABLE users` → `must be owner of table`;
+      `COPY ... FROM PROGRAM` → `permission denied to COPY to or from an external program`;
+      `pg_authid`, `pg_shadow`, `pg_read_file`, `CREATE EXTENSION dblink`, and connecting to
+      `postgres`/`template1` → all `permission denied`. Non-vacuity probed: granting
+      `DELETE, UPDATE` on `audit_events` makes 2 tests fail, and re-running the bootstrap
+      script repairs it.
+- [x] `REVOKE` where the defaults are too generous: `CREATE` on `public` from `PUBLIC`, `ALL` on
+      each database from `PUBLIC` (so `TEMPORARY` is gone too), and `CONNECT` on `postgres` and
+      `template1` from `PUBLIC` — without which a connection intended for one database is also
+      a catalog reader from a database nobody watches.
+- [x] The roles are created by a checked-in script
+      (`docker/postgres/init/02-create-roles.sh`), idempotent and **self-repairing**: every
+      attribute and grant is re-asserted and unwanted ones revoked, so a role widened by hand
+      is fixed by re-running it rather than merely tolerated. It works on an **existing**
+      volume as well as at first initialisation, which is the case that matters — the init
+      directory runs once, so a bootstrap that only worked there would be real on a fresh
+      clone and absent on every machine the project had already been used on. CI runs the same
+      file, mounted into a throwaway client container, rather than a reimplementation.
+
+**Added beyond the DoD, and why:**
+- [x] **A start-up check** (`app/db/privileges.py`): the application asks the database what its
+      role may do and, in production, refuses to serve if the answer is wrong. The bootstrap
+      script is a statement about one machine at one moment; this is a property of the running
+      system. It checks privileges rather than the role's *name* (`current_user = 'apiguard_app'`
+      would pass for a role of that name somebody had made a superuser), measures ownership with
+      `pg_has_role(relowner, 'USAGE')` so membership in the owner counts, reports **every**
+      problem at once, and treats a connection failure as a failed check — "could not verify"
+      must never read as "verified". Development logs at ERROR and starts, because the first
+      thing anyone does on a new machine is boot before bootstrapping.
+- [x] **The suite runs as the runtime role.** Swapping it broke 13 tests, every one of which
+      needed a privilege the application must not have; each is now marked `db_owner` with the
+      reason written next to it, or escalates only its cleanup. 417 tests pass.
+- [x] **A grant inventory asserted as equality in both directions**, plus a test that no table
+      in the schema is unaccounted for — which is what makes "default privileges grant nothing"
+      a safe choice rather than a trap waiting for Phase 3's tables.
+
+**Not done, and recorded rather than left implicit:**
+- [ ] **Per-database roles.** One runtime role has `CONNECT` on both the development and the
+      test database — accepted risk **R8**. Splitting it would stop the suite running as the
+      role production uses, which is the property this phase was moved earlier to obtain.
+- [ ] **Tamper-evidence for the audit trail.** Resistance is not evidence: an actor holding the
+      owner's credential can still edit history and leave no trace, because there is no second
+      copy, no off-host shipping and no hash chain. Different control, not in this project yet.
+- [ ] **Column-level grants.** `users` is granted at table level, so the runtime role can read
+      `password_hash` — which it must, to verify a password. Nothing would be gained here, and
+      it is noted so the absence is a decision.
 
 ## Phase 3 — Authorization ⚪
 

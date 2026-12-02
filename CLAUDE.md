@@ -102,7 +102,19 @@ project** for a CS student: explain the security reasoning behind decisions, not
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit only, no Docker
 .venv\Scripts\python.exe -m pytest -v                     # everything (needs Docker up)
 .venv\Scripts\ruff.exe check .
-.venv\Scripts\alembic.exe upgrade head                    # dev DB
-.venv\Scripts\alembic.exe -x db=test upgrade head         # test DB
+.venv\Scripts\alembic.exe upgrade head                    # dev DB, as apiguard_owner
+.venv\Scripts\alembic.exe -x db=test upgrade head         # test DB, as apiguard_owner
 docker compose up -d; docker compose ps
+
+# Database roles (D7). Idempotent and self-repairing; re-run it after ANY migration that adds a
+# table, or the app gets "permission denied for table <new>" on first use. Default privileges
+# grant nothing on new tables on purpose - a missing grant is a loud bug, an unnoticed one is a
+# quiet one. tests/integration/test_database_privileges.py fails first and names the table.
+docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
+docker compose stop                                       # end of every session
 ```
+
+The integration suite connects as **`apiguard_app`**, the role production uses. Nine tests carry
+`@pytest.mark.db_owner` and connect as the schema owner instead; the only two acceptable reasons
+are listed at the top of `tests/integration/conftest.py`, and "the test fails otherwise" is not
+one of them. A missing grant on a table the code really uses is a finding about the grant.

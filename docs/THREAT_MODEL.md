@@ -135,7 +135,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T2.7** "Log out" does not log out: the access token keeps working until it expires, or the refresh token mints a replacement immediately. *(Addressed in 2c-1 for the token used to log out, and in 2c-3 for an EARLIER token of the same family, whose `jti` the deny-list never saw - see the CORRECTION follow-up.)* → A4
 - **T2.8** Refresh tokens stored in plaintext, so a database leak (backup, read-only SQLi, over-broad grant) yields directly replayable long-lived credentials. *(Addressed: only a SHA-256 digest is stored.)* → A2/A4
 - **T2.9** Revocation cannot reach an access token: it names no session, so revoking a refresh family stops the holder minting new access tokens and leaves the one they hold working for its remaining lifetime. Reuse detection then ends a thief's ability to *renew* access rather than their access. *(Addressed in 2c-3 by the `fid` claim and a family-revocation check on every request. This threat was initially MISSED - see the CORRECTION in §8.)* → A4
-- **T2.10** The audit trail is editable by the process that writes it, so a compromise can erase its own traces. *(Partly addressed: `UPDATE`, `DELETE` and `TRUNCATE` are refused by a database trigger. NOT addressed for a role that can issue DDL, which is the role the app currently uses - Phase 4c. Demonstrated, not assumed: three statements disable the trigger and delete the history.)* → A5
+- **T2.10** The audit trail is editable by the process that writes it, so a compromise can erase its own traces. *(**Addressed as scoped, in Phase 2e** - see "What remains of T2.10" in section 8. Two independent mechanisms: a trigger refusing `UPDATE`/`DELETE`/`TRUNCATE`, and a runtime role holding `INSERT`+`SELECT` only which does not own the table, so it cannot disable the trigger either. Re-run as that role rather than reasoned about: `ALTER TABLE audit_events DISABLE TRIGGER ALL` → `must be owner of table audit_events`. **Not** addressed against the migration credential or the bootstrap superuser, which the application process does not hold.)* → A5
 
 ### API3:2023 — Broken Object Property Level Authorization
 - **T3.1 Mass assignment:** `PATCH /notes/{id}` with body `{"workspace_id": "...", "author_id": "..."}` moves a note into another tenant or forges authorship. → A1, A3
@@ -239,7 +239,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
   is immediate. Short expiry (15 min) is still what bounds a token that is leaked *without* a
   logout, since nothing tells us to deny a token nobody reported.
 - In-process rate limiting resets on restart and doesn't share state across workers.
-- Tenant isolation depends on application code applying the workspace filter (no PostgreSQL Row-Level Security yet). RLS is a candidate hardening item for Phase 7.
+- Tenant isolation depends on application code applying the workspace filter (no PostgreSQL Row-Level Security yet). RLS is a candidate hardening item for Phase 7. **Phase 2e removed the blocker:** the runtime role no longer has `rolbypassrls`, so a policy added in Phase 7 will actually apply to the application's connection instead of being silently ineffective, and the start-up check refuses to run in production with that attribute set.
 
 ### R1 — Account enumeration via the registration endpoint (ACCEPTED, Phase 2a)
 
@@ -855,3 +855,66 @@ it.
   here detects clock tampering by someone who already controls the host.
 
 
+
+
+### What remains of T2.10 after Phase 2e (2026-12-02)
+
+T2.10 is now **addressed for the threat it names** - "the process that writes the trail can erase
+it" - and the honest statement of what is left needs saying in the same breath, because the
+remaining holder of that power is a credential that exists in this project.
+
+**What is closed.** The application process connects as `apiguard_app`. On `audit_events` that
+role holds `INSERT` and `SELECT`, owns nothing, and cannot create anything. So a SQL injection in
+the application, or remote code execution in the web process, inherits a connection that cannot
+`UPDATE`, `DELETE` or `TRUNCATE` the table, and - because `ALTER TABLE ... DISABLE TRIGGER ALL`
+requires *ownership* rather than any DML privilege - cannot remove the trigger that would stop it
+either. Two mechanisms, and neither is reachable from the other: a grant cannot be edited by
+someone who only has grants, and ownership is not something DML can confer.
+
+**What is not closed, and cannot be by this mechanism.**
+
+1. **`apiguard_owner` can still do it.** It owns the table, so it can disable the trigger and
+   rewrite history. That is not a flaw in the split - it is what the split is *for*. The
+   privilege has been moved onto a credential that the running application never loads: nothing
+   under `app/` reads `MIGRATION_DATABASE_URL`, and in production the app refuses to start if the
+   role it *did* load owns any table. Compromising the web process is no longer enough; an
+   attacker needs the migration credential, which lives wherever migrations are run from.
+2. **The bootstrap superuser can still do it**, and nothing short of not having one can change
+   that. It is used by one script.
+3. **`apiguard_app` can connect to both `apiguard` and `apiguard_test`.** One role, two
+   databases - see **R8** below.
+4. **Nothing detects an erasure.** The trail is append-only to the application, but there is no
+   second copy, no off-host shipping and no hash chain, so an actor who *does* hold the owner's
+   credential can edit it and leave no evidence of having done so. Tamper-evidence (shipping
+   events off the host, or chaining rows) is a different control from tamper-resistance and is
+   not in this project yet.
+
+**The revisit condition.** If a deployment ever runs migrations from the same process that serves
+traffic - an "auto-migrate on startup" convenience - then items 1 and 2 collapse back into the
+application and T2.10 reopens in full. That is the specific thing to refuse.
+
+### R8 - One runtime role reaches both the development and the test database (ACCEPTED, Phase 2e)
+
+**The risk.** `apiguard_app` is a cluster-level role with `CONNECT` on both `apiguard` and
+`apiguard_test`. So the credential the application runs with can also read and write the test
+database, and the credential the test suite runs with can also read and write the development
+one. The privilege split is *vertical* (runtime versus migration) and not *horizontal* (per
+database).
+
+**Why it is accepted rather than fixed.** The content on the other side is the thing to weigh,
+and in both directions it is low: the test database holds fixtures and the development database
+holds fake users on a port published to `127.0.0.1` only. Neither is production data. Against
+that, a per-database pair of roles doubles the roles, doubles the generated passwords, doubles
+the URLs in `.env`, and - the part that actually matters - makes the test suite run as a role
+that production does not use, which is precisely the property Phase 2e was moved earlier to
+obtain. The suite running as the *same* role production runs as is what turns a missing grant
+into a red test.
+
+**What bounds it today.** The test suite refuses to run unless `TEST_DATABASE_URL` names a
+database whose name ends in `_test` and differs from the development one - asserted in
+`tests/integration/conftest.py`, so a copy-paste that pointed the suite at the development
+database fails before the first test rather than truncating it.
+
+**Revisit when** there is a deployment whose database holds real user data on the same cluster as
+anything else. At that point the roles become per-database, and the test suite keeps running as
+*its* database's runtime role, which preserves the property above.
