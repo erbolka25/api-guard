@@ -316,6 +316,11 @@ def test_no_credential_or_address_appears_anywhere_in_the_table(
 # ------------------------------------------------------------------ append-only
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_update_on_audit_events_is_refused_by_the_database(
     db_session: Session, user: User
 ) -> None:
@@ -339,6 +344,11 @@ def test_update_on_audit_events_is_refused_by_the_database(
     db_session.rollback()
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_delete_on_audit_events_is_refused_by_the_database(
     db_session: Session, user: User
 ) -> None:
@@ -356,6 +366,11 @@ def test_delete_on_audit_events_is_refused_by_the_database(
     db_session.rollback()
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_truncate_on_audit_events_is_refused_by_the_database(db_session: Session) -> None:
     """``TRUNCATE`` does not fire row-level triggers at all.
 
@@ -387,6 +402,11 @@ def test_an_event_type_outside_the_allow_list_is_refused_by_the_database(
     db_session.rollback()
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_deleting_a_user_anonymises_their_events_instead_of_removing_them(
     client: TestClient, db_session: Session
 ) -> None:
@@ -414,6 +434,11 @@ def test_deleting_a_user_anonymises_their_events_instead_of_removing_them(
     assert survivor.event_type == AuditEventType.USER_REGISTERED
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_anonymisation_is_refused_while_the_user_still_exists(
     db_session: Session, user: User
 ) -> None:
@@ -442,6 +467,11 @@ def test_anonymisation_is_refused_while_the_user_still_exists(
     db_session.rollback()
 
 
+# db_owner: as `apiguard_app` this statement is refused by a GRANT and the trigger never runs
+# at all - which is a real and separately tested defence (test_database_privileges.py), but it
+# is not this test's subject. The trigger is the layer that catches a role which DOES hold the
+# privilege, so the test has to connect as one. See the note in conftest.py.
+@pytest.mark.db_owner
 def test_attribution_cannot_be_invented_or_moved(db_session: Session, user: User) -> None:
     """The permitted transition is one-way: non-NULL to NULL, never the reverse.
 

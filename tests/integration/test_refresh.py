@@ -416,6 +416,11 @@ def test_a_deactivated_user_cannot_refresh_and_the_family_dies(
     assert all(row.revoked_at is not None for row in family_rows(db_session, family_id))
 
 
+# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
+# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
+# the behaviour under test; the honest cost is that this test no longer exercises the route
+# under the runtime role's grants (many others do). See the note in conftest.py.
+@pytest.mark.db_owner
 def test_a_deleted_user_cannot_refresh(
     client: TestClient, user: User, db_session: Session
 ) -> None:

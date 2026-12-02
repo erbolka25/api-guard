@@ -82,6 +82,12 @@ markers = [
     # Naming them is also a review signal: this marker should stay rare, and a new test
     # wearing it needs a reason that the rollback fixture genuinely cannot serve.
     "writes_committed: really commits rows (not rolled back); cleans up and asserts it did",
+    # The integration suite connects as `apiguard_app`, the least-privileged runtime role
+    # production uses (Phase 2e / decision D7), so a missing grant is a red test rather than a
+    # 500 after deployment. This marker swaps that connection for the schema owner's, and it is
+    # rare on purpose: the long note at the top of tests/integration/conftest.py lists the only
+    # two reasons it is allowed, and "the test fails otherwise" is explicitly not one of them.
+    "db_owner: connects as the schema owner instead of the runtime role (see conftest.py)",
 ]
 
 # ---------------------------------------------------------------- ruff

@@ -63,23 +63,29 @@ def _count(session: Session, email: str = EMAIL) -> int:
 
 
 @pytest.fixture
-def clean_slate(engine: Engine) -> object:
+def clean_slate(owner_engine: Engine) -> object:
     """Remove this module's rows before and after, and prove none were left behind.
 
     The post-condition is asserted, not assumed: these are the only tests in the suite that
     write committed rows, so if their cleanup ever regresses they must be the tests that say so
     rather than some unrelated test failing later with a mysterious duplicate.
+
+    Connected as the **schema owner**, not as the runtime role the test bodies use. Deleting a
+    `users` row needs `DELETE on users`, which `apiguard_app` deliberately does not hold - no
+    code path in the application deletes a user, so granting it to make a cleanup fixture work
+    would widen production's privileges to suit the test harness. Only the cleanup escalates;
+    everything the tests actually assert still runs as `apiguard_app`.
     """
 
     def _purge() -> None:
-        with Session(engine) as session:
+        with Session(owner_engine) as session:
             session.execute(delete(User).where(User.email == EMAIL))
             session.commit()
 
     _purge()
     yield None
     _purge()
-    with Session(engine) as session:
+    with Session(owner_engine) as session:
         assert _count(session) == 0, "concurrency tests left rows behind in the test database"
 
 

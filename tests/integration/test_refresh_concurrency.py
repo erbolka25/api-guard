@@ -77,23 +77,29 @@ def _token_config(secret: str = "k" * 64) -> TokenConfig:
 
 
 @pytest.fixture
-def clean_slate(engine: Engine) -> object:
+def clean_slate(owner_engine: Engine) -> object:
     """Remove this module's rows before and after, and prove none were left behind.
 
     Deleting the user cascades to their refresh tokens (ON DELETE CASCADE), so one statement
     is enough - and the post-condition asserts both tables, because relying on the cascade
     without checking it is how a leak survives.
+
+    Connected as the **schema owner**, not as the runtime role the test bodies use. Deleting a
+    `users` row needs `DELETE on users`, which `apiguard_app` deliberately does not hold - no
+    code path in the application deletes a user, so granting it to make a cleanup fixture work
+    would widen production's privileges to suit the test harness. Only the cleanup escalates;
+    everything the tests actually assert still runs as `apiguard_app`.
     """
 
     def _purge() -> None:
-        with Session(engine) as session:
+        with Session(owner_engine) as session:
             session.execute(delete(User).where(User.email == EMAIL))
             session.commit()
 
     _purge()
     yield None
     _purge()
-    with Session(engine) as session:
+    with Session(owner_engine) as session:
         assert (
             session.scalar(select(func.count()).select_from(User).where(User.email == EMAIL)) == 0
         ), "concurrency tests left a user behind in the test database"

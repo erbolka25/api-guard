@@ -45,31 +45,111 @@ from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTE
 from tests.integration.rate_limit_helpers import TEST_LIMITS
 
 
-@pytest.fixture(scope="session")
-def test_database_url() -> SecretStr:
-    """TEST_DATABASE_URL from .env, with guards so tests can never hit the dev DB.
+def _checked_url(url: SecretStr | None, variable: str, dev: SecretStr) -> SecretStr:
+    """Guard a test URL so the suite can never touch the development database.
 
     Returned as SecretStr: pytest prints fixture values in failure reports, and a plain
     string would put the DB password into terminal/CI logs. (See the Phase 1 incident note
     in docs/DEVELOPMENT_LOG.md - this is the fix for it.)
     """
-    settings = Settings()  # type: ignore[call-arg]  # reads .env
-    if settings.test_database_url is None:
-        pytest.fail("TEST_DATABASE_URL is not set in .env (see .env.example)")
-    test_url = make_url(settings.test_database_url.get_secret_value())
-    dev_url = make_url(settings.database_url.get_secret_value())
+    if url is None:
+        pytest.fail(f"{variable} is not set in .env (see .env.example)")
+    test_url = make_url(url.get_secret_value())
+    dev_url = make_url(dev.get_secret_value())
     assert test_url.database and test_url.database.endswith("_test"), (
-        "TEST_DATABASE_URL must point to a database whose name ends in _test"
+        f"{variable} must point to a database whose name ends in _test"
     )
     assert test_url.database != dev_url.database, "test and dev databases must differ"
     return SecretStr(test_url.render_as_string(hide_password=False))
 
 
+# ------------------------------------------------------------------ which role the tests use
+#
+# **The suite runs as `apiguard_app`, the role production runs as.** That is the point of
+# Phase 2e: a grant the application needs and does not have is a failing test here, not a 500
+# in production, and a grant it has and does not need is visible in
+# `test_database_privileges.py` rather than inferred from a script.
+#
+# A handful of tests genuinely cannot run under those privileges, and they are marked
+# `@pytest.mark.db_owner` to say so out loud. There are exactly two reasons for that marker,
+# and a third that is not a reason:
+#
+#   1. The test's SUBJECT is a database-level mechanism that only becomes operative for a role
+#      which HAS the privilege. The append-only trigger is the example: as `apiguard_app`,
+#      `DELETE FROM audit_events` is refused by a GRANT and the trigger never runs, so a test
+#      asserting the trigger's message must connect as the owner. Those two layers are tested
+#      separately and deliberately - see `test_database_privileges.py` for the privilege half.
+#   2. The test's ARRANGEMENT needs a privilege the application does not have, because the act
+#      being arranged is an operator's act rather than the application's. Deleting a user is
+#      the only case: no code path in the application deletes one.
+#
+#   NOT a reason: the test fails and the marker makes it pass. A missing grant on a table the
+#   code really uses is a finding about the grant, not about the test.
+#
+# Why a marker swapping the whole connection, rather than a second `owner_session` fixture used
+# alongside the first. The suite's isolation comes from running each test inside ONE
+# transaction on ONE connection that is rolled back at the end, and the application's session is
+# deliberately bound to that same connection. A second connection on another role could not see
+# anything the first one had done - every row in these tests is uncommitted - so the privileged
+# statement would operate on an empty table and assert nothing. One connection per test is the
+# design; this chooses which role it authenticates as.
 @pytest.fixture(scope="session")
-def engine(test_database_url: SecretStr) -> Iterator[Engine]:
-    engine = create_engine(test_database_url.get_secret_value(), hide_parameters=True)
+def runtime_database_url() -> SecretStr:
+    """TEST_DATABASE_URL - the runtime role (`apiguard_app`). The default for every test."""
+    settings = Settings()  # type: ignore[call-arg]  # reads .env
+    return _checked_url(settings.test_database_url, "TEST_DATABASE_URL", settings.database_url)
+
+
+@pytest.fixture(scope="session")
+def owner_database_url() -> SecretStr:
+    """TEST_MIGRATION_DATABASE_URL - the schema owner. Only for `db_owner`-marked tests."""
+    settings = Settings()  # type: ignore[call-arg]  # reads .env
+    return _checked_url(
+        settings.test_migration_database_url,
+        "TEST_MIGRATION_DATABASE_URL",
+        settings.database_url,
+    )
+
+
+@pytest.fixture
+def test_database_url(
+    request: pytest.FixtureRequest,
+    runtime_database_url: SecretStr,
+    owner_database_url: SecretStr,
+) -> SecretStr:
+    if request.node.get_closest_marker("db_owner"):
+        return owner_database_url
+    return runtime_database_url
+
+
+@pytest.fixture(scope="session")
+def runtime_engine(runtime_database_url: SecretStr) -> Iterator[Engine]:
+    engine = create_engine(runtime_database_url.get_secret_value(), hide_parameters=True)
     yield engine
     engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def owner_engine(owner_database_url: SecretStr) -> Iterator[Engine]:
+    """A pool on the schema owner's credential.
+
+    Session-scoped and built lazily, so a run that uses no privileged test never opens it.
+    Used by the `db_owner` marker below, and directly by the two `writes_committed` modules,
+    whose cleanup deletes committed `users` rows - an operator's privilege, which is why the
+    cleanup escalates and the test bodies do not.
+    """
+    engine = create_engine(owner_database_url.get_secret_value(), hide_parameters=True)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def engine(
+    request: pytest.FixtureRequest, runtime_engine: Engine, owner_engine: Engine
+) -> Engine:
+    if request.node.get_closest_marker("db_owner"):
+        return owner_engine
+    return runtime_engine
 
 
 @pytest.fixture

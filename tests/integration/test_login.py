@@ -579,6 +579,11 @@ def test_a_token_stops_working_the_moment_the_user_is_deactivated(
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
 
 
+# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
+# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
+# the behaviour under test; the honest cost is that this test no longer exercises the route
+# under the runtime role's grants (many others do). See the note in conftest.py.
+@pytest.mark.db_owner
 def test_a_token_for_a_deleted_user_is_refused(
     client: TestClient, user: User, db_session: Session
 ) -> None:
@@ -741,6 +746,11 @@ def test_a_rejected_token_logs_only_its_error_type(
     assert log_events[0]["error_type"] == "InvalidSignatureError"
 
 
+# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
+# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
+# the behaviour under test; the honest cost is that this test no longer exercises the route
+# under the runtime role's grants (many others do). See the note in conftest.py.
+@pytest.mark.db_owner
 def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_identically(
     app: FastAPI, db_session: Session, captured_logs: io.StringIO
 ) -> None:
