@@ -4,7 +4,367 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-01 (latest) — Phase 2d: history secret scan, first push, CI ✅
+## 2026-12-02 (latest) — Phase 2e: least-privilege database roles ✅
+
+Three owner decisions landed first (`5f77d65`), because two of them change what every later phase
+does:
+
+**D7 — three roles, three URLs, three passwords.** `DATABASE_URL` is the runtime role,
+`MIGRATION_DATABASE_URL` is the schema owner and is read by `alembic` alone, and the image's
+`POSTGRES_USER` superuser is demoted to one job: running the bootstrap script.
+
+**D8 — branch protection is deferred until the repository is public, because it is not available
+here at all.** The owner suspected this; it was verified rather than assumed:
+
+```
+$ gh api repos/{owner}/{repo}/branches/main/protection
+{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+ "documentation_url":"https://docs.github.com/rest/branches/branch-protection#get-branch-protection",
+ "status":"403"}
+
+$ gh api repos/{owner}/{repo}/rulesets
+{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+ "status":"403"}
+```
+
+Rulesets were checked as well as branch protection, which matters: rulesets are the *replacement*
+API, so a reader who saw only the first 403 would reasonably conclude that rulesets are the way
+round it. They are not, on this plan. From the switch to public: require the three checks, block
+force-push and deletion, and each phase becomes a branch and a PR.
+
+**D9 — Dependabot for `github-actions` only**, weekly, grouped into one PR (`b603c9e`). The two
+ecosystems pull in opposite directions and that is the whole argument. Actions are pinned by
+commit SHA, which is immutable — so they *never* update themselves, not even when a fix lands
+upstream, and without a watcher the pin quietly ages into "the tree we reviewed in December".
+`pip` is the opposite: the locks are regenerated deliberately, `pip-audit` already watches both on
+push, PR and a weekly schedule, and a bot resolving dependencies would skip the provenance check a
+new transitive package is supposed to get.
+
+---
+
+### What was actually wrong, measured before changing anything
+
+```
+ current_user | rolsuper | rolcreatedb | rolcreaterole | rolbypassrls
+ apiguard     | t        | t           | t             | t
+```
+
+and all six tables owned by that same role. The consequence was not theoretical, so it was
+demonstrated — inside a transaction that was rolled back, on the test database, so nothing was
+destroyed to prove a point:
+
+```
+BEGIN
+ALTER TABLE audit_events DISABLE TRIGGER ALL;   -> ALTER TABLE
+DELETE FROM audit_events;                       -> DELETE 174
+TRUNCATE audit_events;                          -> TRUNCATE TABLE
+ROLLBACK
+```
+
+2c-3's append-only trigger was therefore **advisory**: it stops application bugs and ordinary SQL
+injection, and it does not stop the role the application itself uses.
+
+### The bootstrap script, and the case that actually matters
+
+`docker/postgres/init/02-create-roles.sh` creates both roles, moves ownership of every table and
+function to `apiguard_owner`, and grants the runtime role its table privileges.
+
+The important design point is that **`/docker-entrypoint-initdb.d` runs exactly once**, when the
+data directory is first initialised. Our volume already existed. A bootstrap that only worked
+there would mean the privilege split was real on a fresh clone and absent on the machine the
+project was developed on — the worst possible split, because the claim would be true in the
+document and false in practice. So the script is idempotent, re-runnable, and the re-run is the
+documented path:
+
+```
+docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
+```
+
+Idempotent here means more than "survives being run twice". Every role attribute and every grant
+is re-asserted, and the runtime role's privileges are revoked before the intended ones are
+granted — so the script **repairs** a role that somebody widened by hand, rather than tolerating
+it. That property was tested, not assumed (see the non-vacuity probe below).
+
+Two psql details worth recording because both cost time:
+
+- `psql` does **not** interpolate variables into a `-c` argument. `-c "... datname = :'db'"`
+  reaches the server literally and fails with `syntax error at or near ":"`. Feeding the same
+  statement on stdin works, because stdin goes through psql's own parser.
+- Passwords are read with `\getenv` rather than passed as `-v` arguments, so they never appear in
+  `ps` inside the container. The residual exposure is named rather than hidden: they still travel
+  inside an `ALTER ROLE` statement, so a cluster running with `log_statement = 'ddl'` or `'all'`
+  would log them. The default is `'none'`. Closing that would mean computing the SCRAM verifier
+  client-side, which is protocol crypto this project does not write by hand.
+
+### Grants, derived from what the code does rather than from what seemed reasonable
+
+| Table | Runtime role | Why exactly this |
+|---|---|---|
+| `users` | `SELECT, INSERT, UPDATE` | `SELECT` resolves the subject of every authenticated request; `INSERT` is registration; `UPDATE` is the `needs_rehash()` upgrade on a successful login. **No `DELETE`** — no code path in the application deletes a user. |
+| `refresh_token_families` | `SELECT, INSERT, UPDATE, DELETE` | revocation check on every refresh; a new session at login; revoke on logout or reuse; `DELETE` for `purge_expired_tokens`, which runs as this role. |
+| `refresh_tokens` | `SELECT, INSERT, UPDATE, DELETE` | lookup by hash, mint on rotation, mark used or revoked, purge. |
+| `revoked_access_tokens` | `SELECT, INSERT, DELETE` | deny-list read on every authenticated request, insert on logout, purge. **No `UPDATE`** — a deny-list row is written once and never changed, so the privilege would have no caller. |
+| `audit_events` | `SELECT, INSERT` | the point of the phase. |
+| `alembic_version` | *(nothing)* | only `alembic` reads it, as the owner. |
+
+Read back from the catalog rather than claimed:
+
+```
+       table_name       |            granted
+------------------------+--------------------------------
+ audit_events           | INSERT, SELECT
+ refresh_token_families | DELETE, INSERT, SELECT, UPDATE
+ refresh_tokens         | DELETE, INSERT, SELECT, UPDATE
+ revoked_access_tokens  | DELETE, INSERT, SELECT
+ users                  | INSERT, SELECT, UPDATE
+```
+
+### Default privileges: the decision, and the cost that was accepted with it
+
+`ALTER DEFAULT PRIVILEGES` grants the runtime role **nothing** on tables the owner creates later,
+and that is stated explicitly in the script rather than left to PostgreSQL's default, so a stray
+`GRANT` somebody added is removed by a re-run.
+
+The choice is between two failure modes and only one of them is visible. Granting DML on future
+tables automatically would mean Phase 3's `notes` table is fully writable the moment it is
+created, and so is every table after it — the privilege model stops being a decision and becomes
+a default, and nobody sees that happen. Granting nothing fails the other way: the first query
+against a new table raises `permission denied for table notes`, in development, immediately, with
+the table named.
+
+The cost is real and was accepted on purpose: **every migration that adds a table must be
+followed by a re-run of the script.** Two things make that survivable rather than a trap. The
+failure is loud and names the table. And `test_database_privileges.py` has a test asserting that
+*no table in the schema is unaccounted for*, so a forgotten grant is a red test naming the table
+before it is ever a 500.
+
+### The start-up check, and why the script is not enough on its own
+
+The bootstrap script is a statement about one machine at one moment. It is not a property of the
+running system, and every way the two diverge is ordinary: a deployment points `DATABASE_URL` at
+the credential already in the secret store (the superuser one, because it works); somebody
+debugging a `permission denied` at 3am runs `GRANT ALL` and never takes it back; a restore or a
+managed provider hands back an owner. In each case the split silently stops existing while
+everything reports healthy — which is exactly what the "security misconfiguration" category is
+about.
+
+So `app/db/privileges.py` asks the database, in the lifespan, before the server accepts anything.
+Four decisions inside it are worth defending:
+
+- **It checks privileges, not identity.** `current_user = 'apiguard_app'` would pass for a role of
+  that name somebody had made a superuser, and fail for a correctly constrained role a deployment
+  happened to name something else. The name is a label; the privileges are the control.
+- **Ownership is checked separately from grants**, because `ALTER TABLE ... DISABLE TRIGGER ALL`
+  needs *ownership* and no DML privilege at all. A role with no `DELETE` on `audit_events` but
+  ownership of it can still erase the history. Measured with `pg_has_role(c.relowner, 'USAGE')`
+  rather than `relowner = current_user`, so membership in the owning role counts too — a role
+  that can `SET ROLE` to the owner is an owner whenever it chooses.
+- **Every problem is reported at once.** A deployment handed one problem, which it fixes, restarts
+  and is handed the next, has learned that the control is adversarial rather than informative.
+- **A connection failure is a failed check, not a pass.** "Could not verify" must never be allowed
+  to read as "verified". The cost is stated: a database unreachable at deploy time now fails the
+  deploy, which is right, because an API whose database is unreachable is not serving anything.
+
+Production refuses; development logs at ERROR and starts. The asymmetry is deliberate and this way
+round because the first thing anyone does on a new machine is start the app before bootstrapping
+it, and an app that will not boot until the privilege model is perfect teaches that the privilege
+model is an obstacle. Real output, same code, three credentials:
+
+```
+runtime + production   -> {"level": "INFO", "msg": "database_role_privileges_verified",
+                           "db_role": "apiguard_app"}
+owner   + production   -> ExcessiveDatabasePrivilegeError: Refusing to start in production with
+                          an over-privileged database role: role 'apiguard_owner' owns (or can
+                          SET ROLE to the owner of) 6 table(s); an owner can disable the triggers
+                          on them; role 'apiguard_owner' has CREATE on schema public.
+owner   + development  -> {"level": "ERROR", "msg": "over_privileged_database_role", ...} and
+                          /api/v1/health -> 200
+```
+
+### The attack, re-run as the runtime role
+
+Every statement, as `apiguard_app`, against the real test database:
+
+```
+ALTER TABLE audit_events DISABLE TRIGGER ALL  -> ERROR: must be owner of table audit_events
+DELETE FROM audit_events                      -> ERROR: permission denied for table audit_events
+TRUNCATE audit_events                         -> ERROR: permission denied for table audit_events
+CREATE TABLE exfil (data text)                -> ERROR: permission denied for schema public
+DROP TABLE audit_events                       -> ERROR: must be owner of table audit_events
+COPY audit_events FROM PROGRAM 'id'           -> ERROR: permission denied to COPY to or from an
+                                                 external program
+SELECT rolname, rolpassword FROM pg_authid    -> ERROR: permission denied for table pg_authid
+SELECT * FROM pg_shadow                       -> ERROR: permission denied for view pg_shadow
+SELECT pg_read_file('/etc/passwd')            -> ERROR: permission denied for function
+                                                 pg_read_file
+CREATE EXTENSION dblink                       -> ERROR: permission denied to create extension
+psql -U apiguard_app -d postgres              -> FATAL: permission denied for database "postgres"
+psql -U apiguard_app -d template1             -> FATAL: permission denied for database "template1"
+SELECT * FROM apiguard.public.users           -> ERROR: cross-database references are not
+                                                 implemented
+```
+
+Two of those deserve a note rather than a tick.
+
+**`SELECT datname FROM pg_database` still succeeds.** `pg_catalog` is readable by `PUBLIC`, so the
+role can *list* database names. It cannot connect to them, which is what the `REVOKE CONNECT ...
+FROM PUBLIC` on `postgres` and `template1` is for. The remaining capability is reconnaissance, and
+it is recorded rather than quietly omitted from the list above.
+
+**The cross-database refusal is PostgreSQL's architecture, not our privilege model.** There are no
+cross-database queries, which is why that one reads differently from the rest. It is asserted so
+the claim has a test behind it, and the *reason* is written down — because if a later phase ever
+installs `dblink` or `postgres_fdw`, that test keeps passing while the claim stops being true.
+Which is why `CREATE EXTENSION` is tested separately.
+
+### The suite now runs as the role production runs as
+
+This is the part with the most consequence, and it was not free. Swapping the suite's connection
+from the superuser to `apiguard_app` broke **13 tests**. Every one of them needed a privilege the
+application genuinely must not hold — none of them revealed a grant that was missing — and each
+is now marked `@pytest.mark.db_owner` with the reason written next to it:
+
+- **6 trigger tests** (`UPDATE`/`DELETE`/`TRUNCATE` on `audit_events`, the anonymisation
+  carve-out, the `users` delete that drives it). As `apiguard_app` the statement is refused by the
+  grant and **the trigger never fires at all**. That is a real and now separately tested defence,
+  but it is not those tests' subject: the trigger is the layer that catches a role which *does*
+  hold the privilege, so the test has to connect as one. The two layers are tested separately,
+  which is the only way to know you have two.
+- **3 "deleted subject" tests** (a token for a deleted user, a deleted user cannot refresh, and
+  the D6 log-versus-response comparison). Deleting a user is an **operator's** act — no code path
+  in the application does it — so the deletion is *arrangement*, not the behaviour under test.
+  **The honest cost:** those three no longer exercise their routes under the runtime role's
+  grants. Many other tests do, over the same code paths, so the coverage is not lost; but it is a
+  cost and not a nil.
+- **4 `writes_committed` cleanup errors.** The two concurrency modules delete committed `users`
+  rows to clean up after themselves. Only the **cleanup** escalates — it takes `owner_engine`
+  now — and the test bodies still run as `apiguard_app`.
+
+Why a marker that swaps the whole connection rather than a second `owner_session` fixture used
+alongside the first: the suite's isolation comes from one transaction on one connection, rolled
+back at the end, with the application's session bound to that same connection. A second
+connection on another role cannot see anything the first one did, because every row in these
+tests is uncommitted — so the privileged statement would run against an empty table and assert
+nothing. One connection per test is the design; the marker chooses which role it authenticates
+as. The marker is also deliberately hard to reach for: `conftest.py` lists the only two
+acceptable reasons, and "the test fails otherwise" is explicitly not one of them.
+
+### Non-vacuity, run rather than claimed
+
+A privilege test that passes for the wrong reason is worse than none, so the error **text** is
+asserted and not merely the exception type. And the grants were widened to watch the tests fail:
+
+```
+$ psql -c "GRANT DELETE, UPDATE ON audit_events TO apiguard_app;"
+$ python -m pytest tests/integration/test_database_privileges.py -q
+FAILED ...::test_the_runtime_role_is_refused[DELETE FROM audit_events-]
+FAILED ...::test_the_runtime_role_holds_exactly_the_expected_grants
+      {'audit_events': {'DELETE', 'INSERT', 'SELECT', 'UPDATE'}} != {'audit_events': {'INSERT', 'SELECT'}}
+2 failed, 21 passed
+```
+
+Then repaired by **re-running the bootstrap script**, not by a hand-written `REVOKE` — which is
+what demonstrates the self-repair property rather than asserting it:
+
+```
+$ docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
+$ python -m pytest tests/integration/test_database_privileges.py -q
+23 passed
+```
+
+Note that `TRUNCATE` kept failing correctly throughout, because `TRUNCATE` needs its own
+privilege and `DELETE` does not confer it.
+
+### Results
+
+Local, all real:
+
+```
+$ .venv\Scripts\ruff.exe check .
+All checks passed!
+
+$ .venv\Scripts\python.exe -m pytest -q
+417 passed in 107.74s (0:01:47)          # 180 unit, 237 integration
+
+$ .venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+$ .venv\Scripts\alembic.exe -x db=test check
+No new upgrade operations detected.
+```
+
+CI, run `46799663665`, all three jobs green on the first attempt:
+
+```
+test (py3.13 + postgres 18): success   1m 24s    417 passed in 41.71s
+                                                 All checks passed!
+                                                 No new upgrade operations detected.  (x2)
+audit (pip-audit, both locks): success    35s    No known vulnerabilities found       (x2)
+secrets (gitleaks, full history): success  8s    83 commits scanned. no leaks found
+```
+
+CI runs the **same script**, mounted into a throwaway `postgres:18-alpine` client rather than
+reimplemented in the workflow — a reimplementation would be a second source of truth for the
+control the suite is about to assert, and the two would drift. A GitHub service container cannot
+run its own init directory: those scripts execute before the repository is checked out, so there
+is nothing to mount.
+
+It runs **twice**, which is the documented sequence rather than a workaround — roles must exist
+before `alembic` can migrate as the owner, and tables must exist before they can be granted on.
+The CI log shows exactly that, which is the nicest confirmation that the ordering note in the
+script is true:
+
+```
+# first run, before the migrations
+ table_not_present_yet  |     privileges_not_granted
+------------------------+--------------------------------
+ audit_events           | SELECT, INSERT
+ refresh_token_families | SELECT, INSERT, UPDATE, DELETE
+ refresh_tokens         | SELECT, INSERT, UPDATE, DELETE
+ revoked_access_tokens  | SELECT, INSERT, DELETE
+ users                  | SELECT, INSERT, UPDATE
+(5 rows)
+
+# second run, after them
+ table_not_present_yet | privileges_not_granted
+-----------------------+------------------------
+(0 rows)
+       table_name       |            granted
+------------------------+--------------------------------
+ audit_events           | INSERT, SELECT
+ ...
+```
+
+### What was NOT done, and what is not claimed
+
+- **T2.10 is closed for the threat it names, not absolutely.** `apiguard_owner` owns the tables
+  and can still disable the trigger, and the bootstrap superuser can do anything. That is what
+  the split is *for* — the power moved onto credentials the running process never loads — but it
+  is not the same as nobody being able to do it. Full statement in THREAT_MODEL under "What
+  remains of T2.10", including the revisit condition: an "auto-migrate on startup" convenience
+  would collapse the migration credential back into the application and reopen T2.10 in full.
+- **No tamper-evidence.** Resistance is not evidence. There is no second copy, no off-host
+  shipping and no hash chain, so an actor who does hold the owner's credential edits history and
+  leaves no trace of having done so. Different control, not in this project.
+- **One runtime role reaches both databases** — new accepted risk **R8**. Per-database roles would
+  double the credentials and, more importantly, stop the suite running as the role production
+  uses, which is the property this phase was moved earlier to obtain.
+- **No column-level grants.** `users` is granted at table level, so the runtime role can read
+  `password_hash` — which it must, to verify a password. Recorded so the absence is a decision.
+- **`--network host` in the CI bootstrap step was not exercised locally.** The rest of that
+  `docker run` invocation was, against this project's own container (same mount, same
+  `--entrypoint sh`, same `PGHOST`/`PGPASSWORD` path); `--network host` is standard on a Linux
+  runner and CI then confirmed it.
+- **Nothing was run against anything but `127.0.0.1` and the project's own container.**
+
+### Next
+
+**Phase 3 — authorization:** workspaces, memberships, notes, and object-level authorization. Not
+started. The privilege work lands first on purpose: Phase 3 adds tables, and each migration that
+does now has to declare its grants, which is a visible step rather than an inherited default.
+
+---
+
+## 2026-12-01 — Phase 2d: history secret scan, first push, CI ✅
 
 Three owner decisions landed first (`fda78f1`): **R6** audit retention deferred to Phase 7/8 with
 no partitioning now, because retention is a deployment decision and building the mechanism first
