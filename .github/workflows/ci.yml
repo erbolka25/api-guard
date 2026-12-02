@@ -109,11 +109,40 @@ jobs:
           --health-retries 20
 
     env:
-      # SQLAlchemy URLs (the app's form). The test suite additionally REFUSES to run unless
-      # TEST_DATABASE_URL names a database ending in _test that differs from the dev one, so
-      # these two are checked against each other at runtime rather than trusted here.
-      DATABASE_URL: "postgresql+psycopg://apiguard:ci-ephemeral-not-a-secret@localhost:5432/apiguard"
-      TEST_DATABASE_URL: "postgresql+psycopg://apiguard:ci-ephemeral-not-a-secret@localhost:5432/apiguard_test"
+      # THE SAME TWO-ROLE MODEL AS A DEVELOPER'S MACHINE (decision D7).
+      #
+      # The point of CI running this split is not that the ephemeral runner needs protecting -
+      # it does not. It is that the privilege model is now part of what the suite TESTS
+      # (tests/integration/test_database_privileges.py asserts the grants table by table), so a
+      # CI job that connected as the superuser would report green on a privilege model it never
+      # created. The bootstrap step below runs the same checked-in script developers run, for
+      # the same reason the PostgreSQL image uses the same tag as docker-compose.yml: so the two
+      # environments cannot disagree about the thing under test.
+      #
+      # The suite additionally REFUSES to run unless TEST_DATABASE_URL names a database ending
+      # in _test that differs from the dev one, so these are checked against each other at
+      # runtime rather than trusted here.
+      #
+      # Every password on this job is the same kind of value as POSTGRES_PASSWORD above, and
+      # acceptable for the same reason, which is stated there in full: the cluster is created
+      # empty when the job starts, is reachable only from inside the runner VM, and is destroyed
+      # with it minutes later. They are deliberately three DIFFERENT literals - if the job
+      # passed with one shared value, it would also pass with one shared role, and the thing
+      # being tested is that they are separate.
+      DATABASE_URL: "postgresql+psycopg://apiguard_app:ci-app-ephemeral-not-a-secret@localhost:5432/apiguard"
+      TEST_DATABASE_URL: "postgresql+psycopg://apiguard_app:ci-app-ephemeral-not-a-secret@localhost:5432/apiguard_test"
+      MIGRATION_DATABASE_URL: "postgresql+psycopg://apiguard_owner:ci-owner-ephemeral-not-a-secret@localhost:5432/apiguard"
+      TEST_MIGRATION_DATABASE_URL: "postgresql+psycopg://apiguard_owner:ci-owner-ephemeral-not-a-secret@localhost:5432/apiguard_test"
+      # Read by docker/postgres/init/02-create-roles.sh, and must match the URLs above.
+      APIGUARD_APP_PASSWORD: "ci-app-ephemeral-not-a-secret"
+      APIGUARD_OWNER_PASSWORD: "ci-owner-ephemeral-not-a-secret"
+      # The bootstrap superuser: the service container's own credential, used here for exactly
+      # what it is used for locally - running the bootstrap script - and for nothing else.
+      POSTGRES_USER: apiguard
+      POSTGRES_DB: apiguard
+      POSTGRES_TEST_DB: apiguard_test
+      PGPASSWORD: "ci-ephemeral-not-a-secret"
+      PGHOST: localhost
       ENVIRONMENT: test
 
     steps:
@@ -161,6 +190,11 @@ jobs:
         # The identifier is quoted by the driver (psycopg.sql.Identifier), not interpolated into
         # a string. The name is a constant here, so nothing could be injected - the discipline
         # is kept anyway, because "it is a constant today" is how string-built SQL gets written.
+        #
+        # Connected as the BOOTSTRAP SUPERUSER (the service container's own credential), not as
+        # DATABASE_URL - which now names apiguard_app, a role with no CREATEDB. That is the
+        # privilege split working as intended, and this step is the one place in the job that
+        # legitimately needs the superuser.
         run: |
           python - <<'PY'
           import os
@@ -168,22 +202,75 @@ jobs:
           import psycopg
           from psycopg import sql
 
-          # psycopg takes a libpq URL; the env var carries SQLAlchemy's dialect prefix.
-          admin_url = os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
-          with psycopg.connect(admin_url) as conn:
+          admin = psycopg.conninfo.make_conninfo(
+              host=os.environ["PGHOST"],
+              user=os.environ["POSTGRES_USER"],
+              password=os.environ["PGPASSWORD"],
+              dbname=os.environ["POSTGRES_DB"],
+          )
+          with psycopg.connect(admin) as conn:
               # CREATE DATABASE cannot run inside a transaction block.
               conn.autocommit = True
-              conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier("apiguard_test")))
-          print("created database apiguard_test")
+              conn.execute(
+                  sql.SQL("CREATE DATABASE {}").format(
+                      sql.Identifier(os.environ["POSTGRES_TEST_DB"])
+                  )
+              )
+          print("created database", os.environ["POSTGRES_TEST_DB"])
           PY
+
+      - name: Bootstrap the database roles
+        # THE SAME CHECKED-IN SCRIPT a developer runs, executed inside the SAME image the
+        # service container uses - so a privilege model that is correct locally and a privilege
+        # model that is correct in CI are the same claim rather than two similar ones. A
+        # reimplementation here in Python or psql would be a second source of truth for the
+        # control the suite is about to assert, and the two would drift.
+        #
+        # A GitHub service container cannot run /docker-entrypoint-initdb.d itself: those
+        # scripts execute when the image starts, which is before the repository has been
+        # checked out, so there is nothing to mount. Mounting it into a throwaway client
+        # container is how the same file gets run anyway.
+        #
+        # `--entrypoint sh` rather than relying on the postgres entrypoint passing the command
+        # through, and rather than on the file's exec bit surviving a read-only bind mount.
+        run: |
+          docker run --rm --network host \
+            --entrypoint sh \
+            -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_TEST_DB \
+            -e APIGUARD_OWNER_PASSWORD -e APIGUARD_APP_PASSWORD \
+            -e PGHOST -e PGPASSWORD \
+            -v "$PWD/docker/postgres/init:/init:ro" \
+            postgres:18-alpine /init/02-create-roles.sh
 
       - name: Lint
         run: ruff check .
 
       - name: Migrate both databases
+        # As apiguard_owner, via MIGRATION_DATABASE_URL / TEST_MIGRATION_DATABASE_URL. There is
+        # no fallback to DATABASE_URL in alembic/env.py, so if the variables were missing this
+        # step would fail loudly rather than quietly migrating as the runtime role and leaving
+        # the tables owned by it.
         run: |
           alembic upgrade head
           alembic -x db=test upgrade head
+
+      - name: Grant on the tables the migrations just created
+        # The second run, and it is expected rather than a workaround. Table grants can only be
+        # made on tables that exist, and the tables are created by the step above - which could
+        # not run until the roles existed. So: roles, then schema, then grants. Developers do
+        # the same two-step on a fresh volume, and it is written out at the top of the script.
+        #
+        # It doubles as the idempotency check: this is the second time the script has run
+        # against this cluster in one job, and it must succeed and converge rather than
+        # accumulate.
+        run: |
+          docker run --rm --network host \
+            --entrypoint sh \
+            -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_TEST_DB \
+            -e APIGUARD_OWNER_PASSWORD -e APIGUARD_APP_PASSWORD \
+            -e PGHOST -e PGPASSWORD \
+            -v "$PWD/docker/postgres/init:/init:ro" \
+            postgres:18-alpine /init/02-create-roles.sh
 
       - name: Check the models and the schema agree
         # `alembic check` is what catches a model edited without a migration - and, the way it
