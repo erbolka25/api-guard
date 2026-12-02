@@ -918,3 +918,54 @@ database fails before the first test rather than truncating it.
 **Revisit when** there is a deployment whose database holds real user data on the same cluster as
 anything else. At that point the roles become per-database, and the test suite keeps running as
 *its* database's runtime role, which preserves the property above.
+
+**Accepted as written by the owner, 2026-12-02.** The reasoning above stands: this is local
+development only, and a production deployment has one database, at which point the risk does not
+arise in this shape.
+
+---
+
+## 9. Recorded hardening, not scheduled
+
+Items the owner has looked at and deliberately deferred. They are here rather than in the roadmap
+because none of them is a *phase* - each is a change to an existing control, and the reason it has
+not happened is written next to it so the decision can be re-made rather than rediscovered.
+
+### H1 - Both database roles can log in (recorded 2026-12-02, decision D11)
+
+**The gap.** `apiguard_owner` has `LOGIN` and a password. So a leaked owner password is DDL on the
+schema - `DROP TABLE`, `ALTER TABLE ... DISABLE TRIGGER ALL`, a new trigger of the attacker's
+choosing - from anywhere that can reach port 5432. The vertical privilege split (D7) means the
+*application* does not hold that credential, which is the point and is real; it does not mean the
+credential is hard to use once it is out.
+
+**The hardening.** Make `apiguard_owner` `NOLOGIN` and create a thin login role granted
+membership in it. Using the privilege then requires an explicit `SET ROLE`, which is a visible act
+in the session and in the log, and the login credential can be rotated without touching ownership
+of a single table. The same shape applies to `apiguard_app`, where the benefit is smaller because
+its privileges are already minimal.
+
+**Why not now.** It doubles the roles and the generated passwords, and the benefit it actually
+buys is mostly about *credential rotation* - which this project has no story for yet. A second
+pair of roles whose rotation nobody performs is bookkeeping, not a control. `NOINHERIT` is already
+set on both roles, so if membership is ever granted the privileges are not acquired silently.
+
+**Revisit with** Phase 7, or the first deployment that holds real data.
+
+### H2 - Tamper-evidence for the audit trail (recorded 2026-12-02, from the Phase 2e report)
+
+Resistance is not evidence. Phase 2e made `audit_events` resistant to the *application* role -
+two independent mechanisms, both verified - but an actor holding the owner or superuser credential
+can still rewrite history, and nothing afterwards would show that they had. A hash chain over the
+rows, or shipping events to an append-only store outside this database, would make a rewrite
+*detectable* rather than merely difficult. Deferred because it is a different control from the one
+2e built, with its own failure modes (a broken chain is an outage of the audit path), and because
+the credential it defends against is one no API request ever holds.
+
+### H3 - Column-level grants on `users` (recorded 2026-12-02, from the Phase 2e report)
+
+`users` is granted at table level, so the runtime role can read `password_hash` for every user -
+which it genuinely needs, on exactly one code path (login). Column-level grants would narrow the
+blast radius of a read-only SQL injection. Deferred: PostgreSQL column grants interact badly with
+`SELECT *` and with ORM-generated queries that fetch whole entities, so this would be a change to
+how every query is written for a benefit that the ORM's own column lists mostly already provide.

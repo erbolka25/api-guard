@@ -4,7 +4,133 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-02 (latest) — Phase 2e: least-privilege database roles ✅
+## 2026-12-02 (latest) — Owner decisions: grants move into the migrations (D10, D11)
+
+Four owner decisions answered the open questions from the Phase 2e report. Two of them change
+how every later phase works, so they landed before any Phase 3 code.
+
+### D10 — each migration grants on its own tables
+
+The `apiguard_app` table grants moved out of `docker/postgres/init/02-create-roles.sh` and into
+the migration history (`0008`). From here on, the migration that creates a table is the migration
+that grants on it.
+
+The argument is that a grant is a property of a *table*, and a table is created by a migration.
+Keeping the two in separate files had three costs, and the third is the one that decided it:
+
+1. The script's `wanted` VALUES list and the schema were two independent statements about the
+   same thing, free to disagree with nothing to say so.
+2. A pull request adding a table showed the table, the index and the constraint — and not the
+   privileges it would be queried with, which sat in a shell script the diff never touched.
+3. Correctness depended on a human re-running a script after every migration that added a table.
+   That is the same class of control as the end-of-session `pip-audit` this project already
+   replaced with a CI schedule: **a control that depends on somebody remembering is the weakest
+   kind.**
+
+**What it costs, named rather than discovered later.** The script used to begin its grant section
+with `REVOKE ALL ON ALL TABLES ... FROM apiguard_app` and then re-assert every intended
+privilege, so a role somebody had widened by hand at 2am was *repaired* by a re-run. That is gone:
+a migration runs once, so it cannot re-assert anything, and the script no longer holds the list it
+would need to revoke against. **Detection replaces repair.**
+`test_the_runtime_role_holds_exactly_the_expected_grants` asserts the whole grant map as
+*equality*, so an extra privilege is a red test naming the table — and
+`test_every_table_in_the_schema_is_accounted_for` stays as the backstop for a table nobody made a
+decision about. The repair is now a human revoking it (or writing the migration if it was meant);
+the noticing is automatic, and the noticing is the half that was never going to survive as a
+habit.
+
+`ALTER DEFAULT PRIVILEGES ... REVOKE ALL ON TABLES` stays in the script, and D10 is what makes it
+still right: a new table grants nothing until a migration says otherwise, in a reviewed line.
+
+**Proved non-vacuously, not assumed.** A migration that claims to control the grants has to be
+shown to control them:
+
+```
+$ .venv\Scriptslembic.exe -x db=test downgrade 0007
+INFO  [alembic.runtime.migration] Running downgrade 0008 -> 0007, grants for the runtime role
+
+$ docker compose exec -T db psql -U apiguard -d apiguard_test -tA -c "<grant query>"
+(no rows)
+
+$ .venv\Scripts\python.exe -m pytest tests/integration/test_database_privileges.py -q
+FAILED tests/integration/test_database_privileges.py::test_the_runtime_role_holds_exactly_the_expected_grants
+1 failed, 22 passed in 5.54s
+
+$ .venv\Scriptslembic.exe -x db=test upgrade head        # grants restored, test passes
+```
+
+**Fresh-volume verification (the one-line claim, actually run).** D10 claims a fresh volume now
+needs *one* bootstrap pass instead of two. Checked on a scratch database rather than by destroying
+the development volume — `CREATE DATABASE apiguard_freshcheck`, then
+`docker compose exec -e POSTGRES_TEST_DB=apiguard_freshcheck db /docker-entrypoint-initdb.d/02-create-roles.sh`
+(reported `(0 rows)` of grants, correctly, since no tables existed yet), then a single
+`MIGRATION_DATABASE_URL=...apiguard_freshcheck alembic upgrade head`, which ended at `0007 -> 0008`
+and left:
+
+```
+       table_name       |            granted
+------------------------+--------------------------------
+ audit_events           | INSERT, SELECT
+ refresh_token_families | DELETE, INSERT, SELECT, UPDATE
+ refresh_tokens         | DELETE, INSERT, SELECT, UPDATE
+ revoked_access_tokens  | DELETE, INSERT, SELECT
+ users                  | INSERT, SELECT, UPDATE
+(5 rows)
+```
+
+One bootstrap pass, one migrate, no second script run. The scratch database was dropped
+afterwards; `apiguard` and `apiguard_test` are the only two that remain. **What this does not
+prove:** that `/docker-entrypoint-initdb.d` auto-execution works on a genuinely new volume, which
+only `docker compose down -v` would show and which needs the owner's explicit go-ahead.
+
+### D11 — NOLOGIN owner + a member login role: recorded, not scheduled
+
+Both roles have `LOGIN` and a password today, so a leaked `apiguard_owner` password is DDL on the
+schema from anywhere that can reach the port. The hardening is a `NOLOGIN` owner with a thin login
+role granted into it, which makes *using* the privilege a visible, separable act (`SET ROLE`) and
+lets the login credential rotate without touching ownership. Deferred by the owner: it doubles the
+roles and the passwords for a benefit that is mostly about credential rotation, and this project
+has no rotation story yet. Revisit with Phase 7 or a first real deployment.
+
+### R8 — accepted as written
+
+One runtime role reaching both the development and the test database stays accepted (local
+development only; a production deployment has one database). No change to the entry in
+`docs/THREAT_MODEL.md`.
+
+### `.env` resynced against `.env.example`
+
+`.env` had drifted: seven keys the template defines were missing (`REFRESH_TOKEN_EXPIRE_DAYS`,
+`SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES`, `JWT_ISSUER`, `JWT_AUDIENCE`, `ARGON2_TIME_COST`,
+`ARGON2_MEMORY_KIB`, `ARGON2_PARALLELISM`). All seven have code defaults, so nothing was broken —
+but a `.env` that silently lacks the key for a security-relevant setting is a file nobody can read
+to find out what this machine is configured to do, which is the entire point of having one.
+
+Rebuilt from `.env.example` with the 17 existing values carried across verbatim and the 7 missing
+keys taking the template's defaults. The script refuses if `.env` holds a key the template does not
+define (dropping a key something reads would be a silent breakage) and it prints **key names
+only** — never a value. No `CHANGE_ME` placeholder remains.
+
+### Author-email check before anything else
+
+```
+$ git log --format='%an <%ae>' | sort -u
+erbolka25 <238949926+erbolka25@users.noreply.github.com>
+
+$ git log --format='%cn <%ce>' | sort -u
+erbolka25 <238949926+erbolka25@users.noreply.github.com>
+
+$ git config user.email
+238949926+erbolka25@users.noreply.github.com
+```
+
+Author *and* committer were both checked — they can differ, and a rebase or a `--author` override
+is exactly how a personal address gets into one and not the other. Every commit uses the GitHub
+`noreply` form, so no history rewrite was needed.
+
+---
+
+## 2026-12-02 — Phase 2e: least-privilege database roles ✅
 
 Three owner decisions landed first (`5f77d65`), because two of them change what every later phase
 does:

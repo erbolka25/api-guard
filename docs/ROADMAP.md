@@ -601,6 +601,24 @@ It is also the **owner** of both `apiguard` and `apiguard_test`. Three consequen
       `password_hash` — which it must, to verify a password. Nothing would be gained here, and
       it is noted so the absence is a decision.
 
+**Owner decisions on the above, 2026-12-02** — R8 **accepted as written** (local development
+only; a production deployment has one database). The other two, plus a new one, are now written
+up as `docs/THREAT_MODEL.md` §9 "Recorded hardening, not scheduled" (H1–H3) so they are
+re-makeable decisions rather than items in a finished phase's checklist:
+- [ ] **H1 — both database roles can log in** (decision **D11**). A `NOLOGIN` owner with a
+      separate login role granted into it. Deferred: the benefit is mostly credential rotation,
+      which this project has no story for yet.
+- [ ] **H2 — tamper-evidence for the audit trail** (moved from this list).
+- [ ] **H3 — column-level grants on `users`** (moved from this list).
+
+**Also landed after the phase closed (decision D10):** the table grants moved out of
+`docker/postgres/init/02-create-roles.sh` and into the migrations — migration `0008` for the five
+tables that existed at the time, and from here on the migration that creates a table grants on it.
+A fresh volume is one bootstrap pass instead of two, verified on a scratch database rather than
+claimed. The script's `REVOKE ALL`-and-re-assert *repair* property is gone and is replaced by
+*detection* (`test_the_runtime_role_holds_exactly_the_expected_grants`, asserted as equality);
+that trade is recorded in full in the migration's docstring.
+
 ## Phase 3 — Authorization ⚪
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
