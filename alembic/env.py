@@ -2,8 +2,22 @@
 
 The database URL comes from app Settings (.env / environment), never from alembic.ini.
 
-    alembic upgrade head               # dev database (DATABASE_URL)
-    alembic -x db=test upgrade head    # test database (TEST_DATABASE_URL)
+    alembic upgrade head               # dev database  (MIGRATION_DATABASE_URL)
+    alembic -x db=test upgrade head    # test database (TEST_MIGRATION_DATABASE_URL)
+
+Why alembic reads a DIFFERENT variable from the application (decision D7)
+------------------------------------------------------------------------
+Migrations need privileges the application must never have: CREATE and DROP TABLE, ownership of
+every table, the ability to replace a trigger function. The application needs none of those,
+and the only way to be sure it does not have them is for it to hold a credential that does not
+carry them. So there are two roles, and - the part that makes it real rather than aspirational -
+two separate environment variables. `alembic` reads `MIGRATION_DATABASE_URL` and refuses to run
+without it; nothing under `app/` reads it at all.
+
+There is deliberately NO fallback to `DATABASE_URL`. A fallback would mean that a machine which
+forgot to set the migration URL still migrated successfully, as the runtime role, creating
+tables owned by the runtime role - which is exactly the state this phase exists to remove, and
+it would arrive silently with every command reporting success.
 """
 
 from logging.config import fileConfig
@@ -29,13 +43,23 @@ target_metadata = Base.metadata
 def _database_url() -> str:
     settings = get_settings()
     target = context.get_x_argument(as_dictionary=True).get("db", "dev")
-    if target == "test":
-        if settings.test_database_url is None:
-            raise SystemExit("TEST_DATABASE_URL is not set")
-        return settings.test_database_url.get_secret_value()
-    if target != "dev":
+    if target not in ("dev", "test"):
         raise SystemExit(f"Unknown -x db={target!r}; use 'dev' or 'test'")
-    return settings.database_url.get_secret_value()
+
+    variable, url = (
+        ("TEST_MIGRATION_DATABASE_URL", settings.test_migration_database_url)
+        if target == "test"
+        else ("MIGRATION_DATABASE_URL", settings.migration_database_url)
+    )
+    if url is None:
+        # Names the variable and nothing else. The value is a credential; the problem is its
+        # absence, and an error message that helpfully printed what it found would print a
+        # password the first time somebody set the wrong variable.
+        raise SystemExit(
+            f"{variable} is not set. Migrations run as the schema owner, never as the "
+            "application's role - see .env.example and decision D7."
+        )
+    return url.get_secret_value()
 
 
 def run_migrations_offline() -> None:

@@ -62,8 +62,23 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str = Field(default="INFO", pattern=r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL)$")
 
-    database_url: SecretStr  # contains the DB password, so it's a secret too
-    test_database_url: SecretStr | None = None
+    # ---------------------------------------------------------------- database credentials
+    # Two roles, two URLs, two passwords (decision D7). The split is in the CONFIGURATION, not
+    # in a convention someone has to remember: `database_url` is the only credential the
+    # application process ever holds, and nothing in `app/` reads the migration URLs - only
+    # `alembic/env.py` does. If the application could reach the owner's credential, the
+    # privilege split would be decoration, because a compromise of the web process would
+    # recover it from the environment and reconnect with DDL rights.
+    #
+    # All four are SecretStr because each one contains a password.
+    database_url: SecretStr  # the runtime role (apiguard_app)
+    test_database_url: SecretStr | None = None  # the runtime role, test database
+    # The schema owner (apiguard_owner). Optional in the model rather than required, because a
+    # running application legitimately has no use for it and a deployment should be able to
+    # leave it unset entirely - that is the strongest version of this control. `alembic/env.py`
+    # refuses to run without it, which is where the requirement belongs.
+    migration_database_url: SecretStr | None = None
+    test_migration_database_url: SecretStr | None = None
 
     secret_key: SecretStr | None = None
 

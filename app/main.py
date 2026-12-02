@@ -23,6 +23,7 @@ from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
 from app.core.rate_limit import InMemoryRateLimiter
 from app.core.security import configure_password_hashing
+from app.db.privileges import verify_connection_privileges
 from app.db.session import build_engine, build_session_factory
 
 
@@ -40,6 +41,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        # The first thing that happens on start-up, and the first time this process opens a
+        # connection. In production an over-privileged role raises here, which is BEFORE the
+        # server begins accepting requests - the same fail-fast shape as the Settings
+        # validation above, one layer further down, and the reason it is in the lifespan
+        # rather than in create_app() is that create_app() must stay connection-free so a
+        # test can build an application without a database.
+        verify_connection_privileges(engine, production=settings.is_production)
         yield
         engine.dispose()
 
