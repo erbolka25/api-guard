@@ -116,7 +116,13 @@ docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
 docker compose stop                                       # end of every session
 ```
 
-The integration suite connects as **`apiguard_app`**, the role production uses. Nine tests carry
-`@pytest.mark.db_owner` and connect as the schema owner instead; the only two acceptable reasons
-are listed at the top of `tests/integration/conftest.py`, and "the test fails otherwise" is not
-one of them. A missing grant on a table the code really uses is a finding about the grant.
+The integration suite connects as **`apiguard_app`**, the role production uses. **Seven** tests
+carry `@pytest.mark.db_owner` and connect as the schema owner instead, and as of 2026-12-02 there
+is only **one** acceptable reason, listed at the top of `tests/integration/conftest.py`: the
+test's *subject* is a database mechanism that only becomes operative for a role holding the
+privilege. "The test fails otherwise" is not a reason, and neither is "the *setup* needs a
+privilege the app lacks" — that was reason 2, and it quietly moved the application's own
+connection to the owner, so the three deleted-subject tests it covered were the only ones never
+exercising the runtime role's grants. They are now `writes_committed` tests in
+`tests/integration/test_deleted_subject.py`: **escalate the setup step, not the test.** A missing
+grant on a table the code really uses is a finding about the grant.

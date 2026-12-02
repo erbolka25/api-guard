@@ -44,7 +44,6 @@ from tests.integration.auth_helpers import (
     LOGIN_PATH,
     ME_PATH,
     PASSWORD,
-    REGISTER_PATH,
     UNKNOWN_EMAIL,
     WRONG_PASSWORD,
     auth,
@@ -579,28 +578,13 @@ def test_a_token_stops_working_the_moment_the_user_is_deactivated(
     assert response.json()["detail"] == AUTH_FAILURE_DETAIL
 
 
-# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
-# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
-# the behaviour under test; the honest cost is that this test no longer exercises the route
-# under the runtime role's grants (many others do). See the note in conftest.py.
-@pytest.mark.db_owner
-def test_a_token_for_a_deleted_user_is_refused(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """Same control, harder case: there is no row left to check a flag on.
-
-    A dependency that looked the user up and then used `if user and not user.is_active` the
-    wrong way round - or that trusted the token's `sub` without a lookup at all - would hand
-    the caller a 500 here, or worse, authenticate a ghost.
-    """
-    token = _token_of(client)
-    db_session.delete(user)
-    db_session.commit()
-
-    response = client.get(ME_PATH, headers=auth(token))
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == AUTH_FAILURE_DETAIL
+# The deleted-subject tests that used to live here are now in
+# tests/integration/test_deleted_subject.py. They were the only three tests in the suite carrying
+# `@pytest.mark.db_owner` for their ARRANGEMENT rather than their subject, which meant the
+# application itself ran as the schema owner and the path they exercise was never asserted under
+# the runtime role's grants. Rebuilt as `writes_committed`: the user is created and deleted
+# through the owner's engine, and every request under test goes through an app connected as
+# `apiguard_app`.
 
 
 def test_a_token_for_a_user_who_never_existed_is_refused(
@@ -744,64 +728,3 @@ def test_a_rejected_token_logs_only_its_error_type(
     # The type is the operationally useful part: it distinguishes a routine expiry from
     # somebody forging signatures.
     assert log_events[0]["error_type"] == "InvalidSignatureError"
-
-
-# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
-# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
-# the behaviour under test; the honest cost is that this test no longer exercises the route
-# under the runtime role's grants (many others do). See the note in conftest.py.
-@pytest.mark.db_owner
-def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_identically(
-    app: FastAPI, db_session: Session, captured_logs: io.StringIO
-) -> None:
-    """Decision D6: the response is for the caller, the log is for us.
-
-    Both cases are a token naming a subject we will not serve, and the caller must not be able
-    to tell which - so the two responses are compared byte-for-byte, with a shared
-    X-Request-ID holding constant the one field designed to differ. The internal log, by
-    contrast, must distinguish them: a deleted subject can mean a deletion raced a request in
-    flight or that somebody is replaying a token from a long-dead account, while a deactivated
-    subject is routine for a minute after an admin switches someone off and interesting only
-    if it keeps happening. One log line for both throws that away.
-    """
-    shared = {"X-Request-ID": "identical-request-id"}
-
-    with TestClient(app) as client:
-        deactivated = client.post(
-            REGISTER_PATH, json={"email": "deactivated@example.com", "password": PASSWORD}
-        )
-        assert deactivated.status_code == 201
-        deactivated_token = _token_of(client, "deactivated@example.com")
-        row = db_session.scalar(select(User).where(User.email == "deactivated@example.com"))
-        assert row is not None
-        row.is_active = False
-        db_session.commit()
-        deactivated_response = client.get(
-            ME_PATH, headers={**auth(deactivated_token), **shared}
-        )
-
-        deleted = client.post(
-            REGISTER_PATH, json={"email": "deleted@example.com", "password": PASSWORD}
-        )
-        assert deleted.status_code == 201
-        deleted_token = _token_of(client, "deleted@example.com")
-        gone = db_session.scalar(select(User).where(User.email == "deleted@example.com"))
-        assert gone is not None
-        deleted_id = str(gone.id)
-        db_session.delete(gone)
-        db_session.commit()
-        deleted_response = client.get(ME_PATH, headers={**auth(deleted_token), **shared})
-
-    assert deactivated_response.status_code == deleted_response.status_code == 401
-    # Indistinguishable to the client: body AND headers.
-    assert deactivated_response.content == deleted_response.content
-    assert dict(deactivated_response.headers) == dict(deleted_response.headers)
-
-    # Distinguishable to us.
-    log_events = [
-        e for e in events(captured_logs) if e.get("msg") == "token_subject_not_servable"
-    ]
-    reasons = {e["reason"]: e["user_id"] for e in log_events}
-    assert reasons.keys() == {"subject_deactivated", "subject_deleted"}
-    assert reasons["subject_deleted"] == deleted_id
-    assert str(row.id) == reasons["subject_deactivated"]

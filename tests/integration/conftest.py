@@ -71,20 +71,29 @@ def _checked_url(url: SecretStr | None, variable: str, dev: SecretStr) -> Secret
 # `test_database_privileges.py` rather than inferred from a script.
 #
 # A handful of tests genuinely cannot run under those privileges, and they are marked
-# `@pytest.mark.db_owner` to say so out loud. There are exactly two reasons for that marker,
-# and a third that is not a reason:
+# `@pytest.mark.db_owner` to say so out loud. There is now exactly ONE reason for that marker,
+# and two that are not reasons:
 #
 #   1. The test's SUBJECT is a database-level mechanism that only becomes operative for a role
 #      which HAS the privilege. The append-only trigger is the example: as `apiguard_app`,
 #      `DELETE FROM audit_events` is refused by a GRANT and the trigger never runs, so a test
 #      asserting the trigger's message must connect as the owner. Those two layers are tested
 #      separately and deliberately - see `test_database_privileges.py` for the privilege half.
-#   2. The test's ARRANGEMENT needs a privilege the application does not have, because the act
-#      being arranged is an operator's act rather than the application's. Deleting a user is
-#      the only case: no code path in the application deletes one.
+#
+#   NOT a reason: **the test's ARRANGEMENT needs a privilege the application does not have.**
+#      This used to be reason 2, and it covered the three deleted-subject tests - deleting a
+#      user is an operator's act, so they were marked and the whole connection moved to the
+#      owner, *including the application's*. The marker was the wrong tool for it: the subject
+#      of those tests is the request handler, which runs as `apiguard_app` in production, so
+#      moving the application's own connection to escalate a setup step meant the only three
+#      tests about a deleted subject were the three not exercising the runtime role's grants.
+#      Fixed on 2026-12-02 by rebuilding them as `writes_committed` in
+#      `test_deleted_subject.py`, where the arrangement uses the owner's engine on its own
+#      connection and the request under test does not. **If a setup step needs a privilege the
+#      application lacks, escalate the setup step - not the test.**
 #
 #   NOT a reason: the test fails and the marker makes it pass. A missing grant on a table the
-#   code really uses is a finding about the grant, not about the test.
+#      code really uses is a finding about the grant, not about the test.
 #
 # Why a marker swapping the whole connection, rather than a second `owner_session` fixture used
 # alongside the first. The suite's isolation comes from running each test inside ONE
@@ -134,9 +143,9 @@ def owner_engine(owner_database_url: SecretStr) -> Iterator[Engine]:
     """A pool on the schema owner's credential.
 
     Session-scoped and built lazily, so a run that uses no privileged test never opens it.
-    Used by the `db_owner` marker below, and directly by the two `writes_committed` modules,
-    whose cleanup deletes committed `users` rows - an operator's privilege, which is why the
-    cleanup escalates and the test bodies do not.
+    Used by the `db_owner` marker below, and directly by the `writes_committed` modules, whose
+    arrangement and cleanup create and delete committed `users` rows - an operator's privilege,
+    which is why those steps escalate and the requests under test do not.
     """
     engine = create_engine(owner_database_url.get_secret_value(), hide_parameters=True)
     yield engine

@@ -416,27 +416,10 @@ def test_a_deactivated_user_cannot_refresh_and_the_family_dies(
     assert all(row.revoked_at is not None for row in family_rows(db_session, family_id))
 
 
-# db_owner: deleting a user needs `DELETE on users`, which the runtime role deliberately does
-# not have - no code path in the application deletes one. The deletion here is ARRANGEMENT, not
-# the behaviour under test; the honest cost is that this test no longer exercises the route
-# under the runtime role's grants (many others do). See the note in conftest.py.
-@pytest.mark.db_owner
-def test_a_deleted_user_cannot_refresh(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """Harder case: the CASCADE means there may be no row left to find.
-
-    Whatever the storage does, the answer must be a 401 and not a 500 - and a 500 is the
-    plausible outcome of code that assumes the user row is still there.
-    """
-    tokens = login_pair(client)
-    db_session.delete(user)
-    db_session.commit()
-
-    response = refresh(client, tokens["refresh_token"])
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == INVALID_REFRESH_DETAIL
+# `test_a_deleted_user_cannot_refresh` used to live here, marked `db_owner`. It is now in
+# tests/integration/test_deleted_subject.py alongside the other two deleted-subject tests, as a
+# `writes_committed` test: the user is created and deleted through the owner's engine while the
+# request under test runs as `apiguard_app`, which is the role production refreshes with.
 
 
 def test_every_refresh_failure_returns_a_byte_identical_body(
