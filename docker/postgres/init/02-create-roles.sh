@@ -6,13 +6,34 @@
 #   apiguard_owner  owns the schema and every table in it. May run DDL. Used ONLY by alembic,
 #                   through MIGRATION_DATABASE_URL. Not a superuser, no CREATEDB, no
 #                   CREATEROLE, no BYPASSRLS, no REPLICATION.
-#   apiguard_app    the role the application connects as, through DATABASE_URL. Owns nothing,
-#                   may not create anything, and holds exactly the table privileges the code
-#                   actually uses - including INSERT and SELECT, and nothing else, on
-#                   audit_events.
+#   apiguard_app    the role the application connects as, through DATABASE_URL. Owns nothing
+#                   and may not create anything. Its TABLE privileges are NOT set here - see
+#                   the next section.
 #
 # The image's POSTGRES_USER (a SUPERUSER, which is what the postgres image creates) is used by
 # this script and by nothing else, ever.
+#
+# WHAT THIS SCRIPT NO LONGER DOES: TABLE GRANTS (decision D10, 2026-12-02)
+# ------------------------------------------------------------------------
+# Until 2026-12-02 this script also held the grant table - a `wanted` VALUES list naming each
+# table and the privileges apiguard_app should have on it. Those grants now live in the
+# MIGRATIONS, each table granted by the migration that creates it, starting with
+# alembic/versions/0008_grants_for_the_runtime_role.py.
+#
+# The reason is that a grant is a property of a table, and a table is created by a migration.
+# Keeping them apart made the privileges invisible in the pull request that added the table, and
+# made correctness depend on a human re-running this script after every schema change.
+#
+# The cost is named rather than left to be discovered: this script used to REVOKE ALL from the
+# app role and re-assert every intended privilege, so a role somebody had widened by hand was
+# *repaired* by a re-run. It cannot do that any more - it no longer holds the list it would have
+# to revoke against, and a migration runs once so it cannot re-assert anything. What replaces
+# the repair is detection: tests/integration/test_database_privileges.py asserts the whole grant
+# map as EQUALITY, so an extra privilege is a red test naming the table. Detection is automatic;
+# the repair is a human revoking it, or writing the migration if it was meant.
+#
+# The ALTER DEFAULT PRIVILEGES block below stays, and this is why it is still right: a new table
+# grants nothing until a migration says otherwise, in a line somebody reviewed.
 #
 # WHY THIS IS A .sh IN THE INIT DIRECTORY *AND* RUNNABLE BY HAND
 # --------------------------------------------------------------
@@ -32,22 +53,20 @@
 # intended ones are granted. So a role that somebody widened by hand at 2am - GRANT ALL, or
 # ALTER ROLE ... SUPERUSER - is REPAIRED by re-running this, not merely tolerated.
 #
-# ORDERING, AND WHY THIS SCRIPT IS EXPECTED TO RUN TWICE ON A FRESH CLUSTER
-# ------------------------------------------------------------------------
-# Table grants can only be made on tables that exist, and the tables are created by alembic
-# running as apiguard_owner - which cannot happen until this script has created that role. So
-# the first run (at volume initialisation) creates the roles and the database/schema-level
-# privileges and REPORTS that the tables are not there yet; `alembic upgrade head` then creates
-# them; a second run grants on them. That is a stated sequence, not a workaround:
+# ORDERING ON A FRESH CLUSTER - NOW ONE PASS, NOT TWO
+# ---------------------------------------------------
+# This script used to need two runs, because table grants can only be made on tables that exist
+# and the tables are created by alembic - which could not run until this script had created the
+# owner role. With the grants in the migrations that second pass is gone, and the sequence is
+# simply:
 #
 #     docker compose up -d
 #     .venv\Scripts\alembic.exe upgrade head
 #     .venv\Scripts\alembic.exe -x db=test upgrade head
-#     docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
 #
-# The same applies after any migration that adds a table: re-run this, or the application gets
-# a loud "permission denied for table ..." the first time it touches the new table. That noise
-# is deliberate - see the ALTER DEFAULT PRIVILEGES block for why nothing is granted silently.
+# Re-running this script after a migration is no longer required. It is still safe, still
+# idempotent, and still the way to repair roles, ownership or schema-level privileges somebody
+# has changed by hand.
 #
 # PASSWORDS
 # ---------
@@ -210,80 +229,25 @@ WHERE n.nspname = 'public'
 -- missing grant is a loud bug; an unnoticed grant is a quiet one, and this control exists
 -- precisely to stop the quiet one.
 --
--- The cost is real and is paid on purpose: every migration that adds a table must be followed
--- by a re-run of this script, and tests/integration/test_database_privileges.py asserts the
--- grants table-by-table so a forgotten one is a red test rather than a 500 in production.
+-- The cost is real and is paid on purpose: every migration that adds a table has to GRANT on it
+-- explicitly (decision D10 - the migration that creates the table is the one that grants), and
+-- tests/integration/test_database_privileges.py asserts the grants table-by-table so a
+-- forgotten one is a red test rather than a 500 in production.
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public
     REVOKE ALL ON TABLES FROM :"app_role";
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner_role" IN SCHEMA public
     REVOKE ALL ON SEQUENCES FROM :"app_role";
 SQL
 
-    echo "--- $db: table grants for the runtime role ---"
+    # Table grants are NOT made here any more (decision D10). Each migration grants on the
+    # tables it creates; alembic/versions/0008_grants_for_the_runtime_role.py carries the five
+    # tables that existed when the grants moved. What this script still reports is what the
+    # runtime role ACTUALLY holds, read back from the catalog - because an operator running this
+    # wants to see the privilege model, and the script's own claim is not evidence.
+    echo "--- $db: what the runtime role actually holds (granted by the migrations) ---"
     psql_admin --dbname "$db" <<'SQL'
 \getenv app_role APIGUARD_APP_ROLE
 
--- Start from nothing, every time. Without this, a privilege granted by hand (or by an earlier
--- version of this script) would survive forever, and "least privilege" would come to mean
--- "whatever has accumulated".
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM :"app_role";
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM :"app_role";
-
--- The grant table. Each row is derived from what the code actually does; the reason is in the
--- comment, and the same list is asserted table by table by
--- tests/integration/test_database_privileges.py.
---
--- Written as a VALUES list joined against the catalog so that a table which does not exist yet
--- is reported instead of failing the run (see the ordering note at the top of this file), and
--- so that a table in the schema which is NOT in this list gets nothing at all.
-CREATE TEMP TABLE wanted (table_name text, privileges text);
-INSERT INTO wanted VALUES
-    -- SELECT: every login and every authenticated request resolves the subject.
-    -- INSERT: registration. UPDATE: the needs_rehash() upgrade on a successful login, and
-    -- is_active changes. No DELETE: no code path in the application deletes a user. Account
-    -- deletion is an operator action performed as the owner, and migration 0005 exists so that
-    -- it anonymises audit rows instead of destroying them.
-    ('users', 'SELECT, INSERT, UPDATE'),
-    -- SELECT on every refresh (the revocation check). INSERT for a new session at login.
-    -- UPDATE to revoke a family on logout or reuse detection. DELETE for purge_expired_tokens,
-    -- which runs as this role (app/scripts/purge_tokens.py uses DATABASE_URL).
-    ('refresh_token_families', 'SELECT, INSERT, UPDATE, DELETE'),
-    -- The same four, for the same reasons: lookup by hash, mint on rotation, mark used or
-    -- revoked, and purge expired rows.
-    ('refresh_tokens', 'SELECT, INSERT, UPDATE, DELETE'),
-    -- SELECT on every authenticated request (the access-token deny-list), INSERT on logout,
-    -- DELETE for the purge. NO UPDATE: a deny-list row is written once and never changed, so
-    -- the privilege to change one would be privilege with no caller.
-    ('revoked_access_tokens', 'SELECT, INSERT, DELETE'),
-    -- INSERT and SELECT ONLY, and this row is the point of the phase. INSERT writes the event;
-    -- SELECT serves GET /users/me/security-events. No UPDATE and no DELETE, so the append-only
-    -- trigger from 2c-3 is no longer the only thing standing between a compromised application
-    -- process and its own history - and because the role does not OWN the table, it cannot
-    -- disable that trigger either. Two independent mechanisms, which is the point.
-    ('audit_events', 'SELECT, INSERT');
-    -- alembic_version is deliberately absent: the application never reads it. Only alembic
-    -- does, as the owner.
-
-SELECT format('GRANT %s ON TABLE public.%I TO %I', w.privileges, w.table_name, :'app_role')
-FROM wanted w
-WHERE EXISTS (
-    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public' AND c.relname = w.table_name AND c.relkind IN ('r', 'p'))
-\gexec
-
--- Report, rather than fail, on a table that is not there yet. On a fresh volume this lists all
--- five, and the operator's next step is `alembic upgrade head` followed by a re-run.
-SELECT w.table_name AS table_not_present_yet, w.privileges AS privileges_not_granted
-FROM wanted w
-WHERE NOT EXISTS (
-    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'public' AND c.relname = w.table_name AND c.relkind IN ('r', 'p'))
-ORDER BY 1;
-
-DROP TABLE wanted;
-
--- What the role ACTUALLY has when this finishes, read back from the catalog. The script's own
--- claim is not evidence; this output is.
 SELECT table_name, string_agg(privilege_type, ', ' ORDER BY privilege_type) AS granted
 FROM information_schema.table_privileges
 WHERE table_schema = 'public' AND grantee = :'app_role'

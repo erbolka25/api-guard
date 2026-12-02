@@ -254,15 +254,15 @@ jobs:
           alembic upgrade head
           alembic -x db=test upgrade head
 
-      - name: Grant on the tables the migrations just created
-        # The second run, and it is expected rather than a workaround. Table grants can only be
-        # made on tables that exist, and the tables are created by the step above - which could
-        # not run until the roles existed. So: roles, then schema, then grants. Developers do
-        # the same two-step on a fresh volume, and it is written out at the top of the script.
+      - name: Re-run the bootstrap script, to prove it is idempotent
+        # No longer needed for the grants: as of decision D10 the migrations grant on their own
+        # tables, so the step above left the privilege model complete. This run is kept for the
+        # property it actually tests - that the script converges rather than accumulates. It is
+        # the second time it has run against this cluster in one job, and every attribute,
+        # ownership change and default-privilege revoke it makes must be safe to re-assert.
         #
-        # It doubles as the idempotency check: this is the second time the script has run
-        # against this cluster in one job, and it must succeed and converge rather than
-        # accumulate.
+        # Keeping it also means CI exercises the path a developer takes when repairing a role
+        # that was changed by hand, which is now the script's main remaining job.
         run: |
           docker run --rm --network host \
             --entrypoint sh \

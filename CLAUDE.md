@@ -62,6 +62,8 @@ project** for a CS student: explain the security reasoning behind decisions, not
 | D7 | **Three database roles, three URLs, three passwords.** `DATABASE_URL` -> `apiguard_app` (runtime, least privilege, owns nothing, no DDL). `MIGRATION_DATABASE_URL` -> `apiguard_owner` (schema owner, used **only** by alembic). The image's `POSTGRES_USER` superuser is used **only** for container bootstrap - creating the two roles and the test database - and by nothing else. Same split for the test database (`TEST_DATABASE_URL` / `TEST_MIGRATION_DATABASE_URL`). Grants are derived from what the code actually does, table by table; `audit_events` is `INSERT` + `SELECT` only, which is what makes 2c-3's append-only trigger enforced rather than advisory. |
 | D8 | **Branch protection is deferred until the repository is public, because it is not purchasable here.** Verified rather than assumed, 2026-12-02: `gh api repos/{owner}/{repo}/branches/main/protection` and `.../rulesets` both answer `403 Upgrade to GitHub Pro or make this repository public to enable this feature.` So the three CI checks are advisory on `main` for now. **On the switch to public:** require the `test`, `audit` and `secrets` checks, block force-push and deletion on `main`, and from then on each phase is done on a branch and opened as a PR for the owner to merge. |
 | D9 | **Dependabot for `github-actions` only**, weekly, grouped into a single PR. Not for `pip`: the lock files are ours to regenerate deliberately, and `pip-audit` already covers advisories on both locks (push, PR and weekly schedule). Actions are the opposite case - they are pinned by commit SHA, which is immutable and therefore *never* updates itself, so without Dependabot a pinned action keeps running the tree it was pinned to even after a fix lands upstream. |
+| D10 | **Each migration grants on its own tables.** A grant is versioned with the schema and visible in the PR diff that adds the table. `docker/postgres/init/02-create-roles.sh` creates and repairs **roles, ownership, database- and schema-level privileges, and the "grant nothing by default" default privileges** — and no table grants at all. Migration `0008` carries the five tables that existed when the grants moved. **The cost:** the script used to `REVOKE ALL` and re-assert every privilege, so it *repaired* a hand-widened role; a migration runs once and cannot. Detection replaces repair — `test_the_runtime_role_holds_exactly_the_expected_grants` asserts the map as equality, and `test_every_table_in_the_schema_is_accounted_for` is the backstop for a table nobody decided about. A fresh volume is now **one** bootstrap pass, not two. |
+| D11 | **Future hardening, recorded not scheduled (owner's call, 2026-12-02): `apiguard_owner` should be `NOLOGIN` with a separate login role granted into it, and the same for the app role.** Today both roles have `LOGIN` and a password, so a leaked owner password is DDL on the schema from anywhere that can reach the port. `NOLOGIN` owner + a thin login role that must `SET ROLE` makes using the privilege a visible, separable act and lets the login credential be rotated without touching ownership. Not done now: it doubles the roles and the passwords for a benefit that is mostly about credential rotation, which this project does not yet have a story for. Revisit with Phase 7 or the first real deployment. |
 
 ## Workflow
 
@@ -106,10 +108,10 @@ project** for a CS student: explain the security reasoning behind decisions, not
 .venv\Scripts\alembic.exe -x db=test upgrade head         # test DB, as apiguard_owner
 docker compose up -d; docker compose ps
 
-# Database roles (D7). Idempotent and self-repairing; re-run it after ANY migration that adds a
-# table, or the app gets "permission denied for table <new>" on first use. Default privileges
-# grant nothing on new tables on purpose - a missing grant is a loud bug, an unnoticed one is a
-# quiet one. tests/integration/test_database_privileges.py fails first and names the table.
+# Database roles (D7). Creates/repairs ROLES, ownership and schema privileges. Idempotent.
+# As of D10 it makes NO table grants: each migration grants on its own tables, so a fresh volume
+# needs ONE pass of this and then `alembic upgrade head`. Re-run it only to repair a role,
+# an ownership change or a schema privilege somebody altered by hand.
 docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
 docker compose stop                                       # end of every session
 ```

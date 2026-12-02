@@ -60,10 +60,16 @@ pytestmark = pytest.mark.integration
 
 
 # The expected grants, table by table, with the code that needs each one. This list is the
-# Python half of the pair; the SQL half is the `wanted` VALUES list in
-# docker/postgres/init/02-create-roles.sh. They are deliberately written out twice rather than
-# generated from one source: each is checkable on its own, and a disagreement between them
-# fails this test, which is the direction the duplication is wanted in.
+# Python half of the pair; the SQL half is the `GRANTS` dict in the migration that creates each
+# table - `alembic/versions/0008_grants_for_the_runtime_role.py` for the five below (decision
+# D10, 2026-12-02: the migration that creates a table is the one that grants on it). They are
+# deliberately written out twice rather than generated from one source: each is checkable on its
+# own, and a disagreement between them fails this test, which is the direction the duplication is
+# wanted in.
+#
+# This file carries more weight than it used to. The bootstrap script used to REVOKE ALL and
+# re-assert every grant, so it repaired a role somebody had widened; a migration runs once and
+# cannot. So the equality assertion below is now the only thing that notices an extra privilege.
 EXPECTED_GRANTS: dict[str, set[str]] = {
     # SELECT resolves the subject of every authenticated request; INSERT is registration;
     # UPDATE is the needs_rehash() upgrade on login. No DELETE - nothing in the application
