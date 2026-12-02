@@ -120,7 +120,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 ### API1:2023 — Broken Object Level Authorization (BOLA)
 - **T1.1** An attacker with a valid account calls `GET /api/v1/workspaces/{their_ws}/notes/{note_id}` with a `note_id` from another workspace. The handler loads the note by `id` only, so it returns another tenant's data. → A1
 - **T1.2** Same attack on `PATCH`/`DELETE` → integrity loss of A1.
-- **T1.3** The attacker calls `GET /api/v1/workspaces/{victim_ws}/notes` without being a member. → A1
+- **T1.3** The attacker calls `GET /api/v1/workspaces/{victim_ws}/notes` without being a member. *(The workspace half is **addressed in Phase 3a**: `get_membership_or_404` resolves the caller's membership of that specific workspace with the predicate in the query's WHERE clause, and a non-member gets a **404 byte-identical** to a workspace that never existed - 403 would be an existence oracle. Both tenants have data in the tests, so a filter returning nothing cannot pass. Non-vacuity: removing the membership predicate fails 14 tests. The `/notes` sub-resource is 3b.)* → A1
 - **T1.4** `GET /api/v1/workspaces/{ws}/audit-events/{id}` across workspaces. → A5
 - **T1.5** `GET /api/v1/users/me/security-events` returns another user's audit rows, because the handler filters after loading rather than in the `WHERE` clause, or because a `user_id` parameter is added later "for admin convenience". *(Addressed in 2c-3: the route takes NO user identifier at all - asserted against the OpenAPI schema - and the scoping predicate is in the query. Non-vacuity: removing `actor_user_id` from the `WHERE` clause fails 8 tests.)* → A5
 - *Why sequential integer IDs make it worse:* they are guessable. UUIDs **reduce** guessability but are **not** an access control. The fix is the authorization check.
@@ -139,7 +139,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 
 ### API3:2023 — Broken Object Property Level Authorization
 - **T3.1 Mass assignment:** `PATCH /notes/{id}` with body `{"workspace_id": "...", "author_id": "..."}` moves a note into another tenant or forges authorship. → A1, A3
-- **T3.2** `PATCH /memberships/{id}` by a `member` with `{"role": "owner"}`. → A3
+- **T3.2** `PATCH /memberships/{id}` by a `member` with `{"role": "owner"}`. *(No such endpoint exists yet - 3c - and 3a's create/add schemas use `extra="forbid"`, so `role` and `workspace_id` in a body are a 422 with nothing written. Note also that the runtime role has no UPDATE grant on `workspace_memberships`, so a role change is not expressible by the application at all.)* → A3
 - **T3.4 Platform-admin escalation by mass assignment:** signup (`POST /auth/signup`) or profile update (`PATCH /users/me`) with `{"is_platform_admin": true}`. If any input schema or `model_dump()` → ORM update path accepts it, any user becomes a platform admin. → A3 (all tenants). Prevented by decision D2.
 - **T3.3 Excessive data exposure:** `GET /users/me` or the member list returns `password_hash`, internal flags, or other members' emails to people who should not see them. → A2, A6
 
@@ -151,8 +151,8 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T4.5** The limiter's own keyspace is attacker-controlled (a source address, an email in a request body), so an uncapped table makes the control that prevents resource exhaustion the cheapest way to exhaust memory. *(Addressed: the entry count is capped, expired entries are swept and the rest evicted LRU. See R4 for what eviction costs.)* → A7
 
 ### API5:2023 — Broken Function Level Authorization (BFLA)
-- **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. → A3, A5
-- **T5.2** An `admin` calls owner-only functions: `POST /workspaces/{ws}/transfer-ownership`, `DELETE /workspaces/{ws}`, or promotes someone to `owner`. → A3
+- **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. *(Partly addressed in 3a: a `member` is refused `member:add` by the matrix, asserted over HTTP for every role x action pair. The two endpoints named here do not exist yet - 3c - and the runtime role holds no UPDATE or DELETE on `workspace_memberships`, so member removal is not reachable even by a compromised process.)* → A3, A5
+- **T5.2** An `admin` calls owner-only functions: `POST /workspaces/{ws}/transfer-ownership`, `DELETE /workspaces/{ws}`, or promotes someone to `owner`. *(The promotion half is **addressed in Phase 3a**: `ASSIGNABLE_ROLES` is a second table consulted after the permission matrix, so an admin who legitimately passes the `member:add` check is still refused for `admin` and `owner`. The point worth keeping: this attack arrives through an endpoint the admin IS allowed to call, so no check on the endpoint could catch it. Transfer-of-ownership and workspace deletion do not exist yet - 3c.)* → A3
 - **T5.3** An `admin` demotes or removes the `owner`. → A3
 - **T5.4** A non-platform-admin (including a workspace `owner`) calls `/api/v1/admin/*`. Also: a workspace role check gets reused for `/admin/*` by mistake, so a workspace owner passes as a platform admin. → A3, A6
 - **T5.5** A platform admin reaches tenant notes through ordinary `/api/v1/workspaces/*` routes because the service layer short-circuits on `is_platform_admin`. → A1
@@ -922,6 +922,64 @@ anything else. At that point the roles become per-database, and the test suite k
 **Accepted as written by the owner, 2026-12-02.** The reasoning above stands: this is local
 development only, and a production deployment has one database, at which point the risk does not
 arise in this shape.
+
+### R9 - The member-add endpoint reveals whether an email address is registered (ACCEPTED, Phase 3a)
+
+**The risk.** `POST /api/v1/workspaces/{id}/members` takes an email address and answers **404**
+if no registered user has it. So a caller can use it to test whether an address has an account on
+this deployment. That is account enumeration (T2.4 / A6), the same class of leak as R1, arriving
+through a different door.
+
+**Who can exploit it, which is the part that bounds it.** Not a stranger. To reach the email
+lookup at all a caller must be **an owner or admin of the workspace named in the path**, because
+the membership check runs first and unconditionally - a non-member gets the workspace 404
+whatever address they send, and cannot distinguish a registered address from an unregistered one.
+That ordering is the control, and `test_a_non_member_cannot_probe_email_existence` asserts it.
+What remains is: a workspace owner or admin can check addresses, 20 per hour.
+
+**Why it is accepted rather than closed.** Both alternatives are worse:
+
+- *Answer 201 regardless.* The caller is told they added somebody who then never appears. A
+  workspace owner cannot distinguish "invited" from "typed the address wrong", which makes the
+  feature unusable and generates exactly the support traffic an API should not create. It also
+  does not remove the oracle so much as move it - the member list would still show whether
+  anybody arrived.
+- *Accept a user id instead of an address.* This removes the email oracle and creates a worse
+  one: ids leak through logs, links, screenshots and support tickets in a way addresses do not,
+  and a caller who had learned an id could add that account to a workspace they control without
+  knowing anything else about its owner. An address is something the inviter has to actually
+  know.
+
+**The real fix, named rather than hinted at:** send an invitation **by email** and create the
+membership when it is accepted. Then the endpoint's answer carries no information about whether
+the address exists, because it is the same either way. It needs an email channel, which this
+project does not have - so this is a gap with a known shape and no schedule, recorded in
+`docs/ROADMAP.md`.
+
+**What bounds it today.**
+1. **Authentication and authorization.** The caller must hold a valid access token and be an
+   owner or admin of that specific workspace.
+2. **A rate limit keyed on the authenticated caller**, 20 per hour by default
+   (`MEMBER_ADD_RATE_LIMIT_PER_USER`). **Per caller, not per IP**, and that choice is the
+   substance of the mitigation: an attacker changes source address for free, so an IP limit would
+   be no limit at all, while they cannot change which account a token belongs to without logging
+   in again - and registering another account has its own per-IP limit. The number is literally
+   *how many address-existence checks one account may make per hour*.
+3. **Every refusal and every unknown address is logged** (`member_add_unknown_email`, with the
+   actor and **not** the address), so an account working through a list produces a findable
+   pattern. The count per actor is the useful signal; the addresses are not ours to keep.
+
+**Why the limit is 20 and not 2.** Chosen against the legitimate activity, not against the
+attacker. Setting up a team is a handful of invitations in one sitting, and 20 leaves room for a
+busy day and for mistyped addresses. A limit tuned to the attacker would be about 2, which breaks
+the real case on the first typo - and a control users route around is not a control. The honest
+statement is that this bounds **bulk** enumeration and does nothing against somebody checking
+three specific addresses, which is the use nobody can design away.
+
+**Revisit when** an email channel exists. At that point the endpoint becomes an invitation
+endpoint and R9 closes rather than narrows.
+
+---
 
 ---
 

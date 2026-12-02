@@ -4,7 +4,278 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-02 (latest) — Owner decisions: grants move into the migrations (D10, D11)
+## 2026-12-02 (latest) — Phase 3a: workspaces, memberships, the permission matrix ✅
+
+Branch `phase-3a`, opened as a pull request and **not merged**. The first phase done on a branch,
+per decision D8's "on the switch to public" plan being adopted early.
+
+**517 tests pass** (420 before this phase's tests, 90 added for workspaces and permissions, 7 for
+the generated document). Real output at the foot of this entry.
+
+### What the phase is about
+
+This is the project's first code about **other people's data**. Everything before it was either
+`/users/me`-shaped — no identifier in the request at all — or scoped by a `WHERE` clause over the
+caller's own rows. `GET /api/v1/workspaces/{id}` is the first endpoint that takes the identifier
+of a shared object, which makes it the first real OWASP **API1** surface.
+
+### The decision that matters most: role assignment is a SECOND table
+
+An `admin` may add members. If that were the only check, an admin could add **another admin** — a
+peer they did not have to convince anybody about — or an **owner** they control, and the
+workspace is theirs. One POST.
+
+The reason this is interesting rather than routine is that **it arrives through an endpoint the
+admin is legitimately allowed to call.** Nothing is wrong with the request, the caller, the route
+or the first permission check. What is wrong is the *value of one field*, and the only thing that
+can refuse it is a second question asked after the first has already said yes:
+
+```
+authorize(role, MEMBER_ADD)        ->  may this caller add somebody?
+may_assign(role, requested_role)   ->  may this caller create one at that level?
+```
+
+So `PERMISSIONS` and `ASSIGNABLE_ROLES` are two tables, consulted in that order. The invariant
+behind the second is that **the privilege ceiling of a workspace cannot be raised from inside
+it**, and there is a test asserting that as a property over the whole table — so a widened cell
+fails twice: once as "this is not what we decided", once as "this breaks the rule the decisions
+came from". The second message is the one that explains the first.
+
+### 404 or 403, and why getting it backwards is a vulnerability
+
+A non-member gets **404**, byte-identical to a workspace that never existed. If they got 403 the
+status code would be an *existence oracle*: an attacker with any valid account could send
+workspace ids and sort the answers into "real workspace I am not in" and "no such workspace".
+UUIDs make blind guessing impractical (122 bits), which is why that is defence in depth and not
+the control — identifiers leak constantly through shared links, copied URLs in support tickets,
+referrer headers, screenshots and log aggregators. **The moment an attacker has an id, 403
+confirms it and 404 does not, and confirmation is what turns a leaked identifier into a target.**
+
+It is **structural rather than careful**: `get_membership_or_404` asks one question through an
+inner join, so at the point of refusal the function *does not know* whether the workspace exists.
+There is no branch that could leak it because there is no knowledge to leak — the difference
+between a response that happens to be identical and one that cannot differ.
+
+A *member* who lacks the privilege gets **403**, the mirror image: they already know the workspace
+exists, so 403 reveals nothing new and tells a correct client the one thing it needs — do not
+retry, this needs a different role. A 404 there would be a lie that breaks clients.
+
+**404 protects existence; 403 is correct once the caller is already known to know.**
+
+### `audit_events.workspace_id` gets no foreign key, reversing migration 0004's promise
+
+Migration 0004 left the comment "Phase 3 adds the FK". Phase 3a looked and added nothing, and the
+reason is worth more than the FK would have been: **every referential action either destroys
+evidence or breaks workspace deletion outright**, because the append-only trigger and a foreign
+key want opposite things from the same rows.
+
+| Action | What happens |
+|---|---|
+| `CASCADE` | deletes the record of what happened in a deleted workspace — and the trigger refuses `DELETE` on `audit_events`, so `DELETE FROM workspaces` would fail **forever** |
+| `RESTRICT` | a workspace becomes undeletable the instant `workspace_created` is written, i.e. always |
+| `SET NULL` | issues `UPDATE audit_events SET workspace_id = NULL`; the trigger permits exactly one shape of `UPDATE` (anonymising `actor_user_id`) and refuses this |
+
+The conflict is general, not a quirk of our trigger: **an audit row must outlive the thing it is
+about, and a foreign key exists precisely to stop a reference outliving its referent.** A
+reference that must survive its target is not a foreign key — it is a recorded value that happens
+to be an id.
+
+Widening the trigger to permit `workspace_id -> NULL` was considered and rejected: that specific
+mutation is the one an attacker would want, because detaching events from their workspace hides
+*which tenant* an action happened in while leaving the table looking complete. A control with one
+documented exception is a control with one documented way through it.
+
+The cost is named: nothing in the database stops a garbage value. What bounds it is that
+`record_event` is the only writer, always called with an id resolved or created in the same
+transaction, plus a test asserting every row resolves — honestly vacuous for a workspace since
+deleted, which is the case the design exists to preserve.
+
+### The failure worth the most: a route-inventory test that passed vacuously
+
+The DoD asked for a test over all registered routes asserting each requires authentication. The
+first version walked `app.routes` for `fastapi.routing.APIRoute` instances.
+
+**On FastAPI 0.165 it found none.** `include_router` is now lazy: it installs an
+`_IncludedRouter` placeholder and the real routes live behind private attributes
+(`effective_route_contexts`) resolved on demand. So the test enumerated an empty list, found no
+unprotected routes, and passed — **a route-inventory test that inventoried nothing**, which is
+worse than no test, because it reports a control that is not there.
+
+It was caught only by accident: a *second* test asserted the public allowlist had no stale
+entries, and that one failed with all five entries reported "missing" while the inventory test
+was green. Reading the two failures together is what exposed it.
+
+```
+$ .venv\Scripts\python.exe -m pytest tests/integration/test_workspaces.py -q
+FAILED ...::test_the_public_route_allowlist_has_no_stale_entries
+E   AssertionError: PUBLIC_ROUTES names routes that do not exist:
+    [('GET', '/api/v1/health'), ('GET', '/api/v1/health/ready'),
+     ('POST', '/api/v1/auth/login'), ('POST', '/api/v1/auth/refresh'),
+     ('POST', '/api/v1/auth/register')]
+```
+
+Three changes came out of it, and they generalise beyond this test:
+
+1. **Enumerate from a published interface, not a framework internal.** `app.openapi()` is
+   documented and stable, and it is conceptually the right source: it is the list of operations
+   this API *claims to offer*, which is what OWASP API9 is about.
+2. **Assert behaviour, not declaration.** Each operation is now called with no credential and must
+   answer 401. Strictly stronger than inspecting a dependency tree — a declared dependency that
+   returned `None` instead of raising would satisfy a declaration check and leave the endpoint
+   open — and it survives a framework change, which the declarative version did not.
+3. **An enumeration must not be able to come back empty quietly.**
+   `test_the_route_inventory_is_not_empty` is its own test, because "the inventory is empty" and
+   "a route is unprotected" are different findings and conflating them is what hid this one.
+
+Plus three supporting tests, each closing a hole the main one does not: the allowlist's entries
+must be genuinely reachable without a credential (otherwise an allowlist whose entries are all
+broken looks exactly like one that works), no entry may be stale, and no route may use
+`include_in_schema=False` — which would make it live and invisible to an OpenAPI-based inventory,
+the API9 failure in miniature.
+
+Verified non-vacuous by adding an unprotected route:
+
+```
+E   AssertionError: these operations answered something other than 401 without a credential,
+    and are not in PUBLIC_OPERATIONS with a reason:
+    ['GET /api/v1/workspaces/leaky/probe -> 200']
+```
+
+### Non-vacuity, four probes
+
+Each weakened, run, restored. The counts are the evidence that the tests are load-bearing:
+
+| Weakening | Result |
+|---|---|
+| An unprotected route added to the workspaces router | **1 failed** (the inventory test, naming it) |
+| The membership predicate removed from `get_membership_or_404`'s `WHERE` clause | **14 failed** — all three cross-tenant roles, the byte-identity 404 test, the email-probe ordering test, the no-side-effect test |
+| `ASSIGNABLE_ROLES[admin]` widened to every role | **7 failed** — both escalation cases, the escalation log assertion, the two unit cells and the "nobody may grant a role above their own" property |
+| An `Action` added with no entry in `PERMISSIONS` | **9 failed**, in *both* directions: the unit completeness test and the integration `test_every_action_has_an_http_probe` |
+
+That last pair is the one worth keeping. Closing only one direction would let a matrix cell exist
+with no endpoint behind it, or an endpoint exist with no policy — and both pass every behavioural
+test.
+
+### Four more things found by running rather than reading
+
+- **Assigning `event.workspace_id` after `record_event`** leaves the row INSERTed without it and
+  makes SQLAlchemy issue an `UPDATE` on the next flush — which `audit_events` refuses, because the
+  append-only trigger permits exactly one shape of `UPDATE` and this is not it. `record_event`
+  takes `workspace_id` as a parameter now; the signature is the only correct place for it.
+- **`Workspace.id` is `None` immediately after construction.** `default=uuid.uuid4` is a
+  *Python-side column default*, evaluated at INSERT. Building the workspace and its owner
+  membership and then flushing once gave `workspace_id = NULL` and a `NotNullViolation`. A flush
+  between them fixes it and is still one transaction — a flush is not a commit.
+- **Alembic applies the metadata naming convention to `drop_constraint`**, so passing the rendered
+  name produced `ck_audit_events_ck_audit_events_event_type_allowed`.
+- **`../../etc/passwd` as a workspace id answers 404, not 422** — the client and the ASGI router
+  normalise the path before matching, so the request never reaches the UUID validator. And
+  `{id}/..` normalises to the *list* endpoint and correctly answers 200. That second case is kept
+  as its own test, because the interesting question is not the status but whether a request
+  arriving somewhere other than where it was aimed is still scoped. It is, for a reason unrelated
+  to path handling: the list endpoint takes no identifier at all.
+
+### The document cannot drift from the matrix
+
+`docs/SECURITY_ARCHITECTURE.md` §2 is **generated** from `app/core/permissions.py`, and
+`tests/unit/test_security_architecture_doc.py` parses the tables back out of the Markdown and
+asserts cell-by-cell equality *and* byte identity. A security document that drifts is worse than
+no document, because people act on it: a reviewer answers "can an admin grant admin?" from the
+table, and a stale table answers confidently wrong.
+
+Byte identity matters as well as cell equality: a hand-edited but *equivalent* table would make
+the next `--write` produce a diff in which formatting churn hides the policy change.
+
+`--write` is deliberately **not** part of the test suite. A suite that silently rewrote a
+checked-in security document would turn a drift failure into an invisible commit.
+
+### R9, and why the rate limit is keyed on the caller
+
+`POST /workspaces/{id}/members` takes an email address and answers 404 if nobody is registered
+with it, so an owner or admin can test whether an address has an account here. Accepted as **R9**.
+
+The new limiter dimension is the substance of the mitigation: **per authenticated caller, not per
+IP.** An attacker changes source address for free, so an IP limit would be no limit at all; they
+cannot change which account a token belongs to without logging in again, and registering another
+account has its own per-IP limit. 20/hour is literally *how many address-existence checks one
+account may make per hour* — chosen against the legitimate activity, because tuning it to the
+attacker means about 2, which breaks the real case on the first typo, and a control users route
+around is not a control.
+
+The endpoint also has **two different 404 bodies** — "no such workspace" and "no such user" —
+which looks like an oracle and is not, because reaching the second requires having passed the
+membership check. **The ordering is the control, not the wording**, and a test asserts the
+property the distinct bodies rest on: a non-member gets the workspace 404 whatever address they
+send.
+
+### Real output
+
+```
+$ .venv\Scripts\ruff.exe check .
+All checks passed!
+
+$ .venv\Scripts\alembic.exe upgrade head
+INFO  [alembic.runtime.migration] Running upgrade 0008 -> 0009, workspaces and memberships:
+      the tenant boundary, plus its two audit event types
+
+$ .venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+$ .venv\Scripts\alembic.exe -x db=test check
+No new upgrade operations detected.
+
+$ .venv\Scripts\python.exe -m pytest -q
+517 passed in 125.85s (0:02:05)
+```
+
+The grant backstop from D10 fired on its first real migration, which is the behaviour it was
+built for:
+
+```
+FAILED tests/integration/test_database_privileges.py::test_every_table_in_the_schema_is_accounted_for
+FAILED tests/integration/test_database_privileges.py::test_the_runtime_role_holds_exactly_the_expected_grants
+E         'workspaces'
+```
+
+Both named the new tables, in development, at the moment the migration landed — rather than as a
+`permission denied for table workspaces` after deployment.
+
+### Least privilege on the new tables, and what it buys
+
+Migration 0009 grants `apiguard_app` **`SELECT, INSERT` only** on both tables — no `UPDATE`, no
+`DELETE`. Derived from what the code does, and in 3a the code changes no roles and removes no
+members, because those endpoints are 3c.
+
+The consequence is worth stating plainly: **a fully compromised application process cannot promote
+anybody, evict anybody or delete a tenant**, because the credential it holds is not permitted to.
+When 3c lands, widening those grants is a reviewed line in a migration and a visible diff in
+`test_database_privileges.py`.
+
+### What is NOT done, recorded rather than implied
+
+- **Owner invariants are not enforced.** An owner may grant `owner`; nothing enforces "exactly one
+  owner"; there is no transfer endpoint. 3c. There is a test asserting the document keeps saying
+  so.
+- **The `auth_time` freshness gate is not wired in.** The phase DoD requires the first
+  *destructive* action to reuse the 2c-4 gate. Adding a member is additive, so 3a has nothing to
+  hang it on. **3c must reuse `require_fresh_authentication` rather than build a second
+  mechanism** — two definitions of "recently authenticated" would be free to drift, and the one
+  nobody is thinking about is the one that stamps a new `auth_time` on rotation.
+- **Audit coverage is not yet an inventory test.** 3a's two state-changing routes are both
+  audited, by hand-written tests. The enumerate-every-route version lands with 3b, where the route
+  count makes it pay.
+- **Membership concurrency is reasoned, not demonstrated.**
+- **`docs/ENDPOINTS.md` does not exist**; the role matrix the phase DoD points at now lives in
+  `docs/SECURITY_ARCHITECTURE.md` §2, generated and tested, which is better than a second
+  hand-written document. The DoD line is stale rather than unmet.
+
+### Next
+
+**Phase 3b — notes + BOLA.** Not started. The `two_tenants` fixture was built in the shape it is
+so 3b inherits the tenants rather than inventing a second idea of them.
+
+---
+
+## 2026-12-02 — Owner decisions: grants move into the migrations (D10, D11)
 
 Four owner decisions answered the open questions from the Phase 2e report. Two of them change
 how every later phase works, so they landed before any Phase 3 code.

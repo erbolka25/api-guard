@@ -619,11 +619,20 @@ claimed. The script's `REVOKE ALL`-and-re-assert *repair* property is gone and i
 *detection* (`test_the_runtime_role_holds_exactly_the_expected_grants`, asserted as equality);
 that trade is recorded in full in the migration's docstring.
 
-## Phase 3 — Authorization ⚪
+## Phase 3 — Authorization 🟡 (3a done; 3b, 3c open)
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
 
-**DoD:**
+**Split into three sub-phases** (owner's scoping, 2026-12-02), because "authorization" as one
+phase is the bucket in which the eleventh endpoint goes unchecked:
+
+- **3a — workspaces, memberships, the permission matrix.** ✅ Done (2026-12-02). The tenant
+  boundary itself.
+- **3b — notes + BOLA.** ⚪ Object-level authorization *inside* a tenant.
+- **3c — member removal, role changes, ownership transfer, workspace deletion.** ⚪ The
+  destructive actions, and the first use of the 2c-4 freshness gate outside security-events.
+
+**Phase-wide DoD (the original list, still the target for 3b/3c):**
 - Cross-tenant matrix test: every note/workspace endpoint × method returns 404 for non-members, and the DB is unchanged
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
 - Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
@@ -646,6 +655,97 @@ that trade is recorded in full in the migration's docstring.
   drift, and the one nobody is thinking about is the one that stamps a new `auth_time` on
   rotation — the silent failure 2c-4 is built to prevent. The window may differ per action (the
   setting is a number, not a mechanism); the source of truth may not.
+
+### Phase 3a — Workspaces, memberships, permission matrix ✅ Done (2026-12-02)
+
+**Deliverable:** `Workspace` + `WorkspaceMembership` models and migration `0009`,
+`app/core/permissions.py` (the matrix and the role-assignment rules),
+`app/services/authorization_service.py` (the 404/403 gate),
+`app/services/workspace_service.py`, `app/schemas/workspace.py`,
+`app/api/v1/workspaces.py` (4 endpoints), two new audit event types,
+`docs/SECURITY_ARCHITECTURE.md` generated from the code, and a per-caller rate-limit dimension.
+
+**No notes** (3b) and **no removal or role changes** (3c), by the owner's scoping.
+
+**DoD:**
+- [x] **Models + migration**, with the grants in the migration (D10). `workspaces` (id, name,
+      created_at) and `workspace_memberships` (UNIQUE(user_id, workspace_id), `CHECK` on role,
+      three justified indexes). Every index is justified by a query, including the one on
+      `workspace_id` that exists for the FK cascade — PostgreSQL does not index a referencing
+      column.
+- [x] **`audit_events.workspace_id`: FK or no FK, decided and explained.** **No FK,
+      permanently**, reversing migration 0004's note. All three referential actions fail:
+      `CASCADE` destroys evidence *and* is refused by the append-only trigger, so workspace
+      deletion would break forever; `RESTRICT` makes a workspace undeletable from the instant
+      `workspace_created` is written; `SET NULL` issues an `UPDATE` the trigger also refuses.
+      The general conflict: an audit row must outlive its subject, and a foreign key exists to
+      prevent exactly that. Bounded by a test instead.
+- [x] **Permission matrix as code**, with an `Action` enum, one table, one
+      `authorize(role, action)` pure function, and **no role checks in any route** (asserted by
+      reading the route modules' source).
+- [x] **Role-assignment rules as a second table.** owner → any; admin → `member` only; member →
+      nothing. The separation is the control: an admin is *legitimately allowed to call* the
+      member-add endpoint, so the escalation cannot be caught by any check on the endpoint.
+- [x] **The matrix is in `docs/SECURITY_ARCHITECTURE.md`, generated from the code** and checked
+      back against it cell-by-cell *and* byte-for-byte.
+- [x] **Service-layer authorization**: `get_membership_or_404` — a non-member gets a 404
+      byte-identical to a nonexistent workspace, structurally (an inner join, so the function
+      cannot know which case it is refusing). The 404-vs-403 reasoning is written out.
+- [x] **Four endpoints**: create (creator → owner, one transaction, `extra="forbid"`), list
+      (keyset-paginated, caller's own only), read one (members only), add member (assignment
+      rules enforced, duplicate → 409).
+- [x] **Audit events** `workspace_created` and `member_added`, with `workspace_id`, in the same
+      transaction as the action. The invited address is not stored; the granted role is.
+- [x] **R9 recorded and rate-limited per caller** (not per IP — an attacker changes address for
+      free and cannot change which account a token belongs to).
+- [x] **Reusable `two_tenants` fixture** for 3b, built entirely through the real endpoints.
+- [x] **Exhaustive role × action matrix test**, generated from the enums, with the expectation
+      written independently of the matrix so the test can disagree with the code.
+- [x] **Route-inventory test** over every published operation, with an explicit allowlist.
+- [x] **Mass-assignment tests**: 6 cases → 422 **and** no row created.
+- [x] **Non-vacuity demonstrated**, four probes, each weakened/run/restored: an unprotected route
+      (1 failure), the membership predicate removed (**14**), admin allowed to grant admin
+      (**7**), an undeclared `Action` (**9**).
+- [x] `ruff`, full `pytest` (**517 passed**), `alembic check` on both databases.
+
+**Found by running it rather than reading it, and recorded because each was a real trap:**
+- [x] **The first route-inventory test passed vacuously.** FastAPI 0.165 made `include_router`
+      lazy, so `app.routes` holds a `_IncludedRouter` placeholder and **no** `APIRoute` objects.
+      The test enumerated nothing and reported a control that was not there. Rebuilt on
+      `app.openapi()` (published, not internal), made behavioural (each operation must actually
+      answer 401), and given an explicit non-empty guard as its own test.
+- [x] Assigning `event.workspace_id` after `record_event` makes SQLAlchemy issue an `UPDATE`,
+      which the append-only trigger refuses. `record_event` takes the parameter now.
+- [x] `Workspace.id` is `None` immediately after construction (a Python-side column default is
+      evaluated at INSERT), so the owner membership needs a flush between.
+- [x] Alembic applies the metadata naming convention to `drop_constraint` too.
+- [x] `../../etc/passwd` as a workspace id is **404, not 422** — the path is normalised before
+      the UUID validator is reached. And `{id}/..` normalises to the *list* endpoint and
+      correctly answers 200.
+
+**Not done, and recorded rather than left implicit:**
+- [ ] **Owner invariants are not enforced.** An owner may grant `owner`; nothing enforces
+      "exactly one owner"; there is no transfer endpoint. **3c.** Declared in
+      `docs/SECURITY_ARCHITECTURE.md` §7, with a test asserting it stays declared.
+- [ ] **The `auth_time` freshness gate is not wired in.** The phase-wide DoD requires the first
+      *destructive* action to reuse the 2c-4 gate; adding a member is additive, so 3a has nothing
+      to hang it on. **3c must reuse `require_fresh_authentication`, not build a second
+      mechanism.**
+- [ ] **Audit coverage is not yet an inventory test.** The phase-wide DoD asks for a test that
+      enumerates every state-changing route and requires it to be audited or explicitly exempt.
+      3a's two state-changing routes are both audited, by hand-written tests. The *inventory*
+      lands with 3b, where the route count makes it pay.
+- [ ] **No per-user cap on workspace creation.** Rate-limited only. An API4 concern, not an
+      authorization one.
+- [ ] **Membership concurrency is reasoned, not demonstrated.** Two simultaneous adds race on the
+      unique index; the argument is the one `test_register_concurrency.py` demonstrates for
+      `users`.
+- [ ] **An email invitation flow**, which is what would actually close R9 rather than bound it.
+      Needs an email channel this project does not have.
+- [ ] **`docs/ENDPOINTS.md` does not exist.** The phase-wide DoD above refers to it for the role
+      matrix; that matrix now lives in `docs/SECURITY_ARCHITECTURE.md` §2, generated from the
+      code and checked by a test, which is strictly better than a second hand-written document.
+      The DoD line is stale rather than unmet.
 
 ## Phase 4 — Security controls ⚪
 

@@ -104,6 +104,11 @@ project** for a CS student: explain the security reasoning behind decisions, not
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit only, no Docker
 .venv\Scripts\python.exe -m pytest -v                     # everything (needs Docker up)
 .venv\Scripts\ruff.exe check .
+# The permission matrix (Phase 3a) is the source for docs/SECURITY_ARCHITECTURE.md section 2.
+# tests/unit/test_security_architecture_doc.py parses the document and asserts it matches the
+# code cell-by-cell AND byte-for-byte, so editing the matrix without regenerating is a red test.
+.venv\Scripts\python.exe -m app.scripts.render_permissions --write
+
 .venv\Scripts\alembic.exe upgrade head                    # dev DB, as apiguard_owner
 .venv\Scripts\alembic.exe -x db=test upgrade head         # test DB, as apiguard_owner
 docker compose up -d; docker compose ps
