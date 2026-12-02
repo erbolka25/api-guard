@@ -87,16 +87,25 @@ class AuditEventType:
     LOGIN_FAILED = "login_failed"
     LOGOUT = "logout"
     REFRESH_REUSE_DETECTED = "refresh_reuse_detected"
+    # Phase 3a. Both carry a workspace_id, which is what makes them the first events that are
+    # about a tenant rather than about an account.
+    WORKSPACE_CREATED = "workspace_created"
+    MEMBER_ADDED = "member_added"
 
 
 #: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
-#: this tuple and the constraint in ``alembic/versions/0004_audit_events.py`` lines up.
+#: this tuple and the constraint lines up - ``0004_audit_events.py`` for the first five, and
+#: ``0009_workspaces_and_memberships.py``, which drops and re-adds the constraint, for all
+#: seven. The constraint is re-created rather than widened because PostgreSQL has no
+#: ``ALTER ... CHECK``; that is the cost of a CHECK over an ENUM, and it is the cheaper cost.
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.USER_REGISTERED,
     AuditEventType.LOGIN_SUCCEEDED,
     AuditEventType.LOGIN_FAILED,
     AuditEventType.LOGOUT,
     AuditEventType.REFRESH_REUSE_DETECTED,
+    AuditEventType.WORKSPACE_CREATED,
+    AuditEventType.MEMBER_ADDED,
 )
 
 EVENT_TYPE_MAX_LENGTH = 50
@@ -154,13 +163,47 @@ class AuditEvent(Base):
         nullable=True,
     )
 
-    # Nullable and deliberately WITHOUT a foreign key: the ``workspaces`` table does not exist
-    # until Phase 3. A column with no constraint is a known, temporary weakness - nothing stops
-    # a garbage value - and the alternative was to leave the column out and add it in a later
-    # migration. It is here now because an audit row written in Phase 2 for an action that
-    # Phase 3 will scope to a workspace should not have to be backfilled, and because adding a
-    # nullable column later is easy while *re-attributing* history is not. Phase 3 adds the
-    # FK.
+    # Nullable and deliberately WITHOUT a foreign key - PERMANENTLY.
+    #
+    # Phase 2 left this comment saying "Phase 3 adds the FK". **Phase 3a looked and did not**,
+    # and the reason is worth more than the FK would have been: the constraint is not merely
+    # unnecessary here, it is *impossible* to add in any form that leaves the system working.
+    # There are three referential actions and every one of them fails:
+    #
+    #   ON DELETE CASCADE  - deleting a workspace would delete the record of what happened in
+    #                        it, which makes workspace deletion an evidence-destruction tool.
+    #                        It does not even get that far: the append-only trigger from
+    #                        migration 0005 refuses DELETE on this table unconditionally, so the
+    #                        cascade would be REFUSED and `DELETE FROM workspaces` would fail
+    #                        permanently. Wrong in intent and broken in mechanism.
+    #   ON DELETE RESTRICT - a workspace could never be deleted once anything had happened in
+    #                        it, which is immediately, because `workspace_created` is itself an
+    #                        audit event. The owner-only "delete this workspace" action would be
+    #                        unimplementable by construction.
+    #   ON DELETE SET NULL - the action issues `UPDATE audit_events SET workspace_id = NULL`,
+    #                        and the trigger refuses that too: the one UPDATE it permits
+    #                        requires `NEW.workspace_id IS NOT DISTINCT FROM OLD.workspace_id`
+    #                        (it exists to anonymise `actor_user_id`, nothing else). Deleting a
+    #                        workspace would fail.
+    #
+    # The conflict underneath all three is real and not a quirk of our trigger: **an audit row
+    # must outlive the thing it is about, and a foreign key exists to prevent exactly that.**
+    # A reference that must survive its referent is not a foreign key; it is a recorded value
+    # that happened to be an id. So the column stays a plain UUID.
+    #
+    # Widening the trigger to permit `workspace_id -> NULL` was considered and rejected. The
+    # trigger is narrow on purpose, and that particular mutation is the one an attacker would
+    # want: detaching events from their workspace hides *which tenant* something happened in
+    # while leaving the table looking complete.
+    #
+    # THE COST, stated because it is a real one: nothing in the database stops a garbage value
+    # in this column, and nothing cleans it up. What bounds it is that `record_event` is the
+    # only writer, it is called from the service layer with a workspace id that was just
+    # resolved or just created in the same transaction, and
+    # `test_every_audit_workspace_id_refers_to_a_real_workspace` asserts that every row's
+    # workspace_id resolves - so a service that invented one is a red test rather than a
+    # mystery row. That test necessarily passes vacuously for a workspace that has since been
+    # deleted, which is the point: those rows are the ones the design is protecting.
     workspace_id: Mapped[uuid.UUID | None] = mapped_column(PgUUID(as_uuid=True), nullable=True)
 
     event_type: Mapped[str] = mapped_column(String(EVENT_TYPE_MAX_LENGTH), nullable=False)

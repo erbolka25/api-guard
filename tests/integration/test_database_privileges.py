@@ -81,8 +81,21 @@ EXPECTED_GRANTS: dict[str, set[str]] = {
     "refresh_tokens": {"SELECT", "INSERT", "UPDATE", "DELETE"},
     # No UPDATE: a deny-list row is written once and never changed.
     "revoked_access_tokens": {"SELECT", "INSERT", "DELETE"},
-    # The row this phase exists for.
+    # The row Phase 2e existed for.
     "audit_events": {"SELECT", "INSERT"},
+    # Phase 3a, granted by migration 0009. SELECT serves the read and list endpoints; INSERT
+    # creates a workspace and adds a member.
+    #
+    # NO UPDATE and NO DELETE on either, and that is the privilege model doing real work rather
+    # than mirroring the schema. Renaming a workspace, changing a member's role, removing a
+    # member and deleting a workspace are all Phase 3c endpoints that do not exist yet - so
+    # until they do, a compromised application process **cannot promote anybody, evict anybody
+    # or delete a tenant**, because the credential it holds is not permitted to. When 3c lands,
+    # widening these two lines is a reviewed change in a migration and a visible diff here,
+    # which is the point of deriving grants from what the code actually does rather than from
+    # what the table could support.
+    "workspaces": {"SELECT", "INSERT"},
+    "workspace_memberships": {"SELECT", "INSERT"},
 }
 
 # Tables that must grant the runtime role NOTHING AT ALL. alembic_version is read only by
