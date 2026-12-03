@@ -267,8 +267,26 @@ Written down because a security document that lists only what works is a marketi
   process.
 - **Workspace rename and deletion.** No endpoints. Deletion is the action whose grant should be
   the most deliberately reviewed when it arrives, because of the audit-trail interaction in §8.
-- **Note-level authorization (BOLA on objects inside a tenant).** **Phase 3b.** Phase 3a secures
-  the tenant boundary; 3b secures the objects inside it.
+- **Note-level authorization** is **done** (Phase 3b, §2.3) — kept in this list as a pointer
+  rather than deleted, because "where did note authorization go?" is a question somebody will ask
+  of this section. What it did *not* close is below.
+- **Note-level authorization has no per-note sharing.** A note is private or workspace-wide;
+  there is no "share with these three people". That is a third access model beside membership and
+  visibility, and three models that can each grant access is how a system becomes unable to
+  answer "who can see this?". If it is ever wanted it should **replace** `visibility`, not join
+  it.
+- **No permission flags on a note response** (`can_edit`, `can_delete`). A client must infer its
+  rights from §2.3 or discover them from a 403. Deliberate: a per-row rendering of the policy
+  would be a second implementation of it, free to disagree with `NOTE_PERMISSIONS` the day
+  somebody computes it with one conjunct missing. A later phase could add it **generated from the
+  same table**.
+- **Note revisions are not kept.** An edit overwrites, and only `notes.updated_at` records that
+  it happened. Ordinary edits are deliberately not audited (volume; see §8), so there is no trail
+  of *what* a note used to say — only of visibility changes and deletions. A note that was
+  defamatory and then edited cannot be reconstructed from this system.
+- **A workspace-visible note cannot be corrected by anybody but its author**, even by the owner,
+  even for a typo (§2.3). The moderation path is deletion. Accepted, and the reasoning is that an
+  editable-by-admin note makes attribution unreliable.
 - **Freshness (`auth_time`) on destructive actions.** The roadmap requires the first destructive
   action to reuse the 2c-4 step-up gate. Phase 3a has no destructive action — adding a member is
   additive — so the gate is not wired in here. It lands with 3c, reusing
@@ -331,6 +349,44 @@ which is exactly the case the design exists to preserve.
 
 Workspace events are **not** on `GET /users/me/security-events`. That page is about authentication
 to *your account*; membership changes belong on a workspace audit log, which is a later phase.
+
+### 8.2 The note events (Phase 3b), and the two that are deliberately absent
+
+Four note operations exist and **two** write audit rows. The split is volume against security
+value — the same test `token_refreshed` failed in 2c-3, applied to a resource whose entire purpose
+is that users write to it constantly.
+
+| Operation | Audited? | Why |
+|---|---|---|
+| `DELETE /notes/{id}` | **yes** — `note_deleted` | destructive, irreversible, and the only operation in the API where a user acts on **somebody else's object** |
+| `PATCH` changing `visibility` | **yes** — `note_visibility_changed` | changes **who can see the content**; rare, and a disclosure event |
+| `PATCH` changing title/content | no | the highest-volume operation there is; an author-only edit changes who can see nothing, and `notes.updated_at` records that it happened |
+| `POST /notes` | no | the note row **is** the record — `created_at`, `owner_user_id` and `workspace_id` are all on it, more durably than a copy would be |
+
+`note_deleted` carries three fields and each is load-bearing:
+
+- **`author_user_id`** — somebody other than the actor when a moderator deletes. "Whose note did
+  this admin delete?" is the first question an investigation asks, and `actor_user_id` answers the
+  opposite one.
+- **`by_moderator`** — derived (`not is_author`) and stored anyway, because a stored flag is
+  queryable in one predicate while an inference has to be re-derived, and re-derived wrongly.
+- **`visibility` at the moment of deletion** — the field that makes the decision *checkable*. The
+  policy permits a moderator delete only for a workspace-visible note (§2.3) and the note is gone
+  afterwards, so without this a `by_moderator=True` row would be indistinguishable from the one
+  case the policy forbids.
+
+**The title and content are not recorded, in either event.** They are the user's own text, a
+deletion is very likely a request to be rid of them, and this table has no deletion path at all
+(**R6**) — so copying content into it would turn "delete my note" into "move my note somewhere it
+can never be deleted".
+
+**A refused note operation writes no audit row**, for the reason §8.1 gives about refused adds:
+any member of a workspace could otherwise grow an append-only table at will.
+
+**The honest limitation of the audit-coverage inventory.** `PATCH /notes/{id}` is one route with
+two audit behaviours, so `test_every_state_changing_route_is_audited_or_explicitly_exempt` asserts
+that the route **has** an audited path, not that every call to it writes one. The other half is a
+separate, deliberate test (`test_a_title_only_edit_writes_no_audit_event`) rather than an omission.
 
 ---
 
