@@ -61,6 +61,8 @@ short-circuit is threat **T5.5**, and the way not to have it is not to write it.
 |---|:---:|:---:|:---:|
 | `workspace:read` | ✅ | ✅ | ✅ |
 | `member:add` | ✅ | ✅ | ❌ |
+| `note:create` | ✅ | ✅ | ✅ |
+| `note:list` | ✅ | ✅ | ✅ |
 
 ### 2.2 Role assignment: who may grant which role
 
@@ -79,11 +81,65 @@ no membership can. Creation is gated by authentication alone (and bounded by rat
 is not an authorization question). Inventing a role for a caller who has none is the kind of
 fiction that later answers a real question wrongly.
 
-**The matrix is small because Phase 3a is small.** Notes are 3b; member removal, role changes,
-ownership transfer and workspace deletion are 3c. Actions are **not** pre-declared for endpoints
-that do not exist, because an action with no call site has a policy nobody can verify against
-behaviour — and `tests/integration/test_workspaces.py::test_every_action_has_an_http_probe`
-fails if one is added.
+**The matrix grows one phase at a time.** `note:create` and `note:list` arrived with Phase 3b;
+member removal, role changes, ownership transfer and workspace deletion are 3c. Actions are
+**not** pre-declared for endpoints that do not exist, because an action with no call site has a
+policy nobody can verify against behaviour — and
+`tests/integration/test_workspaces.py::test_every_action_has_an_http_probe` fails if one is added.
+That control did its job when 3b landed: adding two actions produced sixteen failing tests naming
+the missing expectations, probes and document rows, before any note endpoint was tested at all.
+
+### 2.3 Notes: the object-level policy (Phase 3b)
+
+§2.1 answers *"may a caller holding this role do this kind of thing in this workspace?"*. That
+question is **not sufficient for a note**, and the gap between the two is exactly where OWASP
+**API1 (Broken Object Level Authorization)** lives.
+
+A role matrix can say "members may read notes". It cannot say "…except the private ones that are
+not theirs", because the answer depends on the **object** — who wrote it and how it is marked. So
+notes have a second policy, keyed on `(action, visibility)` and resolved against the caller's
+*relationship* to that one row: author, or a role in its workspace.
+
+Read as *"a caller with this relationship to a note of this visibility may perform this action"*.
+The `author` column means **by virtue of authorship alone** (it is computed with the weakest
+role), and every role column means **a non-author** holding that role.
+
+<!-- BEGIN GENERATED: note-permissions -->
+| Action | Visibility | `author` | workspace `owner` | workspace `admin` | workspace `member` |
+|---|---|:---:|:---:|:---:|:---:|
+| `note:read` | `private` | ✅ | ❌ | ❌ | ❌ |
+| `note:read` | `workspace` | ✅ | ✅ | ✅ | ✅ |
+| `note:edit` | `private` | ✅ | ❌ | ❌ | ❌ |
+| `note:edit` | `workspace` | ✅ | ❌ | ❌ | ❌ |
+| `note:delete` | `private` | ✅ | ❌ | ❌ | ❌ |
+| `note:delete` | `workspace` | ✅ | ✅ | ✅ | ❌ |
+<!-- END GENERATED: note-permissions -->
+
+Three things in that table are decisions worth defending, and all three are argued in full in
+`app/core/permissions.py`:
+
+1. **A private note is readable by its author and by nobody else** — not by the workspace's owner,
+   not by its admins. A privacy control with an administrative exception is not a privacy control;
+   roles are grantable (§2.2: an owner may grant `owner`), so "owners may read private notes"
+   makes *becoming an owner* the way to read them; and the explicit, audited alternative is to set
+   `visibility=workspace`. **The cost:** an owner cannot moderate, review or even *discover*
+   content they are nominally responsible for while it is private. An organisation with a legal
+   duty to inspect everything in its workspaces cannot meet it with this design, and the answer
+   for such a deployment is a declared, audited access path — not a back door in this table.
+2. **Editing is author-only at both visibilities.** An admin who could edit a colleague's note
+   could alter what that person is recorded as having written, under their name. That is
+   attribution forgery, not moderation — and the moderation need is served by deletion, which
+   removes content without rewriting authorship. A workspace-visible note therefore cannot be
+   corrected by anybody but its author, even for a typo. Accepted.
+3. **Deletion is the one place somebody acts on another user's object**, and only for
+   workspace-visible notes. A note shared into a workspace is that workspace's business; a private
+   note never was. Every moderator deletion is audited with the author's id, a `by_moderator`
+   flag, and **the note's visibility at the moment of deletion** — which is what lets the trail
+   show the rule was honoured after the row is gone.
+
+**`note:create` is in §2.1 and not here**, which is the mirror image of workspace creation's
+absence: at the moment a note is created there is no object to be in a relationship with, so the
+only question available is the *(role, action)* one.
 
 ---
 
