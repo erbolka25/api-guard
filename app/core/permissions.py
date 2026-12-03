@@ -122,6 +122,29 @@ class Action(StrEnum):
     #: see :data:`ASSIGNABLE_ROLES`, and the note below on why the two are not one table.
     MEMBER_ADD = "member:add"
 
+    #: Create a note in a workspace: ``POST /api/v1/notes``.
+    #:
+    #: Phase 3b. Workspace-level and not object-level, which is the distinction this enum and
+    #: :class:`NoteAction` divide between: at the moment of creation there is **no object yet**,
+    #: so there is no author, no visibility and no owner to compare the caller against. The only
+    #: question available is "may a caller holding this role write a note in this workspace?",
+    #: which is exactly a *(role, action)* pair and belongs here.
+    NOTE_CREATE = "note:create"
+
+    #: List a workspace's notes: ``GET /api/v1/notes?workspace_id=...``.
+    #:
+    #: Also workspace-level, for a reason worth stating because it looks like it should be
+    #: object-level: a *list* has no object id in the request. The caller names a workspace, and
+    #: **which notes come back is decided per row by** :data:`NOTE_PERMISSIONS` **inside the
+    #: query**, not by this cell. So this action answers only "may this role ask the question at
+    #: all?" and the object-level policy answers "and which rows may they see?".
+    #:
+    #: All three roles may, like :attr:`WORKSPACE_READ` - and it is declared anyway rather than
+    #: being left to membership alone, so that "who may list notes?" is answerable from the
+    #: matrix instead of by reading a route. A row that currently says yes to everybody is still
+    #: a decision somebody made; an undeclared gate is not.
+    NOTE_LIST = "note:list"
+
 
 #: **The matrix.** action -> the roles permitted to perform it.
 #:
@@ -146,6 +169,17 @@ PERMISSIONS: dict[Action, frozenset[Role]] = {
     # action. It is handled by ASSIGNABLE_ROLES below, which is a different question with a
     # different answer.
     Action.MEMBER_ADD: frozenset({Role.OWNER, Role.ADMIN}),
+    # Writing a note. All three roles: a `member` who could not write anything would be a
+    # spectator, and "member" in this product means somebody who participates. The interesting
+    # authorization questions about a note are all about the note *once it exists* - who may read
+    # it, change it, delete it - and those are in NOTE_PERMISSIONS, keyed by the note's
+    # visibility and the caller's relationship to it, not by role alone.
+    Action.NOTE_CREATE: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
+    # Asking for a workspace's notes. All three roles, and the per-row filtering is the control -
+    # see NOTE_PERMISSIONS and `note_service.visible_notes_statement`. A caller who may ask the
+    # question still receives only the rows the object-level policy admits, so an all-yes row
+    # here is not a wide gate; it is a gate in front of a narrower one.
+    Action.NOTE_LIST: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
 }
 
 
@@ -240,3 +274,247 @@ def may_assign(actor_role: Role, target_role: Role) -> bool:
             f"role {actor_role!r} has no entry in ASSIGNABLE_ROLES; every Role must declare one"
         )
     return target_role in assignable
+
+
+# ===========================================================================================
+# Object-level policy: notes (Phase 3b, OWASP API1 / BOLA)
+# ===========================================================================================
+#
+# Everything above answers *"may a caller holding this role do this kind of thing in this
+# workspace?"*. That question is not enough for a note, and the gap between the two is precisely
+# where **API1 (Broken Object Level Authorization)** lives.
+#
+# A workspace-level matrix can only say "members may read notes". It cannot say "...except the
+# private ones that are not theirs", because the answer depends on the **object**: who wrote it
+# and how it is marked. So the policy below is keyed on ``(action, visibility)`` and resolved
+# against the caller's *relationship* to that one row - author, or a role in its workspace.
+#
+# Why this is a second table rather than three ``if`` statements in the service
+# -----------------------------------------------------------------------------
+# The same argument that put PERMISSIONS in a table, with one extra turn of the screw. A note
+# has three operations and two visibilities, so there are **six** decisions. Written as
+# conditionals they would be spread across three service functions, each reading plausibly on
+# its own, and nothing would list them. The specific bug that produces: ``delete`` grows a
+# moderation branch for workspace-visible notes (a real requirement), somebody writes
+# ``if is_author or role in (OWNER, ADMIN)`` - and now a workspace owner can delete a private
+# note, because the branch tests the *role* without re-testing the *visibility*. One missing
+# conjunct, in a line that looks finished.
+#
+# Here that bug is not expressible. ``(DELETE, PRIVATE)`` and ``(DELETE, WORKSPACE)`` are two
+# different keys with two different answers, so the visibility cannot be forgotten: it is half
+# of the lookup.
+
+
+class Visibility(StrEnum):
+    """How widely a note is shared. Stored on the note row; half of every policy lookup.
+
+    ``StrEnum`` for the reasons :class:`Role` gives: the value stored in the database is the
+    plain string, it is a key into a policy table, and ``set(Visibility)`` is what lets the tests
+    prove they cover every value rather than every value somebody remembered.
+
+    Two values and no third, deliberately. ``"public"`` is not here: this API has no
+    unauthenticated read path at all, and a visibility level whose enforcement does not exist
+    would be a policy the system cannot honour - the same reason :class:`Action` is not
+    pre-populated with actions for endpoints that have not been built.
+    """
+
+    #: The author's alone. Not the workspace's owner's, not its admins' - see
+    #: :data:`NOTE_PERMISSIONS` for the reasoning, which is the one decision in this phase most
+    #: likely to be argued with.
+    PRIVATE = "private"
+
+    #: Readable by every member of the note's workspace, and moderatable by its owner and admins.
+    WORKSPACE = "workspace"
+
+
+class NoteAction(StrEnum):
+    """The three things a caller can ask to do to a note **that already exists**.
+
+    Separate from :class:`Action` rather than folded into it, and the split is the point: an
+    :class:`Action` is decided by *(role)*, a :class:`NoteAction` by *(role, authorship,
+    visibility)*. Putting them in one enum would mean one lookup function taking a role and
+    returning an answer for both kinds - and the object-level inputs would be optional
+    parameters, which is how a caller ends up getting a decision about a note without passing
+    the note.
+
+    Creation is **not** here; it is :attr:`Action.NOTE_CREATE`. There is no object to be in a
+    relationship with before it exists.
+    """
+
+    #: ``GET /api/v1/notes/{id}``, and per-row inclusion in the list endpoint. The same action
+    #: governs both, which is what makes "the list cannot show you a note you could not fetch"
+    #: true by construction rather than by two implementations agreeing.
+    READ = "note:read"
+
+    #: ``PATCH /api/v1/notes/{id}`` - title, content or visibility.
+    EDIT = "note:edit"
+
+    #: ``DELETE /api/v1/notes/{id}``.
+    DELETE = "note:delete"
+
+
+class NoteGrant(StrEnum):
+    """One way of being entitled to a note: by authorship, or by a role in its workspace.
+
+    A single vocabulary for both, so a policy cell is one flat set instead of a pair of sets
+    (``roles`` plus an ``author`` boolean) that every reader has to combine in their head. The
+    cell ``{AUTHOR}`` then *reads* as what it means - only the author - and ``{AUTHOR,
+    WORKSPACE_OWNER, WORKSPACE_ADMIN}`` reads as "the author, or somebody moderating".
+
+    ``AUTHOR`` is deliberately in the same enum as the roles even though it is a different *kind*
+    of thing. The alternative - roles in the set, authorship as a special case in the function -
+    means the function contains a rule that the table does not show, and a reviewer reading the
+    table would not know the special case existed.
+    """
+
+    #: The caller wrote this note (``note.owner_user_id == caller.id``).
+    AUTHOR = "author"
+
+    WORKSPACE_OWNER = "workspace:owner"
+    WORKSPACE_ADMIN = "workspace:admin"
+    WORKSPACE_MEMBER = "workspace:member"
+
+
+#: Which :class:`NoteGrant` a workspace role confers. A total function over :class:`Role`.
+#:
+#: Written as a mapping rather than by string-munging ``f"workspace:{role.value}"``, which would
+#: work today and is the kind of cleverness that turns a renamed enum value into a silent policy
+#: change: a role whose value changed would produce a grant name that matches nothing in any
+#: cell, and :func:`authorize_note` would quietly deny everything for that role.
+#: ``test_every_role_maps_to_a_grant`` asserts completeness.
+ROLE_GRANTS: dict[Role, NoteGrant] = {
+    Role.OWNER: NoteGrant.WORKSPACE_OWNER,
+    Role.ADMIN: NoteGrant.WORKSPACE_ADMIN,
+    Role.MEMBER: NoteGrant.WORKSPACE_MEMBER,
+}
+
+
+#: **The object-level matrix.** (action, visibility) -> the grants that permit it.
+#:
+#: Every ``(NoteAction, Visibility)`` pair MUST appear as a key;
+#: ``test_every_note_action_and_visibility_has_a_declared_policy`` asserts it over the full
+#: product, so a third visibility or a fourth action is a failing test naming the missing cells
+#: rather than an endpoint behaving however a dict miss happens to behave.
+NOTE_PERMISSIONS: dict[tuple[NoteAction, Visibility], frozenset[NoteGrant]] = {
+    # ------------------------------------------------------------------ read
+    #
+    # A private note is readable by its author and by NOBODY ELSE - not the workspace's owner,
+    # not its admins. This is the decision in Phase 3b most likely to be challenged, so the
+    # reasoning is written out rather than asserted.
+    #
+    # The case for letting owners read everything is real: it is their workspace, they may be
+    # accountable for what is in it, and every corporate tool works that way. It is rejected
+    # here for three reasons that compound:
+    #
+    # 1. **A privacy control with an administrative exception is not a privacy control.** If the
+    #    product offers "private", a user reasonably reads that as "nobody else sees this". If an
+    #    owner can read it, the honest label is "private from your colleagues", and users would
+    #    behave differently if they knew. Promising confidentiality and quietly excepting the
+    #    most powerful account is the worst of both: the data is exposed *and* the user has been
+    #    told it is not.
+    # 2. **It makes workspace ownership a data-exfiltration path.** Roles are grantable
+    #    (ASSIGNABLE_ROLES: an owner may grant `owner`), so "owners may read private notes"
+    #    means the way to read somebody's private notes is to become an owner - one `member_added`
+    #    event, which the current owner can write. The blast radius of a compromised owner
+    #    account grows from "the shared content of this workspace" to "everything anybody ever
+    #    wrote in it", including notes written before the attacker arrived.
+    # 3. **The alternative is available and visible.** A user who wants their note moderatable or
+    #    readable by their team sets `visibility=workspace`. That is an explicit act, it is
+    #    recorded (`note_visibility_changed`), and it leaves the decision with the person whose
+    #    content it is. Nothing is lost except the ability to take it without asking.
+    #
+    # The cost, stated plainly and not minimised: **a workspace owner cannot moderate, review or
+    # export content they are nominally responsible for while it is marked private, and cannot
+    # discover that it exists** (the scoped query makes it a 404, so it is invisible rather than
+    # forbidden). An organisation with a legal duty to inspect everything in its workspaces
+    # cannot meet it with this design, and the right answer for such a deployment is not a
+    # back door in this table - it is a declared, audited, consent-visible access path, which
+    # this project does not have and would have to build as a feature with its own threat model.
+    (NoteAction.READ, Visibility.PRIVATE): frozenset({NoteGrant.AUTHOR}),
+    # A workspace note is readable by every member of its workspace. That is what the visibility
+    # level means, and the author is included explicitly rather than by implication - they are a
+    # member too, but a cell that relies on that is a cell that breaks the day a note outlives
+    # its author's membership.
+    (NoteAction.READ, Visibility.WORKSPACE): frozenset(
+        {
+            NoteGrant.AUTHOR,
+            NoteGrant.WORKSPACE_OWNER,
+            NoteGrant.WORKSPACE_ADMIN,
+            NoteGrant.WORKSPACE_MEMBER,
+        }
+    ),
+    # ------------------------------------------------------------------ edit
+    #
+    # **The author alone, at both visibilities.** Editing is the operation where a moderation
+    # exception would be most harmful and is least needed: an admin who could edit a colleague's
+    # note could alter what that person is recorded as having written, under their name, with no
+    # trace in the note itself. That is not moderation, it is attribution forgery - and the
+    # moderation need (something must be done about this note) is already served by DELETE, which
+    # removes content without rewriting authorship.
+    #
+    # Note what this implies and is intended: a workspace-visible note cannot be corrected by
+    # anybody but its author, even by the owner, even for a typo. Accepted.
+    (NoteAction.EDIT, Visibility.PRIVATE): frozenset({NoteGrant.AUTHOR}),
+    (NoteAction.EDIT, Visibility.WORKSPACE): frozenset({NoteGrant.AUTHOR}),
+    # ------------------------------------------------------------------ delete
+    #
+    # The author always. **Plus the workspace's owner and admins, for workspace-visible notes
+    # only** - the moderation case, and the only cell in this table where somebody acts on
+    # somebody else's object.
+    #
+    # The asymmetry with EDIT is deliberate: deleting says "this does not belong in our shared
+    # space", which is a judgement a workspace's administrators legitimately make about content
+    # shared *into* that space. Editing says "this is what you wrote", which is not theirs to
+    # say. And the visibility condition is what keeps moderation proportionate to exposure: a
+    # note shared with the workspace is the workspace's business; a private note never was.
+    #
+    # A moderator delete is audited with `by_moderator=True` and the author's id, because "an
+    # admin removed a member's note" is exactly the event that must be answerable afterwards.
+    (NoteAction.DELETE, Visibility.PRIVATE): frozenset({NoteGrant.AUTHOR}),
+    (NoteAction.DELETE, Visibility.WORKSPACE): frozenset(
+        {NoteGrant.AUTHOR, NoteGrant.WORKSPACE_OWNER, NoteGrant.WORKSPACE_ADMIN}
+    ),
+}
+
+
+def authorize_note(
+    action: NoteAction, visibility: Visibility, *, is_author: bool, role: Role
+) -> bool:
+    """May a caller do ``action`` to a note with this ``visibility``? A pure lookup.
+
+    The three inputs are the three things that can matter, and all three are **required**:
+
+    - ``visibility`` - half of the key, so it cannot be omitted from a decision. The moderation
+      bug this table is designed against (an admin reaching a private note) is a missing
+      visibility test, and here there is no way to look up a cell without supplying it.
+    - ``is_author`` - resolved by the caller from ``note.owner_user_id == user.id``. A ``bool``
+      rather than two ids, so this function cannot compare the wrong pair; the comparison happens
+      once, in ``note_service``, next to the query that loaded the row.
+    - ``role`` - the caller's role **in the note's own workspace**, from the membership row the
+      scoped query resolved. Decision D1 again: a role is meaningless without the workspace it
+      came from, and this function cannot check that it got the right one - which is why no route
+      may call it and no route may query the tables.
+
+    Keyword-only for the last two, because ``authorize_note(action, visibility, True, role)``
+    reads as nothing in particular, and a boolean positional argument is how an inverted
+    condition survives review.
+
+    Deny by default, and raising rather than returning ``False`` on an undeclared cell - both for
+    the reasons :func:`authorize` sets out: a silent deny makes a policy gap look like a policy.
+    """
+    grants = NOTE_PERMISSIONS.get((action, visibility))
+    if grants is None:
+        raise UndeclaredActionError(
+            f"note action {action!r} has no entry in NOTE_PERMISSIONS for visibility "
+            f"{visibility!r}; every (NoteAction, Visibility) pair must declare a policy"
+        )
+
+    if is_author and NoteGrant.AUTHOR in grants:
+        return True
+
+    grant = ROLE_GRANTS.get(role)
+    if grant is None:
+        raise UndeclaredActionError(
+            f"role {role!r} has no entry in ROLE_GRANTS; every Role must map to a NoteGrant"
+        )
+    return grant in grants
