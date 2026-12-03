@@ -4,10 +4,123 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-02 (latest) — Phase 3a: workspaces, memberships, the permission matrix ✅
+## 2026-12-03 (latest) — Phase 3a closed out: the pull request, and the first `pull_request` CI run
 
-Branch `phase-3a`, opened as a pull request and **not merged**. The first phase done on a branch,
-per decision D8's "on the switch to public" plan being adopted early.
+No application code changed in this session. Phase 3a's five commits were already pushed; what
+was missing was the pull request, a CI run triggered by one, and the honest re-verification that
+the numbers in the entry below still hold when somebody else runs them.
+
+### Everything re-run from a clean tree, not carried over
+
+The branch was confirmed identical to `origin/phase-3a` (`b7fc9cb`, empty diff) before anything
+ran, so these are measurements of the committed state and not of a working tree:
+
+```
+$ .venv\Scripts\python.exe -m pytest -q
+517 passed in 273.95s (0:04:33)
+
+$ .venv\Scripts\ruff.exe check .
+All checks passed!
+
+$ .venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+
+$ .venv\Scripts\alembic.exe -x db=test check
+No new upgrade operations detected.
+```
+
+All four non-vacuity probes were re-run too, each against the **full** suite, restored with
+`git checkout --` between. Two came back higher than recorded; the correction and what it means
+are written up under the 2026-12-02 entry rather than here, next to the numbers they fix.
+
+### The pull request
+
+[#1](https://github.com/erbolka25/api-guard/pull/1) — `phase-3a` → `main`, 6 commits, 28 files,
++5001/−21. **Not merged; the owner merges.** The body states the two decisions worth the review
+time (role assignment as a second table, and 404-not-403), the generated matrix, the real test
+output, the four probe counts, and a "what was NOT checked" section that names nine gaps
+including the ones Phase 3a deliberately left to 3b and 3c.
+
+### The first `pull_request`-triggered CI run
+
+Run [47022065571](https://github.com/erbolka25/api-guard/actions/runs/47022065571) on `973c82f`.
+Before this, CI had only ever fired on `push` to `main`, so the `pull_request` trigger itself was
+unverified — a workflow that works on push and not on PR is a plausible failure, and it would
+have been discovered at the exact moment it was being relied on. All three jobs passed first
+time, with their real output:
+
+| Job | Result | Real output |
+|---|---|---|
+| `test (py3.13 + postgres 18)` | success, 1m30s | `All checks passed!` · `No new upgrade operations detected.` (x2) · **`517 passed in 49.56s`** |
+| `audit (pip-audit, both locks)` | success, 39s | `No known vulnerabilities found` (x2, one per lock) |
+| `secrets (gitleaks, full history)` | success, 9s | `no leaks found` |
+
+**These checks are advisory, not required** — D8: branch protection is not purchasable on a
+private repository, so a red run on this PR would block nothing but a human reading it. That is
+recorded here rather than left to be rediscovered, because "CI is green" and "CI can stop a merge"
+are different statements and only the first one is true today.
+
+### CI runs the suite in 49s and this laptop takes 274s — checked, not assumed
+
+A 5.5x gap is exactly the shape of a test-only cost reduction, and **D3 forbids one**: the Argon2
+floor applies in every environment, with no fast-hashing flag, so a suite that got cheap in CI
+would mean the floor had a hole in the place that matters most. Checked rather than hand-waved:
+
+- `ci.yml` sets no `ARGON2_*` variable at all, so `Settings` falls back to the constants in
+  `app/core/security.py` — `t=2, m=19456 KiB, p=1`, the floor itself.
+- Locally, `.env` and `.env.example` carry the same three values.
+- Measured on this machine: `t=2 m=19456KiB p=1`, `verify(correct) -> True in 21.1 ms`,
+  `verify(wrong) -> False in 21.4 ms` — real hashing, and the two paths within 0.3 ms of each
+  other, which is the D4 equaliser's property showing up incidentally.
+
+So the gap is hardware and contention, not parameters. Local timings in this one session ranged
+**274s → 115s → 121s → 128s → 145s** across five full runs of the same code, which is most of the
+answer on its own: the 274s was the cold run. **No finding.** Worth keeping as a worked example
+of the right reflex — a suspicious performance number on a security control gets explained, not
+accepted, and "it's probably the hardware" is a hypothesis until the parameters are read.
+
+### One self-inflicted scare, kept because the lesson is cheap
+
+The first attempt to measure the hash cost printed `verify ms = 0.0`, which looks like Argon2 not
+running. The cause was the measurement, not the code: `verify_password(password_hash, password)`
+takes the **hash first**, the call passed the password first, and the function did exactly what it
+documents — an unparseable "hash" raises `InvalidHashError`, which it deliberately collapses to
+`False` rather than letting it become a 500 or an oracle. So the 0.0 ms was a correct, instant
+refusal of a malformed hash.
+
+Two things worth taking from it. The defensive design *worked* and that is precisely why the bug
+was invisible for a moment: a function that never raises also never tells you that you called it
+wrongly. And a benchmark that silently measures the failure path is the easiest way to "prove" a
+cost control is cheap when it is not — the fix is to assert the result (`-> True`) and not only
+the duration, which the corrected measurement above does.
+
+### What is NOT done
+
+- **The PR is open and unmerged**, by instruction. Nothing in Phase 3a is on `main`.
+- **No new code, tests or migrations** were written in this session, so nothing here changes what
+  Phase 3a's DoD claims.
+- The three CI checks are still **advisory** (D8). Unchanged, and not fixable while the repository
+  is private.
+
+### Next task
+
+**Phase 3b — notes and BOLA.** Not started, deliberately: the first endpoint taking the id of an
+object with an *owner* rather than a *membership*, which is where API1 is usually lost. The
+`two_tenants` fixture built in 3a exists for exactly that. Also landing with 3b, per the roadmap:
+the **audit-coverage inventory test** over every state-changing route, which 3a left out because
+two routes do not justify it.
+
+## 2026-12-02 — Phase 3a: workspaces, memberships, the permission matrix ✅
+
+Branch `phase-3a`, **not merged**. The first phase done on a branch, per decision D8's "on the
+switch to public" plan being adopted early.
+
+> **Corrected 2026-12-03.** This line originally read "opened as a pull request and not merged".
+> It was written before the pull request existed - the session ended with the branch pushed and
+> nothing opened. The PR is
+> [#1](https://github.com/erbolka25/api-guard/pull/1), opened 2026-12-03. Recording an intended
+> step as a completed one is the same failure mode as a fake pass, in the document whose whole
+> job is to say what actually happened.
 
 **517 tests pass** (420 before this phase's tests, 90 added for workspaces and permissions, 7 for
 the generated document). Real output at the foot of this entry.
