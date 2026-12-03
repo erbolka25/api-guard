@@ -705,7 +705,9 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
 - [x] **Mass-assignment tests**: 6 cases → 422 **and** no row created.
 - [x] **Non-vacuity demonstrated**, four probes, each weakened/run/restored: an unprotected route
       (1 failure), the membership predicate removed (**14**), admin allowed to grant admin
-      (**7**), an undeclared `Action` (**9**).
+      (**7**, re-run 2026-12-03 as **9**), an undeclared `Action` (**9**, re-run 2026-12-03 as
+      **13**). The two higher counts are the generated-document tests, which landed after the
+      probes first ran; the correction and its lesson are in `docs/DEVELOPMENT_LOG.md`.
 - [x] `ruff`, full `pytest` (**517 passed**), `alembic check` on both databases.
 
 **Found by running it rather than reading it, and recorded because each was a real trap:**

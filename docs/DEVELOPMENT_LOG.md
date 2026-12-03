@@ -149,12 +149,34 @@ Each weakened, run, restored. The counts are the evidence that the tests are loa
 |---|---|
 | An unprotected route added to the workspaces router | **1 failed** (the inventory test, naming it) |
 | The membership predicate removed from `get_membership_or_404`'s `WHERE` clause | **14 failed** — all three cross-tenant roles, the byte-identity 404 test, the email-probe ordering test, the no-side-effect test |
-| `ASSIGNABLE_ROLES[admin]` widened to every role | **7 failed** — both escalation cases, the escalation log assertion, the two unit cells and the "nobody may grant a role above their own" property |
-| An `Action` added with no entry in `PERMISSIONS` | **9 failed**, in *both* directions: the unit completeness test and the integration `test_every_action_has_an_http_probe` |
+| `ASSIGNABLE_ROLES[admin]` widened to every role | **7 failed** — both escalation cases, the escalation log assertion, the two unit cells and the "nobody may grant a role above their own" property. **Re-run 2026-12-03: 9 failed** — see the correction below |
+| An `Action` added with no entry in `PERMISSIONS` | **9 failed**, in *both* directions: the unit completeness test and the integration `test_every_action_has_an_http_probe`. **Re-run 2026-12-03: 13 failed** — see the correction below |
 
 That last pair is the one worth keeping. Closing only one direction would let a matrix cell exist
 with no endpoint behind it, or an endpoint exist with no policy — and both pass every behavioural
 test.
+
+**Correction, 2026-12-03.** All four probes were re-run from a clean tree before the pull request
+was opened, and the last two counts came back **higher** than recorded above: 9 instead of 7, and
+13 instead of 9. This is not a behaviour change. The four tests in
+`tests/unit/test_security_architecture_doc.py` landed in `e15a01e`, *after* these probes were
+first run, and §2 of that document is generated from the matrix — so widening a cell or adding an
+undeclared `Action` now also breaks its cell-by-cell and byte-for-byte checks:
+
+```
+$ .venv\Scripts\python.exe -m pytest -q      # ASSIGNABLE_ROLES[admin] widened
+FAILED tests/unit/test_security_architecture_doc.py::test_the_role_assignment_table_matches_the_code
+FAILED tests/unit/test_security_architecture_doc.py::test_the_document_is_byte_identical_to_what_the_renderer_produces
+9 failed, 508 passed in 128.46s (0:02:08)
+
+$ .venv\Scripts\python.exe -m pytest -q      # an Action with no PERMISSIONS entry
+13 failed, 510 passed in 144.88s (0:02:24)
+```
+
+The original numbers are left in the table rather than overwritten, because the useful fact is
+not "the number was wrong" but **that a probe's count is only valid for the suite that existed
+when it ran** — which is the argument for Phase 5's mutation testing in one line: a non-vacuity
+check done by hand ages the moment the next test lands, and nothing re-runs it.
 
 ### Four more things found by running rather than reading
 
