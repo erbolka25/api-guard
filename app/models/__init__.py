@@ -8,13 +8,17 @@ produces an empty migration.
 from app.models.audit import AUDIT_EVENT_TYPES, AuditEvent, AuditEventType
 from app.models.token import RefreshToken, RefreshTokenFamily, RevokedAccessToken
 from app.models.user import User
+from app.models.workspace import ROLE_VALUES, Workspace, WorkspaceMembership
 
 __all__ = [
     "AUDIT_EVENT_TYPES",
+    "ROLE_VALUES",
     "AuditEvent",
     "AuditEventType",
     "RefreshToken",
     "RefreshTokenFamily",
     "RevokedAccessToken",
     "User",
+    "Workspace",
+    "WorkspaceMembership",
 ]

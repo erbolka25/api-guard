@@ -28,6 +28,7 @@ inventory test, which is where "every route declares what it should" belongs mec
 from __future__ import annotations
 
 import logging
+import uuid
 
 from fastapi import HTTPException, Request, status
 
@@ -38,6 +39,7 @@ from app.core.rate_limit import (
     email_key,
     ip_key,
     is_ip_address,
+    user_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,7 @@ UNKNOWN_PEER = "unknown"
 LOGIN_SCOPE = "login"
 REGISTER_SCOPE = "register"
 REFRESH_SCOPE = "refresh"
+MEMBER_ADD_SCOPE = "member_add"
 
 
 def client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
@@ -203,6 +206,60 @@ def enforce_ip_limit(request: Request, scope: str) -> str:
         )
         raise _too_many_requests(decision.retry_after_seconds)
     return ip
+
+
+def _user_rule(policy: RateLimitPolicy, scope: str) -> Rule:
+    """The per-caller rule for a scope.
+
+    A lookup rather than a ``Rule`` argument at the call site, for the reason ``_ip_rule``
+    records: passing the rule in would let a route enforce one scope's numbers under another
+    scope's key namespace, a mismatch that produces no error, no failing test and a limit nobody
+    can find in the configuration.
+    """
+    if scope == MEMBER_ADD_SCOPE:
+        return policy.member_add_user
+    raise ValueError(f"No per-user rate-limit rule is defined for scope {scope!r}.")
+
+
+def enforce_user_limit(request: Request, scope: str, user_id: uuid.UUID) -> None:
+    """Count this request against the **authenticated caller**, or raise 429.
+
+    The dimension that cannot be changed for free. ``user_id`` comes from a verified access token
+    resolved against the live database, so an attacker wanting a fresh allowance has to
+    authenticate as a different account - which costs a registration, and registration has its
+    own per-IP limit. See ``user_key`` for why that matters more than it sounds.
+
+    ``hit`` rather than ``check``-then-``record``: unlike the login rule, every call to this
+    endpoint counts, successful or not. The login rule counts only failures because counting
+    successes would let a user throttle themselves by logging in normally. Here the opposite is
+    true - the thing being bounded (R9: learning whether an address is registered) is learned
+    just as well from a **success** as from a 404, so counting only failures would leave the
+    oracle unbounded for anybody who adds real people between probes.
+
+    Unlike the login limiter, this runs on an endpoint that is already authenticated, so the
+    refusal cannot leak anything about who exists: by the time it is reached the caller has
+    proved who they are and been found to be an owner or admin of the workspace.
+    """
+    policy = policy_of(request)
+    if not policy.enabled:
+        return
+
+    decision = limiter_of(request).hit(user_key(scope, user_id), _user_rule(policy, scope))
+    if not decision.allowed:
+        logger.warning(
+            "rate_limit_exceeded",
+            extra={
+                "scope": scope,
+                "dimension": "user",
+                # The user id, in full. It is not a credential and it is already in every log
+                # line this application writes - and here it is the whole operational signal:
+                # one account burning its member-add allowance is exactly the event somebody
+                # should be able to find.
+                "user_id": str(user_id),
+                "retry_after_seconds": decision.retry_after_seconds,
+            },
+        )
+        raise _too_many_requests(decision.retry_after_seconds)
 
 
 def enforce_login_email_limit(request: Request, normalized_email: str) -> None:

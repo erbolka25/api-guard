@@ -195,6 +195,18 @@ class Settings(BaseSettings):
     register_rate_limit_per_ip_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
     refresh_rate_limit_per_ip: int = Field(default=30, ge=1, le=10_000)
     refresh_rate_limit_per_ip_window_seconds: int = Field(default=60, ge=1, le=86_400)
+    # Per AUTHENTICATED CALLER, not per IP - the only rule in this policy keyed on something the
+    # caller cannot change for free (see `user_key`). It bounds accepted risk R9: adding a member
+    # by email tells an owner or admin whether that address is registered, so this number is
+    # literally "how many address-existence checks one account may make per hour".
+    #
+    # 20/hour is chosen against the human activity, not against the attacker: setting up a team
+    # is a handful of invitations in a sitting, and 20 leaves room for a busy day and for
+    # mistyped addresses without being a budget anybody would enumerate with. A limit tuned to
+    # the attacker instead would have to be about 2, which would break the legitimate case on
+    # the first typo - and a control users route around is not a control.
+    member_add_rate_limit_per_user: int = Field(default=20, ge=1, le=10_000)
+    member_add_rate_limit_per_user_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
 
     # --- Argon2id cost parameters -------------------------------------------------------
     # Tunable per deployment, because the right value is a property of the *machine* and not
@@ -262,6 +274,10 @@ class Settings(BaseSettings):
             refresh_ip=Rule(
                 limit=self.refresh_rate_limit_per_ip,
                 window_seconds=self.refresh_rate_limit_per_ip_window_seconds,
+            ),
+            member_add_user=Rule(
+                limit=self.member_add_rate_limit_per_user,
+                window_seconds=self.member_add_rate_limit_per_user_window_seconds,
             ),
         )
 

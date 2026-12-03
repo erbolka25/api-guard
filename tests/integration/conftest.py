@@ -43,6 +43,11 @@ from tests.clock import FakeClock, FakeNow
 from tests.conftest import make_settings
 from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTER_PATH
 from tests.integration.rate_limit_helpers import TEST_LIMITS
+from tests.integration.workspace_helpers import (
+    GENEROUS_AUTH_LIMITS,
+    TwoTenants,
+    build_tenant,
+)
 
 
 def _checked_url(url: SecretStr | None, variable: str, dev: SecretStr) -> SecretStr:
@@ -405,3 +410,53 @@ def rate_limited(
         # create_app installs process-wide Argon2 parameters; restore them for the same reason
         # app_factory does, so an app built here cannot change what later tests pay per hash.
         security.configure_password_hashing(original_params)
+
+
+# ------------------------------------------------------------------ workspace fixtures (3a)
+#
+# Built here rather than in the test module so Phase 3b (notes) and 3c (role changes, removal)
+# inherit one definition of "two tenants" instead of each inventing their own. Two files that
+# each built their own idea of workspace A and workspace B would eventually disagree about who is
+# in which, and a cross-tenant test is only meaningful if the tenants are certainly separate.
+
+
+@pytest.fixture
+def workspace_client(app_factory: Callable[..., FastAPI]) -> Iterator[TestClient]:
+    """A client for the workspace tests, with the AUTH limits raised and the limiter still on.
+
+    `two_tenants` registers six users from one address and the default is five registrations per
+    IP per hour, so the auth limits have to be raised or the fixture fails at setup.
+
+    Only those are raised. The member-add rule keeps its configured default, because the fixture
+    makes four additions across two workspaces and two actors - comfortably inside 20/hour - so
+    the rule this phase actually introduces is the one that is *not* adjusted to suit the
+    harness. And the limiter stays enabled rather than being switched off: one override would be
+    tidier and would mean every test built on this fixture ran against an application shaped
+    differently from production in a way that is easy to forget.
+    """
+    with TestClient(app_factory(**GENEROUS_AUTH_LIMITS)) as client:
+        yield client
+
+
+@pytest.fixture
+def two_tenants(workspace_client: TestClient) -> TwoTenants:
+    """Workspace A and workspace B, each with an owner, an admin and a member. **Disjoint.**
+
+    Six users, no overlap: no user is a member of both workspaces, which is the property every
+    cross-tenant assertion rests on. An access by one tenant's user to the other's workspace is
+    then unambiguously cross-tenant, rather than a legitimate access that happens to look like
+    one.
+
+    Both tenants carry all three roles. Symmetry costs one extra registration and buys the
+    ability to assert the same matrix from both directions, which is what catches a scoping bug
+    that is accidentally correct one way round.
+
+    Everything is built through the real endpoints - register, create, add member - so the
+    fixture cannot construct a state the API is unable to produce, and a break in the happy path
+    shows up as a setup failure carrying the real status code rather than as a confusing
+    assertion later.
+    """
+    return TwoTenants(
+        a=build_tenant(workspace_client, "alpha"),
+        b=build_tenant(workspace_client, "bravo"),
+    )

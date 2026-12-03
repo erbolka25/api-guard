@@ -132,12 +132,50 @@ class ReuseDetectedMetadata(_Metadata):
 
 #: Which schema governs which event type. A missing entry is a ``KeyError`` at the call site
 #: rather than an unvalidated write, which is why this is a lookup and not a default.
+class MemberAddedMetadata(_Metadata):
+    """Who was added, and at what role.
+
+    **The added person's email address is deliberately not here**, and the temptation to put it
+    there is the exact failure this module's ``extra="forbid"`` exists to stop: the address is
+    the *input* to the endpoint, so it is the value sitting in scope at the call site. Two
+    reasons it stays out:
+
+    - *It is somebody else's identifier in somebody else's record.* The actor of this event is
+      the person who did the adding, so this row is reachable through the actor - and an audit
+      row that an owner can read must not become a channel for re-reading the addresses of
+      people they have added, long after a later phase may have let those people change or
+      delete them.
+    - *Data minimisation with a working alternative.* ``member_user_id`` identifies the same
+      person, resolves to the live ``users`` row, and goes stale correctly when that row is
+      deleted. An address recorded here would be a frozen copy of personal data in an
+      append-only table that has no deletion path at all (accepted risk R6).
+
+    ``role`` is the role that was granted, not the actor's role. It is the field that makes the
+    privilege-escalation question answerable after the fact: a trail of ``member_added`` events
+    with ``role=admin`` is what an investigation reads to find out when the workspace acquired
+    administrators.
+
+    Both fields are ``str`` rather than ``uuid.UUID`` / ``Role``, because this object is dumped
+    with ``mode="json"`` into a JSONB column and the stored form is what matters; typing them
+    richer here would only move the conversion.
+    """
+
+    member_user_id: str
+    role: str
+
+
 METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.USER_REGISTERED: NoMetadata,
     AuditEventType.LOGIN_SUCCEEDED: NoMetadata,
     AuditEventType.LOGIN_FAILED: LoginFailedMetadata,
     AuditEventType.LOGOUT: LogoutMetadata,
     AuditEventType.REFRESH_REUSE_DETECTED: ReuseDetectedMetadata,
+    # The row itself is the whole fact: WHO created it is `actor_user_id`, WHICH workspace is
+    # `workspace_id` and `resource_id`, and WHEN is `event_time`. The name is deliberately not
+    # recorded - it is user-supplied text, it can be changed later, and a copy of it frozen in
+    # an append-only table would be a second place a workspace's name lives.
+    AuditEventType.WORKSPACE_CREATED: NoMetadata,
+    AuditEventType.MEMBER_ADDED: MemberAddedMetadata,
 }
 
 
@@ -152,6 +190,7 @@ def record_event(
     metadata: _Metadata,
     resource_type: str | None = None,
     resource_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID | None = None,
 ) -> AuditEvent:
     """Add one audit row to the caller's transaction. **Does not commit.**
 
@@ -193,6 +232,16 @@ def record_event(
         event_type=event_type,
         resource_type=resource_type,
         resource_id=resource_id,
+        # Which tenant the action happened in, for the events that have one. Defaults to None so
+        # that every pre-Phase-3 call site stays correct without being touched: a login is not
+        # scoped to a workspace, and a column that had to be filled in with a meaningless value
+        # would be a column whose NULLs no longer mean anything.
+        #
+        # Passed as a parameter rather than assigned on the returned object afterwards, which was
+        # the first version of this. Assigning after the fact means the row is INSERTed without
+        # it and then UPDATEd - and `audit_events` is append-only, so that UPDATE is refused by
+        # the trigger. The signature is the only correct place for it.
+        workspace_id=workspace_id,
         # mode="json" so UUIDs and datetimes become strings rather than objects psycopg would
         # have to guess about. The dict is exactly the schema's declared fields - nothing else
         # can be in it, because extra="forbid" refused it at construction.

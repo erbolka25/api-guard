@@ -1,0 +1,294 @@
+# Security Architecture — API Guard
+
+- **Version:** 0.1 (Phase 3a: workspaces, memberships, the permission matrix)
+- **Date:** 2026-12-02
+- **Standards:** OWASP API Security Top 10 (2023), OWASP ASVS 5.0
+
+This document describes **how authorization works** in this API. Threats are in
+[THREAT_MODEL.md](THREAT_MODEL.md); the control-to-standard mapping is in
+[OWASP_MAPPING.md](OWASP_MAPPING.md). Nothing here is aspirational — every control described is
+implemented and has a passing test named next to it.
+
+> **The tables in §2 are checked against the code by a test.**
+> `tests/unit/test_security_architecture_doc.py` parses the tables below out of this Markdown
+> file and asserts they match `app/core/permissions.py` exactly. A matrix edited in the code and
+> not here is a failing test, and so is the reverse. That matters more than it sounds: a security
+> document that drifts is worse than no document, because people act on it. Regenerate with
+> `.venv\Scripts\python.exe -m app.scripts.render_permissions --write`.
+
+---
+
+## 1. The shape of the authorization model
+
+```
+User ──1:N── WorkspaceMembership ──N:1── Workspace ──1:N── Note (Phase 3b)
+                      │
+                      └── role: owner | admin | member
+```
+
+Four properties, in the order they are applied to a request:
+
+1. **Authentication** resolves a bearer token to a `User`, in exactly one place
+   (`app/api/deps.py::get_current_caller`). Every rejection is byte-identical (decision D6).
+2. **Membership resolution** turns *(user, workspace_id)* into a role, in exactly one place
+   (`app/services/authorization_service.py::get_membership_or_404`). A non-member is
+   indistinguishable from a non-existent workspace.
+3. **The permission matrix** answers *(role, action) → allow/deny*, as a pure function
+   (`app/core/permissions.py::authorize`).
+4. **The role-assignment rules** answer *(actor's role, role being granted) → allow/deny*, as a
+   separate table (`may_assign`). This is the step that prevents privilege escalation, and it is
+   separate from step 3 on purpose — see §3.
+
+**Roles are workspace-scoped (decision D1).** A role is always a column on *one membership row*.
+`admin` in workspace A confers nothing in workspace B, and the schema is what makes that true:
+there is no `users.role` column, and there could not be, because a user who owns one workspace
+and is a member of another has two roles.
+
+**`User.is_platform_admin` is not part of this model (decision D2).** It guards `/api/v1/admin/*`
+only, it appears in no input schema, and it is read nowhere in `app/core/permissions.py` or
+`app/services/authorization_service.py` — asserted by
+`test_the_matrix_has_no_platform_admin_escape_hatch`. A "platform admins may do anything"
+short-circuit is threat **T5.5**, and the way not to have it is not to write it.
+
+---
+
+## 2. The permission matrix
+
+<!-- BEGIN GENERATED: permissions -->
+### 2.1 Action → allowed roles
+
+| Action | `owner` | `admin` | `member` |
+|---|:---:|:---:|:---:|
+| `workspace:read` | ✅ | ✅ | ✅ |
+| `member:add` | ✅ | ✅ | ❌ |
+
+### 2.2 Role assignment: who may grant which role
+
+Read as *"a caller holding the row's role may grant the column's role"*.
+
+| Actor's role | may grant `owner` | may grant `admin` | may grant `member` |
+|---|:---:|:---:|:---:|
+| `owner` | ✅ | ✅ | ✅ |
+| `admin` | ❌ | ❌ | ✅ |
+| `member` | ❌ | ❌ | ❌ |
+<!-- END GENERATED: permissions -->
+
+**Workspace creation is deliberately absent from §2.1.** The matrix maps *(role, action)*, and at
+the moment a workspace is created the caller has no role in it — the workspace does not exist, so
+no membership can. Creation is gated by authentication alone (and bounded by rate limiting, which
+is not an authorization question). Inventing a role for a caller who has none is the kind of
+fiction that later answers a real question wrongly.
+
+**The matrix is small because Phase 3a is small.** Notes are 3b; member removal, role changes,
+ownership transfer and workspace deletion are 3c. Actions are **not** pre-declared for endpoints
+that do not exist, because an action with no call site has a policy nobody can verify against
+behaviour — and `tests/integration/test_workspaces.py::test_every_action_has_an_http_probe`
+fails if one is added.
+
+---
+
+## 3. Why role assignment is a second table
+
+This is the single most important design decision in Phase 3a, so it gets its own section.
+
+An `admin` may add members (§2.1). If that were the only check, an admin could add **another
+admin** — a peer they did not have to convince anybody about — or an **owner** they control, and
+from there the workspace is theirs. One POST.
+
+That is OWASP **API5** / threat **T5.2**, and the reason it is interesting is that **it arrives
+through an endpoint the admin is legitimately allowed to call.** No check on the endpoint can
+catch it. There is nothing wrong with the request, the caller, the route or the first permission
+check. What is wrong is the *value of one field*, and the only thing that can refuse it is a
+second question asked after the first has already said yes:
+
+```
+authorize(role, MEMBER_ADD)        →  may this caller add somebody?
+may_assign(role, requested_role)   →  may this caller create one at that level?
+```
+
+The invariant behind §2.2 is that **the privilege ceiling of a workspace cannot be raised from
+inside it**: nobody may grant a role above their own.
+`test_nobody_may_grant_a_role_above_their_own` asserts that as a property over the whole table,
+so a widened cell fails twice — once as "this is not what we decided" and once as "this breaks
+the rule the decisions came from".
+
+---
+
+## 4. 404 or 403 — what each status reveals
+
+| Situation | Status | What the caller learns |
+|---|---|---|
+| Workspace does not exist | **404** | nothing |
+| Workspace exists, caller is not a member | **404** | nothing — byte-identical to the row above |
+| Caller **is** a member, role lacks the action | **403** | that their role is insufficient — which they could already infer |
+| Caller is a member, may add, may not grant *that role* | **403** | same; the two 403s are indistinguishable |
+
+**A non-member must get 404.** If they got 403, the status code would be an *existence oracle*: an
+attacker with any valid account could send workspace ids and sort the answers into "real
+workspace I am not in" and "no such workspace". UUIDs make blind guessing impractical (122 bits),
+which is why that is defence in depth and not the control — identifiers leak through shared
+links, copied URLs in support tickets, referrer headers, screenshots and log aggregators. The
+moment an attacker *has* an id, 403 confirms it and 404 does not, and **confirmation is what turns
+a leaked identifier into a target**.
+
+It is structural rather than careful. `get_membership_or_404` asks one question through an inner
+join, so at the point of refusal the function *does not know* whether the workspace exists. There
+is no branch that could leak it because there is no knowledge to leak — the difference between a
+response that happens to be identical and one that cannot differ.
+
+**A member must get 403.** They already know the workspace exists; 403 reveals nothing new and
+tells a correct client the one thing it needs — *do not retry, this needs a different role*.
+A 404 there would be a lie that breaks clients and sends users to support with the wrong
+question.
+
+In one line: **404 protects existence; 403 is correct once the caller is already known to know.**
+
+Tested by `test_a_user_from_another_tenant_gets_404_identical_to_a_nonexistent_workspace`, which
+compares body **and** headers byte-for-byte with a shared `X-Request-ID` holding constant the one
+field designed to differ.
+
+### 4.1 The one place two 404s differ, and why it is safe
+
+`POST /workspaces/{id}/members` answers 404 with one body for "no such workspace / not a member"
+and a **different** body for "no registered user with that address". That looks like an oracle and
+is not — but only because of **ordering**: the membership check runs first, unconditionally, so
+reaching the second body requires already being an owner or admin of the workspace and therefore
+already knowing it exists. A non-member gets the workspace 404 whatever address they send.
+
+The ordering is the control, not the wording. If the email were resolved first, a non-member could
+probe address existence against any workspace id at all.
+`test_a_non_member_cannot_probe_email_existence` asserts the property the distinct bodies rest on.
+
+---
+
+## 5. Where each control lives
+
+| Control | Module | Test |
+|---|---|---|
+| Bearer token → `User` | `app/api/deps.py` | `tests/integration/test_login.py` |
+| *(user, workspace)* → role; 404 for a non-member | `app/services/authorization_service.py` | `test_workspaces.py` §1 |
+| *(role, action)* → allow/deny | `app/core/permissions.py` | `tests/unit/test_permissions.py` |
+| *(role, granted role)* → allow/deny | `app/core/permissions.py` | `tests/unit/test_permissions.py` |
+| Tenant scoping in the `WHERE` clause | `app/services/workspace_service.py` | `test_workspaces.py` §1 |
+| Input allow-lists (`extra="forbid"`) | `app/schemas/workspace.py` | `test_workspaces.py` §3 |
+| Output allow-lists | `app/schemas/workspace.py` | `test_workspaces.py` §3 |
+| Role vocabulary enforced by the database | `CHECK` in migration `0009` | `test_the_role_check_constraint_matches_the_role_enum` |
+| One membership per user per workspace | `UNIQUE` in migration `0009` | `test_adding_an_existing_member_returns_409...` |
+| Least privilege on the new tables | migration `0009` (`SELECT, INSERT` only) | `test_database_privileges.py` |
+
+**Routes contain no authorization decisions and never query `workspaces` or
+`workspace_memberships`** — asserted by `test_routes_do_not_query_workspace_tables_directly`,
+which reads the route modules' source. API1 and API5 are bugs of *omission*, so they are
+prevented by there being nothing in the route to omit, not by care.
+
+The cost, stated: a reader of a route file cannot see what the rules *are*, only that there are
+some. Read this document and the matrix, then read the test that says no route bypasses it.
+
+---
+
+## 6. Defence in depth on the new tables
+
+The application's database role (`apiguard_app`, decision D7) holds **`SELECT` and `INSERT` only**
+on both new tables — no `UPDATE`, no `DELETE`. That is not a reflection of the schema; it is
+derived from what the code actually does, and in Phase 3a the code changes no roles and removes no
+members because those endpoints are 3c.
+
+The consequence is worth stating plainly: **a fully compromised application process cannot
+promote anybody, evict anybody or delete a tenant**, because the credential it holds is not
+permitted to. When 3c lands, widening those grants is a reviewed line in a migration and a visible
+diff in `test_database_privileges.py`.
+
+---
+
+## 7. What is NOT enforced yet
+
+Written down because a security document that lists only what works is a marketing document.
+
+- **Owner invariants.** Nothing enforces "exactly one owner per workspace". An owner may grant
+  `owner` (§2.2), there is no constraint, and there is no transfer-of-ownership endpoint. **Phase
+  3c.**
+- **Demotion and removal.** No endpoints, and no grants — so not reachable even by a compromised
+  process.
+- **Workspace rename and deletion.** No endpoints. Deletion is the action whose grant should be
+  the most deliberately reviewed when it arrives, because of the audit-trail interaction in §8.
+- **Note-level authorization (BOLA on objects inside a tenant).** **Phase 3b.** Phase 3a secures
+  the tenant boundary; 3b secures the objects inside it.
+- **Freshness (`auth_time`) on destructive actions.** The roadmap requires the first destructive
+  action to reuse the 2c-4 step-up gate. Phase 3a has no destructive action — adding a member is
+  additive — so the gate is not wired in here. It lands with 3c, reusing
+  `require_fresh_authentication`, not a second mechanism.
+- **A per-user cap on workspace creation.** Any authenticated caller may create workspaces without
+  limit beyond rate limiting. An availability concern (API4) rather than an authorization one.
+- **Membership concurrency is reasoned, not demonstrated.** Two simultaneous adds of the same user
+  race on `uq_workspace_memberships_user_workspace`; the argument that a unique index is the only
+  atomic arbiter is demonstrated for `users` in `test_register_concurrency.py` and inherited here.
+
+---
+
+## 8. Audit events, and why `audit_events.workspace_id` has no foreign key
+
+Phase 3a adds `workspace_created` and `member_added`, both carrying `workspace_id`. They are the
+first events in this project that are about a **tenant** rather than an account.
+
+`audit_events.workspace_id` is a plain UUID with **no foreign key, permanently** — reversing a
+note in migration 0004 that promised Phase 3 would add one. Phase 3a looked and found that every
+referential action either destroys evidence or breaks workspace deletion outright, because the
+append-only trigger (migration 0005) and a foreign key want opposite things from the same rows:
+
+| Action | What happens |
+|---|---|
+| `CASCADE` | deletes the record of what happened in a deleted workspace — and the trigger refuses `DELETE` on `audit_events`, so `DELETE FROM workspaces` would fail **forever** |
+| `RESTRICT` | a workspace becomes undeletable the instant `workspace_created` is written, i.e. always |
+| `SET NULL` | issues `UPDATE audit_events SET workspace_id = NULL`; the trigger permits one shape of `UPDATE` (anonymising `actor_user_id`) and refuses this, so workspace deletion fails |
+
+The conflict is general rather than a quirk of this trigger: **an audit row must outlive the thing
+it is about, and a foreign key exists precisely to stop a reference outliving its referent.** A
+reference that must survive its target is not a foreign key — it is a recorded value that happens
+to be an id.
+
+Widening the trigger to allow `workspace_id → NULL` was considered and rejected: that specific
+mutation is the one an attacker would want, because detaching events from their workspace hides
+*which tenant* an action happened in while leaving the table looking complete.
+
+**The cost**, since there is one: nothing in the database stops a garbage value. What bounds it is
+that `record_event` is the only writer and is always called with a workspace id resolved or created
+in the same transaction, and `test_every_audit_workspace_id_refers_to_a_real_workspace` asserts
+every row resolves. That test is necessarily vacuous for a workspace that has since been deleted —
+which is exactly the case the design exists to preserve.
+
+### 8.1 What the events deliberately do not record
+
+- `workspace_created` stores **no metadata at all** — not the name. The name is user-supplied text
+  that can change, and a frozen copy in an append-only table with no deletion path (accepted risk
+  **R6**) would be a second place a workspace's name lives.
+- `member_added` stores `member_user_id` and `role`, and **not the email address**. The address is
+  the *input* to the endpoint, so it is the value sitting in scope at the call site — exactly what
+  gets added to a metadata dict by somebody being helpful. `extra="forbid"` on every metadata
+  schema refuses it.
+- `role` is recorded because it is what makes the escalation question answerable afterwards: a
+  trail of `member_added` events with `role=admin` is what an investigation reads to find out when
+  a workspace acquired administrators.
+- **A refused add writes no audit row.** The attempt goes to the log at `WARNING`
+  (`role_assignment_denied`), where volume is survivable because logs rotate. An attacker-driven
+  write amplifier on an append-only table with no retention policy is a denial-of-service wearing
+  a compliance badge. **Logs are for us; audit rows are for the account holder.**
+
+Workspace events are **not** on `GET /users/me/security-events`. That page is about authentication
+to *your account*; membership changes belong on a workspace audit log, which is a later phase.
+
+---
+
+## 9. Accepted risk R9 — the member-add endpoint reveals whether an email is registered
+
+`POST /workspaces/{id}/members` takes an email address and answers 404 if nobody is registered with
+it. So an owner or admin can use it to check whether an address has an account here. Full entry in
+[THREAT_MODEL.md](THREAT_MODEL.md) §8; the short version:
+
+- **Why not closed:** answering 201 regardless tells the caller they added somebody who will never
+  arrive, which makes the feature unusable; the right fix is an invitation by email, and there is
+  no email channel in this project.
+- **What bounds it:** the caller must already be an owner or admin *of that workspace* (a stranger
+  cannot probe at all — §4.1), and the endpoint is rate limited **per authenticated caller** at 20
+  per hour. Per caller, not per IP, because an attacker changes IP for free and cannot change which
+  account a token belongs to without logging in again. That number is literally *how many
+  address-existence checks one account may make per hour*.
