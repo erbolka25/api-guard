@@ -51,6 +51,44 @@ same reasoning:
 
 The shape of both arguments is worth naming: **an audit trail is only evidence if a reader can
 find the signal in it, and only durable if an attacker cannot choose how fast it grows.**
+
+Phase 3b: note deletion is audited, note creation and ordinary edits are NOT
+---------------------------------------------------------------------------
+Four note operations exist; two write audit rows. The split is **volume against security
+value**, which is the same test ``token_refreshed`` failed, applied to a resource whose whole
+purpose is that users write to it constantly.
+
+**Audited:**
+
+- ``note_deleted`` - destructive, irreversible, and the one operation in the API where a user can
+  act on **somebody else's object** (a workspace owner or admin moderating a shared note). The
+  row carries the author's id, the ``by_moderator`` flag and the visibility at the moment of
+  deletion, because the note is gone afterwards and those three fields are what make the
+  question "was that deletion permitted?" answerable at all.
+- ``note_visibility_changed`` - a change to **who can see the content**. ``private ->
+  workspace`` exposes a note to every member of the workspace; this is a disclosure event, it is
+  rare, and it is exactly what somebody investigating "how did my colleague see that?" needs.
+
+**Not audited, and declared as exemptions rather than left as gaps:**
+
+- ``note_created`` - the note *is* the record. Its ``created_at``, ``owner_user_id`` and
+  ``workspace_id`` are on the row, readable by anybody the policy permits, and an audit event
+  would be a less durable copy of a row that already exists. Against that: creation is the single
+  most frequent write in a notes product, so a row per creation would make this table mostly a
+  duplicate index of ``notes`` - and would bury ``note_deleted`` and
+  ``refresh_reuse_detected`` the way ``token_refreshed`` would have.
+- ``note_updated`` (title and content) - the highest-volume operation of all; a client that saves
+  while the user types would write one row per keystroke-pause, forever, in an append-only table.
+  The security value is near zero: an edit by the **author alone** (the policy permits nobody
+  else, at either visibility) does not change who can see anything. ``notes.updated_at`` records
+  that an edit happened, which is what an investigation needs in order to ask a better question.
+
+The honest limitation, stated because the inventory test cannot state it: ``PATCH
+/api/v1/notes/{id}`` is one route with two audit behaviours. It writes a row when the visibility
+changes and nothing when only the text does, so "this route is audited" is true of the route and
+not of every call to it. The inventory test asserts the route **has** an audited path;
+``test_a_title_only_edit_writes_no_audit_event`` asserts the other half deliberately rather than
+by omission.
 """
 
 from __future__ import annotations
@@ -164,6 +202,66 @@ class MemberAddedMetadata(_Metadata):
     role: str
 
 
+class NoteDeletedMetadata(_Metadata):
+    """Which note was deleted, whose it was, whether a moderator did it, and how it was shared.
+
+    The richest metadata in this project, because note deletion is the **only** operation in the
+    API where one user acts on another user's object, and the question "was that allowed?" has to
+    be answerable from the trail after the row is gone.
+
+    ``visibility`` is the field that does that work. The policy permits a moderator delete only
+    for a workspace-visible note (:data:`~app.core.permissions.NOTE_PERMISSIONS`), and the note
+    does not exist afterwards - so without the visibility recorded here, a `note_deleted` event
+    with ``by_moderator=True`` would be indistinguishable from the one case the policy forbids.
+    Recording it turns the audit trail from "an admin deleted something" into evidence that the
+    rule was honoured.
+
+    ``author_user_id`` is somebody other than the actor, which this module is otherwise careful
+    about - ``MemberAddedMetadata`` explains why an added person's *email* stays out. An id is the
+    minimising choice for the same reasons it is there: it resolves to the live ``users`` row
+    rather than freezing a copy of personal data, and it goes stale correctly when that row is
+    deleted. And it is necessary rather than convenient: "whose note did this admin delete?" is
+    the first question an investigation asks, and ``actor_user_id`` answers the opposite one.
+
+    **The title and the content are deliberately not here.** They are the user's own text, the
+    deletion was very likely a request to be rid of them, and an append-only table has no
+    deletion path at all (accepted risk R6) - so copying content into it would turn "delete my
+    note" into "move my note somewhere it can never be deleted". The event records *that* a note
+    was removed and under what authority, not what it said.
+
+    ``by_moderator`` is derived (``not is_author``) rather than passed around, but it is stored
+    explicitly instead of being left to a reader to infer by comparing ``actor_user_id`` with
+    ``author_user_id``. A stored flag is queryable - "show me every moderator deletion this
+    month" is one predicate - and an inference somebody has to re-derive is an inference somebody
+    will re-derive wrongly.
+    """
+
+    author_user_id: str
+    by_moderator: bool
+    visibility: str
+
+
+class NoteVisibilityChangedMetadata(_Metadata):
+    """A note's visibility before and after. The only note *edit* that is audited.
+
+    Both directions are recorded. ``private -> workspace`` is the disclosure - content that one
+    person could read is now readable by every member of the workspace - and is the obvious one
+    to keep. ``workspace -> private`` is kept too, and the reason is worth stating because
+    recording only the exposure looks tidier: a trail that holds one direction cannot answer
+    "what is this note's visibility history?", so a reader seeing `private -> workspace` could
+    not tell whether it was the first such change or the fourth. An asymmetric trail is one
+    everybody has to reason about before they can use it.
+
+    The title and content are not here, for the reason above: this is a record of an access-level
+    change, not a revision history. Nothing in this project stores note revisions, and if that is
+    ever wanted it belongs in its own table with its own retention story, not in the append-only
+    audit log.
+    """
+
+    from_visibility: str
+    to_visibility: str
+
+
 METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.USER_REGISTERED: NoMetadata,
     AuditEventType.LOGIN_SUCCEEDED: NoMetadata,
@@ -176,6 +274,8 @@ METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     # an append-only table would be a second place a workspace's name lives.
     AuditEventType.WORKSPACE_CREATED: NoMetadata,
     AuditEventType.MEMBER_ADDED: MemberAddedMetadata,
+    AuditEventType.NOTE_DELETED: NoteDeletedMetadata,
+    AuditEventType.NOTE_VISIBILITY_CHANGED: NoteVisibilityChangedMetadata,
 }
 
 

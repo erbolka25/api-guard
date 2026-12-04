@@ -231,9 +231,39 @@ def _probe_member_add(client: TestClient, tenant: Tenant, actor: Actor):
     return add_member(client, actor, tenant.workspace_id, email=newcomer.email, role=Role.MEMBER)
 
 
+def _probe_note_create(client: TestClient, tenant: Tenant, actor: Actor):
+    """Phase 3b. The workspace-level half of the note policy.
+
+    A `private` note, deliberately: this probe is about whether the caller may write a note in
+    this workspace at all, and `private` is the visibility that involves no other party - so a
+    failure here cannot be confused with a failure of the object-level policy, which this test
+    does not exercise and `tests/integration/test_notes.py` covers exhaustively.
+    """
+    return client.post(
+        "/api/v1/notes",
+        json={
+            "workspace_id": str(tenant.workspace_id),
+            "title": f"probe {uuid.uuid4().hex[:8]}",
+            "content": "",
+            "visibility": "private",
+        },
+        headers=actor.headers,
+    )
+
+
+def _probe_note_list(client: TestClient, tenant: Tenant, actor: Actor):
+    return client.get(
+        "/api/v1/notes",
+        params={"workspace_id": str(tenant.workspace_id)},
+        headers=actor.headers,
+    )
+
+
 ACTION_PROBES = {
     Action.WORKSPACE_READ: (_probe_workspace_read, 200),
     Action.MEMBER_ADD: (_probe_member_add, 201),
+    Action.NOTE_CREATE: (_probe_note_create, 201),
+    Action.NOTE_LIST: (_probe_note_list, 200),
 }
 
 

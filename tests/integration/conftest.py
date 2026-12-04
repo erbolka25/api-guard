@@ -35,6 +35,7 @@ from app.api.deps import get_now
 from app.core import security
 from app.core.config import Settings
 from app.core.logging import build_handler
+from app.core.permissions import Role, Visibility
 from app.core.rate_limit import InMemoryRateLimiter
 from app.db.session import get_db
 from app.main import create_app
@@ -42,11 +43,14 @@ from app.models.user import User
 from tests.clock import FakeClock, FakeNow
 from tests.conftest import make_settings
 from tests.integration.auth_helpers import EMAIL, OTHER_EMAIL, PASSWORD, REGISTER_PATH
+from tests.integration.note_helpers import NoteScenario, create_note, created_note_id
 from tests.integration.rate_limit_helpers import TEST_LIMITS
 from tests.integration.workspace_helpers import (
     GENEROUS_AUTH_LIMITS,
     TwoTenants,
+    add_member,
     build_tenant,
+    make_actor,
 )
 
 
@@ -459,4 +463,60 @@ def two_tenants(workspace_client: TestClient) -> TwoTenants:
     return TwoTenants(
         a=build_tenant(workspace_client, "alpha"),
         b=build_tenant(workspace_client, "bravo"),
+    )
+
+
+@pytest.fixture
+def note_scenario(workspace_client: TestClient, two_tenants: TwoTenants) -> NoteScenario:
+    """`two_tenants`, plus a second member of A and two notes written by A's plain member.
+
+    Built entirely through the real endpoints, like the fixture it extends: the extra member
+    arrives through `POST /workspaces/{id}/members` and both notes through `POST /notes`, so the
+    fixture cannot construct a state the API is unable to produce. If note creation ever broke,
+    every test built on this fails at setup with the real status code in the message rather than
+    as a confusing assertion later.
+
+    **Both notes are authored by the least privileged actor in workspace A.** See
+    `NoteScenario` for why that is load-bearing: it makes every other actor in A ask *uphill*,
+    which is the direction the privacy promise has to hold in. Notes written by the owner would
+    make a bug that lets a higher role reach a lower role's note invisible.
+    """
+    author = two_tenants.a.member
+
+    other_member = make_actor(workspace_client, "alpha-member-2@example.com")
+    response = add_member(
+        workspace_client,
+        two_tenants.a.owner,
+        two_tenants.a.workspace_id,
+        email=other_member.email,
+        role=Role.MEMBER,
+    )
+    assert response.status_code == 201, response.text
+
+    private_note_id = created_note_id(
+        create_note(
+            workspace_client,
+            author,
+            two_tenants.a.workspace_id,
+            title="A private note",
+            content="only the author may read this",
+            visibility=Visibility.PRIVATE.value,
+        )
+    )
+    shared_note_id = created_note_id(
+        create_note(
+            workspace_client,
+            author,
+            two_tenants.a.workspace_id,
+            title="A shared note",
+            content="every member of A may read this",
+            visibility=Visibility.WORKSPACE.value,
+        )
+    )
+
+    return NoteScenario(
+        tenants=two_tenants,
+        other_member=other_member,
+        private_note_id=private_note_id,
+        shared_note_id=shared_note_id,
     )

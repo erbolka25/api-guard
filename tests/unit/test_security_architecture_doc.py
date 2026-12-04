@@ -21,14 +21,25 @@ import re
 
 import pytest
 
-from app.core.permissions import Action, Role, authorize, may_assign
+from app.core.permissions import (
+    Action,
+    NoteAction,
+    Role,
+    Visibility,
+    authorize,
+    authorize_note,
+    may_assign,
+)
 from app.scripts.render_permissions import (
     ALLOW,
     BEGIN_MARKER,
+    BEGIN_NOTE_MARKER,
     DENY,
     DOCUMENT,
     END_MARKER,
+    END_NOTE_MARKER,
     render,
+    render_notes,
 )
 
 
@@ -58,6 +69,69 @@ def generated_region(document: str) -> str:
     region = document[begin:end].strip()
     assert region, "the generated region is empty"
     return region
+
+
+@pytest.fixture(scope="module")
+def note_region(document: str) -> str:
+    """The text between the **note** generated markers (Phase 3b).
+
+    Its own fixture with its own marker assertions, for the reason the first one gives: a document
+    whose markers somebody deleted would make every test below pass against an empty string, so
+    the table would stop being checked and nothing would say so.
+    """
+    assert BEGIN_NOTE_MARKER in document, f"{DOCUMENT} has lost its note-region begin marker"
+    assert END_NOTE_MARKER in document, f"{DOCUMENT} has lost its note-region end marker"
+    begin = document.index(BEGIN_NOTE_MARKER) + len(BEGIN_NOTE_MARKER)
+    end = document.index(END_NOTE_MARKER)
+    region = document[begin:end].strip()
+    assert region, "the note-permissions generated region is empty"
+    return region
+
+
+def _parse_note_grid(region: str) -> dict[tuple[str, str, str], bool]:
+    """Parse the note table into {(action, visibility, column label): allowed}.
+
+    A separate parser from :func:`_parse_grid` because the note table has **two** label columns
+    (action and visibility) rather than one - which is the table's whole point: a rule for an
+    action is meaningless without the visibility it applies to, so the document cannot show one
+    without the other.
+
+    Column labels are reduced to a bare grant name: ``workspace `admin``` becomes ``admin`` and
+    ``author`` stays ``author``, so the keys read the way the policy does.
+
+    **The two label functions are not interchangeable**, which is how this parser was first
+    written wrongly: stripping the word "workspace" is right for a *column heading* and destroys a
+    *data cell*, because ``workspace`` is itself one of the two visibility values. The first
+    version used one function for both and every row came back with an empty visibility, so all
+    six `private` rows and all six `workspace` rows collapsed onto the same keys.
+    """
+    rows = [line.strip() for line in region.splitlines() if line.strip().startswith("|")]
+    assert len(rows) >= 3, "the note table has no data rows"
+
+    def cells(line: str) -> list[str]:
+        return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+    def value_label(raw: str) -> str:
+        """A data cell's label: backticks off, nothing else touched."""
+        return raw.replace("`", "").strip()
+
+    def header_label(raw: str) -> str:
+        """A column heading: drop the "workspace " qualifier so `admin` keys as `admin`."""
+        return value_label(raw).replace("workspace", "").strip()
+
+    header = [header_label(cell) for cell in cells(rows[0])][2:]
+    grid: dict[tuple[str, str, str], bool] = {}
+    for line in rows[2:]:  # rows[1] is the |---| separator
+        values = cells(line)
+        action = value_label(values[0])
+        visibility = value_label(values[1])
+        for column_label, value in zip(header, values[2:], strict=True):
+            assert value in {ALLOW, DENY}, (
+                f"unexpected cell {value!r} in the note table; "
+                f"only {ALLOW} and {DENY} are meaningful"
+            )
+            grid[(action, visibility, column_label)] = value == ALLOW
+    return grid
 
 
 def _parse_grid(region: str, heading: str) -> dict[tuple[str, str], bool]:
@@ -174,6 +248,94 @@ def test_the_renderer_is_not_vacuous() -> None:
         assert f"`{action.value}`" in output
 
 
+def test_the_note_table_matches_the_code(note_region: str) -> None:
+    """Every cell of §2.3, parsed from the document, against `authorize_note`.
+
+    The expectation is computed the same way the renderer computes it - ``is_author=True`` with
+    the weakest role for the author column, ``is_author=False`` for the role columns - because
+    that is what the column headings *claim*. A test that computed the author column with an
+    owner's role would agree with a renderer that did the same and both would be wrong about what
+    the document says.
+    """
+    grid = _parse_note_grid(note_region)
+    expected: dict[tuple[str, str, str], bool] = {}
+    for action in NoteAction:
+        for visibility in Visibility:
+            expected[(action.value, visibility.value, "author")] = authorize_note(
+                action, visibility, is_author=True, role=Role.MEMBER
+            )
+            for role in Role:
+                expected[(action.value, visibility.value, role.value)] = authorize_note(
+                    action, visibility, is_author=False, role=role
+                )
+
+    assert grid == expected, (
+        "§2.3 of the document disagrees with NOTE_PERMISSIONS. Regenerate it: "
+        "python -m app.scripts.render_permissions --write"
+    )
+
+
+def test_the_note_region_is_byte_identical_to_what_the_renderer_produces(
+    note_region: str,
+) -> None:
+    """Byte identity for the second region, for the reason the first one has it.
+
+    Needed as its own assertion rather than folded into the test above: the grid comparison would
+    pass for a hand-edited table that happened to be equivalent, and the next `--write` would
+    then produce a diff of formatting churn mixed with the policy change.
+    """
+    assert note_region == render_notes().strip(), (
+        "the note-permissions region has been hand-edited. Regenerate it: "
+        "python -m app.scripts.render_permissions --write"
+    )
+
+
+def test_the_note_renderer_is_not_vacuous() -> None:
+    """The note renderer must emit both verdicts, every action, every visibility, every grant.
+
+    The specific vacuity this guards against: a renderer that silently dropped the visibility loop
+    would emit three rows instead of six, and every cell it *did* emit would still match the code,
+    so `test_the_note_table_matches_the_code` would pass on a table missing half the policy.
+    """
+    output = render_notes()
+    assert ALLOW in output and DENY in output, "a grid with only one verdict is not a matrix"
+    for action in NoteAction:
+        assert f"`{action.value}`" in output
+    for visibility in Visibility:
+        assert f"`{visibility.value}`" in output
+    for role in Role:
+        assert f"`{role.value}`" in output
+    assert "`author`" in output
+    # Six data rows: one per (action, visibility). Asserted as a count because the loop above
+    # proves each label appears SOMEWHERE, not that every combination does.
+    data_rows = [line for line in output.splitlines() if line.startswith("| `note:")]
+    assert len(data_rows) == len(NoteAction) * len(Visibility), data_rows
+
+
+def test_the_private_note_rows_grant_nothing_to_any_role(note_region: str) -> None:
+    """**The privacy invariant, asserted against the document a human reads.**
+
+    For every action, the `private` row must deny all three workspace roles. This is the property
+    behind the three cells, stated independently of them: a private note is not reachable by
+    anybody but its author, whatever role they hold.
+
+    It is asserted here as well as in `tests/unit/test_note_permissions.py` deliberately. The
+    unit test would catch a widened cell in the code; this catches a document that *claims* a
+    workspace owner may read private notes, which is the version a reviewer would act on.
+    """
+    grid = _parse_note_grid(note_region)
+    leaks = [
+        (action, role)
+        for action in NoteAction
+        for role in Role
+        if grid[(action.value, Visibility.PRIVATE.value, role.value)]
+    ]
+    assert leaks == [], (
+        f"the document says a non-author may act on a PRIVATE note: {leaks}. If this is "
+        "intentional it is a change to the product's privacy promise, not a documentation fix."
+    )
+
+
 def test_the_document_states_what_is_not_enforced(document: str) -> None:
     """The honesty section has to exist, with the items this phase deliberately left out.
 
@@ -224,7 +386,11 @@ def test_the_renderer_leaves_the_document_unchanged_when_run_again(
 
     from app.scripts.render_permissions import _replace_region
 
-    once = _replace_region(document, render())
-    twice = _replace_region(once, render())
+    def render_both(text: str) -> str:
+        text = _replace_region(text, render(), BEGIN_MARKER, END_MARKER)
+        return _replace_region(text, render_notes(), BEGIN_NOTE_MARKER, END_NOTE_MARKER)
+
+    once = render_both(document)
+    twice = render_both(once)
     assert once == twice
     assert re.search(r"\n\n\n", once) is None, "the renderer introduced a blank-line run"

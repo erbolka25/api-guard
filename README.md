@@ -4,15 +4,94 @@
 
 A secure-by-design FastAPI reference API (multi-tenant Notes) plus a small, bounded security-testing CLI that checks it for OWASP API Top 10 issues.
 
+## What this project demonstrates
+
+Five things, each with the document or the test that proves it. The badge above is the live
+result — test counts are deliberately not written down here, because a number in a README is
+wrong the day after it is written.
+
+- **Object-level authorization (BOLA) enforced in the query, not after the fetch.**
+  `visible_notes_statement` carries the membership join *and* the visibility predicate, so a note
+  the caller may not see is never loaded; there is no `db.get(Note, ...)` anywhere in the
+  codebase (asserted by an AST check, not a substring scan). Every operation with an object id in
+  its path is **required by a test to have a cross-tenant test**, and the named tests are verified
+  to exist so the inventory cannot rot into a list of tests somebody renamed —
+  `test_every_operation_with_an_object_id_has_a_cross_tenant_test` and
+  `test_the_named_cross_tenant_tests_actually_exist` in
+  [`tests/integration/test_notes.py`](tests/integration/test_notes.py). The policy itself is a
+  table keyed on `(action, visibility)`, generated into
+  [SECURITY_ARCHITECTURE §2.3](docs/SECURITY_ARCHITECTURE.md#23-notes-the-object-level-policy-phase-3b)
+  and checked back against the code cell-by-cell.
+- **Refresh-token rotation with reuse detection, and access tokens bound to the session family.**
+  Refresh tokens are opaque random strings stored only as a SHA-256 hash; rotation is single-use
+  and atomic in one conditional `UPDATE` (not in application code), and a replayed token revokes
+  the **whole family** — `test_reusing_a_rotated_token_revokes_the_entire_family`,
+  [`tests/integration/test_refresh.py`](tests/integration/test_refresh.py). Access tokens carry
+  the family id (`fid`), so revoking a family also kills access tokens the logout deny-list never
+  saw: [`tests/integration/test_token_family.py`](tests/integration/test_token_family.py).
+- **Least-privilege database roles, proven by re-running the attack that used to work.** The
+  application connects as a role that owns nothing, can create nothing, and holds `INSERT` +
+  `SELECT` only on the audit table. The three statements that used to erase the audit history are
+  re-run as that role and asserted *with their real error text* —
+  `must be owner of table audit_events`, `permission denied for table audit_events` — in
+  [`tests/integration/test_database_privileges.py`](tests/integration/test_database_privileges.py),
+  alongside a grant map asserted as an **equality** and a backstop test that fails for any table
+  nobody decided about. The whole suite runs as that runtime role, so a missing grant is a red
+  test rather than a 500 after deployment.
+- **Non-vacuity: a control is removed, the suite is re-run, and the damage is recorded.** Every
+  row of the [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md) carries the result of
+  deleting its control — "removing the predicate fails 14 tests", "dropping the triggers fails 5
+  tests" — and each phase's [development log](docs/DEVELOPMENT_LOG.md) entry pastes the real
+  output. This is also where the method's **limits** are recorded rather than hidden: in Phase 3b,
+  widening one policy cell failed seven unit tests and **no integration test at all**, because the
+  scoped query refuses the row before the policy is consulted. Mutation testing is Phase 5
+  precisely because a hand-run probe proves one control at a time.
+- **An honest threat model, with accepted risks instead of a clean bill of health.**
+  [THREAT_MODEL.md](docs/THREAT_MODEL.md) names nine accepted risks (R1–R9), each with its cost
+  and its revisit condition, keeps the designs that turned out to be **wrong** next to what
+  replaced them, and records corrections visibly rather than rewriting them away. The
+  [known limitations](#known-limitations) below are the short version.
+
 > **Nothing here is claimed to be "secure", and that wording is deliberate.** The only claim
 > this project supports is narrower: *the specific checks in the test suite did not find the
 > specific issues they look for.* Each phase's [development log](docs/DEVELOPMENT_LOG.md) entry
-> ends with a "what was not checked" section, and the [known limitations](#known-limitations)
-> below are the short version.
+> ends with a "what was not checked" section.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client["Client"]
+
+    subgraph app["FastAPI application (single uvicorn worker)"]
+        direction TB
+        routes["Routes — app/api/v1<br/>no role checks here"]
+        services["Services — app/services"]
+        policy["Authorization + object policy<br/>app/core/permissions.py"]
+        query["SQLAlchemy — scoped select()"]
+
+        routes --> services
+        services --> policy
+        policy -- "the predicate, not a check after the fetch" --> query
+    end
+
+    db[("PostgreSQL 18 — 127.0.0.1 only<br/>role apiguard_app: owns nothing,<br/>no DDL, audit table INSERT + SELECT")]
+    migrations["alembic<br/>role apiguard_owner:<br/>schema and table grants"]
+    ci["CI on every push and PR:<br/>tests, pip-audit, gitleaks"]
+
+    client -- "bearer access token" --> routes
+    query --> db
+    migrations --> db
+    ci -. "gates merges to main" .-> app
+```
+
+The three database roles, three URLs and three passwords are decision **D7**; the runtime role's
+privileges are re-checked against the live catalog **at start-up**, and in production the app
+refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2c-4, 2d and 2e are done; Phase 3 (authorization) is next.
+**Work in progress.** Phases 0–2e and 3a are done; **3b is in review** (PR #2); 3c is next.
 Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
@@ -27,10 +106,14 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 | 2c-4 | A row per login session carrying `auth_time`, and step-up freshness (RFC 9470) on that endpoint | ✅ |
 | 2d | Full-history secret scan, first push, CI (test / audit / secrets) | ✅ |
 | 2e | Least-privilege database roles: a runtime role that owns nothing, a migration role that owns the schema, and a start-up check | ✅ |
-| 3 | Authorization: workspaces, memberships, notes, the permission matrix | ⚪ next |
+| 3a | Workspaces, memberships, the permission matrix generated from the code | ✅ |
+| 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | 🟡 in review |
+| 3c | Member removal, role changes, ownership transfer, workspace deletion — and the first use of the freshness gate outside security-events | ⚪ next |
 | 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
+
+**Authentication**
 
 - `POST /api/v1/auth/register` — Argon2id, no mass assignment (input schemas are `extra="forbid"`, so `is_platform_admin` → 422)
 - `POST /api/v1/auth/login` — one byte-identical 401 for unknown address, wrong password and deactivated account, with the timing of the unknown-address path equalised
@@ -38,15 +121,30 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - `POST /api/v1/auth/logout` — revokes the refresh family **and** the access token used to make the request
 - `GET /api/v1/users/me` — a three-field allow-list, resolved from the token in exactly one place in the codebase
 - `GET /api/v1/users/me/security-events` — the caller's own sign-ins, failed sign-ins, sign-outs and detected token reuse; keyset pagination, no user identifier anywhere in the route, and a **recent password verification** required (step-up, RFC 9470)
+
+**Tenancy and authorization**
+
+- `POST /api/v1/workspaces` — the creator becomes its `owner`
+- `GET /api/v1/workspaces` — only the caller's own memberships
+- `GET /api/v1/workspaces/{id}` — a non-member gets a **404 that is byte-identical** to a nonexistent workspace, because the membership predicate is in the query's `WHERE` clause
+- `POST /api/v1/workspaces/{id}/members` — the role to be granted is checked against a **second** table (`ASSIGNABLE_ROLES`), so an admin legitimately calling this endpoint still cannot grant `admin` or `owner`
+- `POST /api/v1/notes`, `GET /api/v1/notes?workspace_id=…`, `GET|PATCH|DELETE /api/v1/notes/{id}` — object-level authorization per row: a private note is invisible to everyone but its author (workspace owners and admins included, **existence included**), editing is author-only at both visibilities, and deletion is the author or a moderator for workspace-visible notes only
+- Roles are **workspace-scoped**: `admin` in workspace A has no privileges in workspace B (D1)
+
+**Platform**
+
 - `GET /api/v1/health` and the readiness probe
 - The application connects to PostgreSQL as a role that **owns nothing and can create nothing**, holds `INSERT` and `SELECT` only on the audit table, and it **asks the database to confirm that at start-up** rather than trusting the setup script — refusing to serve in production if the answer is wrong
-- 417 tests (180 unit, 237 integration), `ruff` clean, `alembic check` clean, `pip-audit` clean on both locks — all three re-run by CI on every push, every pull request, and weekly
+- Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
+- `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: workspaces, notes, anything multi-tenant, and the CLI. Phase 3 onwards.
+Not built yet: the destructive workspace actions (3c), request-body ceilings and security headers
+(Phase 4), the security test suite (Phase 5) and the CLI (Phase 6).
 
 ### Security design, in one place each
 
 - [Threat model](docs/THREAT_MODEL.md) — threats, trust boundaries, and every accepted risk with its revisit condition. It also keeps the **corrections**: designs that were wrong, why, and what replaced them.
+- [Security architecture](docs/SECURITY_ARCHITECTURE.md) — the authorization model, the permission matrices **generated from the code**, the 404-versus-403 rules, and what is explicitly *not* enforced yet.
 - [OWASP API Top 10 / ASVS 5.0 mapping](docs/OWASP_MAPPING.md) — each control, its status, and the test that would fail if the control were removed.
 
 ## What this project is (and is not)
@@ -58,6 +156,17 @@ It is **not** a penetration-testing service or a general-purpose scanner:
 - The CLI only targets `localhost` or the isolated Docker lab in [`lab/`](lab/README.md).
 - It has no brute-force, password spraying, DoS, evasion, persistence or exfiltration features, and none will be added.
 - Passing its checks does **not** mean an application is "secure". It means the specific checks it runs did not find the specific issues they look for.
+
+## How this was built
+
+I (Erbol) designed the project, made and own the security decisions, and reviewed every change.
+The code was implemented with [Claude Code](https://claude.com/claude-code) as the coding agent,
+working one phase at a time against a written definition of done. Each phase lands on its own
+branch as a pull request I review and merge, with branch protection and three required CI checks
+on `main`; the reasoning, the real command output, the mistakes and the things that were *not*
+checked are recorded in [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md), newest entry first.
+Corrections to that log are made visibly rather than silently (decision D12) — it is evidence, and
+evidence is append-only.
 
 ## Setup (Windows PowerShell, from a clean clone)
 
@@ -85,7 +194,9 @@ Copy-Item .env.example .env
 .venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(64))"   # -> SECRET_KEY
 notepad .env
 
-# 3. Database (PostgreSQL on 127.0.0.1 only; also creates the separate *_test database)
+# 3. Database (PostgreSQL on 127.0.0.1 only). On first volume creation the init scripts run
+#    once: they create the separate *_test database, create the two non-superuser roles, and
+#    set "grant nothing by default" on new tables. One pass, nothing to re-run.
 docker compose up -d
 docker compose ps        # wait until the db service shows "healthy"
 
@@ -93,21 +204,17 @@ docker compose ps        # wait until the db service shows "healthy"
 #    MIGRATION_DATABASE_URL / TEST_MIGRATION_DATABASE_URL. There is deliberately no fallback
 #    to DATABASE_URL: a fallback would let a machine that forgot the variable migrate as the
 #    runtime role and leave every table owned by it, silently, reporting success.
+#    Each migration also GRANTS on the tables it creates (decision D10), so after this the
+#    runtime role has exactly the privileges the schema version calls for.
 .venv\Scripts\alembic.exe upgrade head
 .venv\Scripts\alembic.exe -x db=test upgrade head
 
-# 5. Grant the runtime role its table privileges, now that the tables exist. The script ran
-#    once automatically when the volume was created — before there was anything to grant on —
-#    so it runs again here, and after any later migration that adds a table. Idempotent and
-#    self-repairing: re-running it also REMOVES a privilege somebody granted by hand.
-docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh
-
-# 6. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
+# 5. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
 .venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 
-# 7. Tests and lint
+# 6. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
-.venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-5)
+.venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-4)
 .venv\Scripts\ruff.exe check .
 ```
 
@@ -120,13 +227,29 @@ Dependencies:
 
 Notes:
 
+- **Table privileges live in the migrations, not in the setup script** (decision D10). A grant is
+  therefore versioned with the schema that needs it and visible in the pull request that adds the
+  table, and a fresh volume needs **one** bootstrap pass rather than two. The cost is named: the
+  old script could *repair* a role somebody widened by hand, and a migration runs once and cannot.
+  Detection replaces repair — `test_the_runtime_role_holds_exactly_the_expected_grants` asserts the
+  grant map as an **equality**, so an extra privilege fails just as loudly as a missing one, and
+  `test_every_table_in_the_schema_is_accounted_for` catches a table nobody decided about.
+- `docker compose exec db /docker-entrypoint-initdb.d/02-create-roles.sh` is still there and still
+  idempotent, but it is now a **repair tool**, not a setup step: run it only to restore a role, an
+  ownership change or a schema privilege that was altered by hand.
 - The test database is created by `docker/postgres/init/01-create-test-db.sh` **only when the volume is first created**. If you change `POSTGRES_TEST_DB` later, recreate the volume with `docker compose down -v`. That **deletes all dev data**.
 - Integration tests refuse to run unless `TEST_DATABASE_URL` points to a database whose name ends in `_test` and differs from the dev database.
-- **The test suite runs as the runtime role**, the same one production uses. That is deliberate: a grant the code needs and does not have is then a failing test rather than a 500 after deployment. Nine tests are marked `db_owner` and connect as the schema owner instead — six because their subject is a database trigger that only fires for a role that *holds* the privilege, three because deleting a user is an operator's act the application never performs. The reason is written next to each one.
-- **After a migration that adds a table, re-run the role script** (step 5). Default privileges deliberately grant nothing on a new table, so `tests/integration/test_database_privileges.py` fails first and names it, and a forgotten grant shows up as a red test instead of a `permission denied` in production.
+- **The test suite runs as the runtime role**, the same one production uses. That is deliberate: a
+  grant the code needs and does not have is then a failing test rather than a 500 after
+  deployment. A handful of tests carry `@pytest.mark.db_owner` and connect as the schema owner
+  instead, and there is exactly **one** acceptable reason, written at the top of
+  `tests/integration/conftest.py`: the test's *subject* is a database mechanism that only becomes
+  operative for a role that holds the privilege (the append-only trigger, which as the runtime
+  role is never reached because a `GRANT` refuses the statement first). "The test fails otherwise"
+  is not a reason, and neither is "the *setup* needs a privilege the app lacks" — **escalate the
+  setup step, not the test.**
 - `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, `CORS_ORIGINS` containing `*`, or `RATE_LIMIT_ENABLED=false`. It also refuses, in **every** environment, if a `TRUSTED_PROXIES` entry is not a valid IP address.
-- The auth routes are rate limited per source address, and `/auth/login` additionally per email address (failed attempts only). `X-Forwarded-For` is **ignored** unless the direct peer is listed in `TRUSTED_PROXIES`, which is empty by default — so behind a reverse proxy you must set it, or every request will be attributed to the proxy and all your users will share one bucket. The limiter's state is **per process**, so the MVP runs with a single uvicorn worker (accepted risk R4).
-
+- The auth routes are rate limited per source address, and `/auth/login` additionally per email address (failed attempts only). Note writes are limited per caller. `X-Forwarded-For` is **ignored** unless the direct peer is listed in `TRUSTED_PROXIES`, which is empty by default — so behind a reverse proxy you must set it, or every request will be attributed to the proxy and all your users will share one bucket. The limiter's state is **per process**, so the MVP runs with a single uvicorn worker (accepted risk R4).
 
 ## Scheduled maintenance: expired token cleanup
 
@@ -183,10 +306,23 @@ There is also **no tamper-evidence**: no second copy, no off-host shipping, no h
 actor who does hold the owner's credential leaves no trace of the edit. Full statement in
 [THREAT_MODEL](docs/THREAT_MODEL.md) under "What remains of T2.10".
 
+**A workspace owner cannot see, moderate or even discover a member's private note.** That is the
+design, not a gap (and it has no consent or break-glass path): a privacy control with an
+administrative exception is not a privacy control, and because roles are grantable, "owners may
+read private notes" would make *becoming an owner* the way to read them. The cost is real and
+accepted — an organisation with a legal duty to inspect everything in its workspaces cannot meet
+it with this design. Argued in
+[SECURITY_ARCHITECTURE §2.3](docs/SECURITY_ARCHITECTURE.md#23-notes-the-object-level-policy-phase-3b)
+and recorded in [THREAT_MODEL](docs/THREAT_MODEL.md) under T1.6.
+
 **One runtime role reaches both the development and the test database** (accepted risk **R8**):
 the split is runtime-versus-migration, not per-database. Both hold fixtures and fake users on a
 port published to `127.0.0.1` only, and making it per-database would stop the test suite running
 as the role production uses — which is the property the phase was moved earlier to get.
+
+**No global request-body ceiling yet.** Field bounds are enforced in three places, but a large
+body aimed at `POST /notes` is read and parsed before any of them apply. Phase 4b, and the honest
+limit of Phase 3b's answer to T4.2.
 
 Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MODEL.md#8-known-residual-risks-accepted-for-mvp)):
 
@@ -207,13 +343,16 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   login, logout and reuse detection, forever, with nothing measuring it. Deferred to Phase 7/8,
   because retention is a deployment decision and building the mechanism first would quietly
   become the policy.
-- **R8** — one runtime role has `CONNECT` on both the development and the test database. Per-database
-  roles would double the credentials and stop the suite running as production's role; the suite
-  refuses to start unless `TEST_DATABASE_URL` names a `*_test` database that differs from the dev one.
 - **R7** — a thief holding a stolen access token can read the owner's security-events page until
   detection fires. Narrowed by 2c-4's freshness gate to roughly the first 10 minutes after the
   login that produced the stolen session, and **not closed**: a token stolen inside that window
   is fresh by construction. A thief who stole the *password* passes every gate.
+- **R8** — one runtime role has `CONNECT` on both the development and the test database. Per-database
+  roles would double the credentials and stop the suite running as production's role; the suite
+  refuses to start unless `TEST_DATABASE_URL` names a `*_test` database that differs from the dev one.
+- **R9** — `POST /workspaces/{id}/members` answers differently for a registered and an
+  unregistered address, so a workspace admin can test whether an email has an account here. The
+  alternative is an invitation flow with out-of-band delivery, which this project does not have.
 
 Also true, and smaller:
 
@@ -222,13 +361,20 @@ Also true, and smaller:
 - The dependency lock does **not** pin hashes yet (`--require-hashes` is Phase 7), so the audit
   protects against known-vulnerable *versions* and not against a tampered artifact.
 - No breached-password check (ASVS 6.2.4/6.2.12). Open gap, not scheduled.
+- Ordinary note edits are **not** audited by decision, so there is no record of what a note used
+  to say — only of visibility changes and deletions.
 - No load or denial-of-service testing, by project rule. The CLI will never gain brute-force,
   spraying, DoS, evasion, persistence or exfiltration features.
 
 ## Docs
 
 - [Threat model](docs/THREAT_MODEL.md)
+- [Security architecture](docs/SECURITY_ARCHITECTURE.md) — permission matrices generated from the code and checked back against it
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
+
+## License
+
+[MIT](LICENSE).

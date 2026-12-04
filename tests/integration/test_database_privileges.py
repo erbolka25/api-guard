@@ -96,6 +96,19 @@ EXPECTED_GRANTS: dict[str, set[str]] = {
     # what the table could support.
     "workspaces": {"SELECT", "INSERT"},
     "workspace_memberships": {"SELECT", "INSERT"},
+    # Phase 3b, granted by migration 0010. **All four, and this is the first table where the
+    # runtime role can destroy user data.**
+    #
+    # Each privilege answers to an endpoint: SELECT is the scoped fetch that every read, edit and
+    # delete performs first; INSERT is POST /notes; UPDATE is PATCH; DELETE is DELETE. Unlike the
+    # two rows above, nothing is being withheld here - the endpoints exist, so the privileges do.
+    #
+    # Worth stating rather than passing over, because it is the honest limit of the privilege
+    # split: an attacker holding the app credential can delete every note in the database. What
+    # they cannot do is delete the record that they did - `audit_events` above is SELECT+INSERT,
+    # and the append-only trigger refuses DELETE to any role that is not the schema owner. The
+    # privilege model does not prevent this damage; it prevents the damage from being quiet.
+    "notes": {"SELECT", "INSERT", "UPDATE", "DELETE"},
 }
 
 # Tables that must grant the runtime role NOTHING AT ALL. alembic_version is read only by
