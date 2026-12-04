@@ -75,6 +75,14 @@ project** for a CS student: explain the security reasoning behind decisions, not
   terminal), and uncommitted work has no history, no diff to review and nothing to roll back to;
   the next session has to re-read and re-verify all of it before it can trust any of it. Commit
   as each piece becomes coherent, not once at the end.
+- **`README.md` is updated in every phase PR.** It is the only document most readers will ever
+  open, so a stale README is the project's most-read inaccuracy: it claimed "Phase 3 is next" and
+  described a setup step that decision D10 had deleted while both phases were already merged or in
+  review. The PR that changes behaviour is the only moment when the person changing it still knows
+  what moved. What to check each time: the phase table and status line, the "what works today"
+  endpoint list, the setup steps, the known-limitations and accepted-risk lists, and the links.
+  **Never put a test count or any other number that drifts in `README.md`** — point at the CI
+  badge, which is the live answer.
 - **Update `docs/DEVELOPMENT_LOG.md` at the end of each session** with *real* results: the actual
   command output, decisions with their reasoning, problems found and how they were fixed, and
   the next task. Newest entry at the top, dated.
