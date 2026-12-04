@@ -993,6 +993,45 @@ endpoint and R9 closes rather than narrows.
 
 ---
 
+### Private notes are invisible to workspace owners, existence included (owner's decision, 2026-12-04)
+
+Recorded here as a **deliberate privacy-by-design decision with an accepted cost**, not as a
+residual risk and not as an open question. It was raised as one after Phase 3b - should a
+workspace owner have *some* path to a member's private note, perhaps with the member's consent? -
+and the answer is **no, and there is no consent path either**.
+
+**What the decision is.** A note marked `private` is readable, editable and deletable by its
+author and by nobody else. Not by the workspace's `owner`, not by its `admin`s. And the refusal is
+a **404, not a 403**: the visibility predicate is inside the scoped query, so the row is never
+loaded and the caller is not told it exists. Existence, creation time and count are as hidden as
+the content. There is no override, no break-glass role, no "owner may request access" flow, and no
+per-note sharing mechanism (see the Phase 3b roadmap entry: if sharing is ever wanted it should
+*replace* `visibility`, not join it).
+
+**Why.** Three reasons, in order of weight:
+
+1. A privacy control with an administrative exception is not a privacy control. The user-facing
+   promise "private means only you" has to be true in the only case where it matters - when
+   somebody with authority over the workspace wants to read it.
+2. **Roles are grantable** (section 2.2 of `SECURITY_ARCHITECTURE.md`: an owner may grant `owner`).
+   So "owners may read private notes" does not mean "the owner may read them" - it means
+   *becoming* an owner is the way to read them, and the escalation path is a legitimate API call.
+3. A consent path is a worse control than it looks. It needs a request object, a notification
+   channel this project does not have, an expiry, an audit trail of its own, and a revocation
+   story - and under organisational pressure "please approve my access request" is not consent in
+   any meaningful sense. The explicit, already-audited alternative is for the author to set
+   `visibility=workspace`, which is one deliberate act with a recorded before-and-after.
+
+**The cost, stated rather than implied.** A workspace owner cannot moderate, review, or even
+*discover* content they may be nominally responsible for while it is private. A deployment with a
+legal or regulatory duty to inspect everything in its workspaces **cannot meet that duty with
+this design**. The answer for such a deployment is a declared, audited, user-visible access path -
+a different product decision - and not a quiet exception in `NOTE_PERMISSIONS`. T1.6 above is the
+threat this closes; this entry is the standing decision behind it.
+
+**Revisit when** there is a real multi-organisation deployment with a compliance requirement that
+names inspection. Until then the design does not change, and the cost is accepted.
+
 ---
 
 ## 9. Recorded hardening, not scheduled
