@@ -4,7 +4,108 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-03 (latest) — Phase 3b: notes and object-level authorization (BOLA)
+## 2026-12-04 (latest) — README made accurate, the private-note decision recorded, MIT licence
+
+Docs only, no code changed, on branch `phase-3b` **before PR #2 is merged**. Three commits:
+`21e704f` (licence), `4ab8108` (threat model), `b01da7b` (README + CLAUDE.md).
+
+### The README was the project's most-read inaccuracy
+
+It had drifted in four places, and every one of them was something a reader would have believed:
+
+- **"Phase 3 (authorization) is next"** and `3 | ... | ⚪ next`, while 3a was merged and 3b was in
+  review. "Not built yet: workspaces, notes, anything multi-tenant" described a repository that
+  had both, with 10 endpoints serving them.
+- **Setup step 5 told the reader to re-run `02-create-roles.sh` after every migration**, which
+  decision **D10** deleted two days earlier - table grants moved into the migrations. Following
+  the README would not have broken anything (the script is idempotent and now makes no table
+  grants), which is the quieter failure: the step does nothing, so nobody finds out it is wrong.
+- **"417 tests (180 unit, 237 integration)"** - the real number was 693 - and **"Nine tests are
+  marked `db_owner` ... six because ..., three because ..."**, which described the arrangement
+  deleted on 2026-12-02 when the three deleted-subject tests were rebuilt as `writes_committed`.
+  There are **seven**, and one acceptable reason.
+- **`docs/SECURITY_ARCHITECTURE.md` was not linked at all**, in either the design section or the
+  docs list, although Phase 3a generates half of it from the code.
+
+Both counts are now **gone rather than corrected**, and that is the rule added to `CLAUDE.md`
+(*"README is updated in every phase PR"*, with *"never put a test count or any other number that
+drifts in README.md"*): the badge is the live answer, and a number copied into prose is wrong on
+the next commit without anything going red. The phase table, the endpoint list, the setup steps,
+the limitations and the links are now the per-PR checklist.
+
+### What was added
+
+- **"What this project demonstrates"** at the top - five claims, each naming the test file or the
+  document that proves it, because a claim a recruiter cannot click is a claim.
+- **A Mermaid architecture diagram** (client → routes → services → policy → scoped `select()` →
+  PostgreSQL as `apiguard_app`, with alembic as `apiguard_owner` and CI gating merges). The one
+  idea it has to carry is that the authorization is **the predicate in the query**, not a check
+  after the fetch, so that is the labelled edge. Verified to render on GitHub by opening the file
+  on the branch, not assumed - Mermaid fails as an error box, not as a missing picture.
+- **"How this was built"**: the design and the security decisions are the owner's, the
+  implementation was done with a coding agent, every phase goes through a PR, CI and this log.
+  Stated plainly, because a reader who finds that out elsewhere will discount everything else.
+- **An MIT `LICENSE`** (2026, Erbolbek). A public repository with no licence file is "all rights
+  reserved" by default: readable, but with no permission to use or adapt anything.
+- **Eight repository topics** via `gh repo edit`: `fastapi`, `python`, `owasp`, `api-security`,
+  `postgresql`, `jwt`, `security-testing`, `sqlalchemy`.
+
+### The private-note decision, recorded where decisions live
+
+The owner's answer (2026-12-04) to the question Phase 3b left open: **no owner access path to a
+member's private note, and no consent path either.** T1.6 already held the threat and
+`SECURITY_ARCHITECTURE.md` §2.3 the policy; what was missing was the standing decision, now in
+`THREAT_MODEL.md` at the end of section 8. The argument that was not written down before is the
+third one: a consent flow needs a request object, a notification channel this project does not
+have, an expiry, its own audit trail and a revocation story - and under organisational pressure
+"please approve my access request" is not consent. The cost is stated as a cost: a deployment with
+a duty to inspect its workspaces **cannot meet it with this design**.
+
+### Verification (real output)
+
+Local, before pushing:
+
+```
+$ .venv\Scripts\python.exe -m pytest -m "not integration" -q
+280 passed, 413 deselected in 12.02s
+```
+
+Every relative link and anchor in the README was resolved against the files on disk (32 links,
+0 problems) - an anchor like `#23-notes-the-object-level-policy-phase-3b` is exactly the kind of
+thing that rots silently.
+
+CI on PR #2 after the push, run `47268956374`, **all three checks green**:
+
+```
+test (py3.13 + postgres 18)     pass    2m16s
+audit (pip-audit, both locks)   pass    31s
+secrets (gitleaks, full history) pass   11s
+```
+
+From the test job's log:
+
+```
+ruff check .
+All checks passed!
+...
+693 passed in 96.93s (0:01:36)
+```
+
+**Not run this session:** the integration suite locally (Docker Desktop was not running; CI ran
+it on Linux against PostgreSQL 18), and `pip-audit` by hand - no dependency changed, and CI's
+`audit` job ran it on both locks.
+
+**Not done:** `pyproject.toml` still has no `license` field, and GitHub still reports the
+repository as unlicensed, because it reads `LICENSE` from the **default branch** - both resolve
+when PR #2 merges. PR #2 is **not merged**; that is the owner's call.
+
+**Next:** Phase 3c - member removal, role changes, ownership transfer, workspace deletion, and the
+first use of the 2c-4 freshness gate outside security-events. Its first chore is the owner's
+decision: extract the keyset cursor codec into `app/core/pagination.py` (rule of three).
+
+---
+
+## 2026-12-03 — Phase 3b: notes and object-level authorization (BOLA)
 
 Branch `phase-3b`, opened as a pull request and **not merged**. **693 tests pass** (517 before
 this phase, 176 added). Real output at the foot of this entry.
