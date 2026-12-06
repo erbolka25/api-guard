@@ -100,6 +100,16 @@ EXPECTED_MATRIX: dict[tuple[Role, Action], bool] = {
     (Role.OWNER, Action.MEMBER_ADD): True,
     (Role.ADMIN, Action.MEMBER_ADD): True,
     (Role.MEMBER, Action.MEMBER_ADD): False,
+    # Phase 3b. Every role may write a note in a workspace they belong to - a `member` who could
+    # not would be a spectator - and every role may ask for the list. Both rows are all-yes, and
+    # both are still decisions: what a caller may do TO a note once it exists is the object-level
+    # policy's question (see tests/unit/test_note_permissions.py), not this table's.
+    (Role.OWNER, Action.NOTE_CREATE): True,
+    (Role.ADMIN, Action.NOTE_CREATE): True,
+    (Role.MEMBER, Action.NOTE_CREATE): True,
+    (Role.OWNER, Action.NOTE_LIST): True,
+    (Role.ADMIN, Action.NOTE_LIST): True,
+    (Role.MEMBER, Action.NOTE_LIST): True,
 }
 
 

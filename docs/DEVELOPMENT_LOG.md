@@ -4,7 +4,383 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-03 (latest) — Phase 3a closed out: the pull request, and the first `pull_request` CI run
+## 2026-12-04 (latest) — README made accurate, the private-note decision recorded, MIT licence
+
+Docs only, no code changed, on branch `phase-3b` **before PR #2 is merged**. Three commits:
+`21e704f` (licence), `4ab8108` (threat model), `b01da7b` (README + CLAUDE.md).
+
+### The README was the project's most-read inaccuracy
+
+It had drifted in four places, and every one of them was something a reader would have believed:
+
+- **"Phase 3 (authorization) is next"** and `3 | ... | ⚪ next`, while 3a was merged and 3b was in
+  review. "Not built yet: workspaces, notes, anything multi-tenant" described a repository that
+  had both, with 10 endpoints serving them.
+- **Setup step 5 told the reader to re-run `02-create-roles.sh` after every migration**, which
+  decision **D10** deleted two days earlier - table grants moved into the migrations. Following
+  the README would not have broken anything (the script is idempotent and now makes no table
+  grants), which is the quieter failure: the step does nothing, so nobody finds out it is wrong.
+- **"417 tests (180 unit, 237 integration)"** - the real number was 693 - and **"Nine tests are
+  marked `db_owner` ... six because ..., three because ..."**, which described the arrangement
+  deleted on 2026-12-02 when the three deleted-subject tests were rebuilt as `writes_committed`.
+  There are **seven**, and one acceptable reason.
+- **`docs/SECURITY_ARCHITECTURE.md` was not linked at all**, in either the design section or the
+  docs list, although Phase 3a generates half of it from the code.
+
+Both counts are now **gone rather than corrected**, and that is the rule added to `CLAUDE.md`
+(*"README is updated in every phase PR"*, with *"never put a test count or any other number that
+drifts in README.md"*): the badge is the live answer, and a number copied into prose is wrong on
+the next commit without anything going red. The phase table, the endpoint list, the setup steps,
+the limitations and the links are now the per-PR checklist.
+
+### What was added
+
+- **"What this project demonstrates"** at the top - five claims, each naming the test file or the
+  document that proves it, because a claim a recruiter cannot click is a claim.
+- **A Mermaid architecture diagram** (client → routes → services → policy → scoped `select()` →
+  PostgreSQL as `apiguard_app`, with alembic as `apiguard_owner` and CI gating merges). The one
+  idea it has to carry is that the authorization is **the predicate in the query**, not a check
+  after the fetch, so that is the labelled edge. Verified to render on GitHub by opening the file
+  on the branch, not assumed - Mermaid fails as an error box, not as a missing picture.
+- **"How this was built"**: the design and the security decisions are the owner's, the
+  implementation was done with a coding agent, every phase goes through a PR, CI and this log.
+  Stated plainly, because a reader who finds that out elsewhere will discount everything else.
+- **An MIT `LICENSE`** (2026, Erbolbek). A public repository with no licence file is "all rights
+  reserved" by default: readable, but with no permission to use or adapt anything.
+- **Eight repository topics** via `gh repo edit`: `fastapi`, `python`, `owasp`, `api-security`,
+  `postgresql`, `jwt`, `security-testing`, `sqlalchemy`.
+
+### The private-note decision, recorded where decisions live
+
+The owner's answer (2026-12-04) to the question Phase 3b left open: **no owner access path to a
+member's private note, and no consent path either.** T1.6 already held the threat and
+`SECURITY_ARCHITECTURE.md` §2.3 the policy; what was missing was the standing decision, now in
+`THREAT_MODEL.md` at the end of section 8. The argument that was not written down before is the
+third one: a consent flow needs a request object, a notification channel this project does not
+have, an expiry, its own audit trail and a revocation story - and under organisational pressure
+"please approve my access request" is not consent. The cost is stated as a cost: a deployment with
+a duty to inspect its workspaces **cannot meet it with this design**.
+
+### Verification (real output)
+
+Local, before pushing:
+
+```
+$ .venv\Scripts\python.exe -m pytest -m "not integration" -q
+280 passed, 413 deselected in 12.02s
+```
+
+Every relative link and anchor in the README was resolved against the files on disk (32 links,
+0 problems) - an anchor like `#23-notes-the-object-level-policy-phase-3b` is exactly the kind of
+thing that rots silently.
+
+CI on PR #2 after the push, run `47268956374`, **all three checks green**:
+
+```
+test (py3.13 + postgres 18)     pass    2m16s
+audit (pip-audit, both locks)   pass    31s
+secrets (gitleaks, full history) pass   11s
+```
+
+From the test job's log:
+
+```
+ruff check .
+All checks passed!
+...
+693 passed in 96.93s (0:01:36)
+```
+
+**Not run this session:** the integration suite locally (Docker Desktop was not running; CI ran
+it on Linux against PostgreSQL 18), and `pip-audit` by hand - no dependency changed, and CI's
+`audit` job ran it on both locks.
+
+**Not done:** `pyproject.toml` still has no `license` field, and GitHub still reports the
+repository as unlicensed, because it reads `LICENSE` from the **default branch** - both resolve
+when PR #2 merges. PR #2 is **not merged**; that is the owner's call.
+
+**Next:** Phase 3c - member removal, role changes, ownership transfer, workspace deletion, and the
+first use of the 2c-4 freshness gate outside security-events. Its first chore is the owner's
+decision: extract the keyset cursor codec into `app/core/pagination.py` (rule of three).
+
+---
+
+## 2026-12-03 — Phase 3b: notes and object-level authorization (BOLA)
+
+Branch `phase-3b`, opened as a pull request and **not merged**. **693 tests pass** (517 before
+this phase, 176 added). Real output at the foot of this entry.
+
+Also in this session, before any of it: **branch protection on `main` is active and proved**, and
+the owner's two decisions are recorded as **D8** (resolved) and **D12** (visible log corrections).
+
+### Step 0 — branch protection, proved rather than assumed
+
+The repository went public and PR #1 was merged (`eb9c10d`), so D8's deferral expired. Protection
+was applied and then *tested*, because a setting that has not refused anything is a setting
+nobody has checked:
+
+```
+$ git commit --allow-empty -m "test: prove branch protection rejects a direct push to main"
+$ git push origin main
+remote: error: GH006: Protected branch update failed for refs/heads/main.
+remote:
+remote: - 3 of 3 required status checks are expected.
+ ! [remote rejected] main -> main (protected branch hook declined)
+```
+
+Settings: the three CI checks required, `strict` (a branch must be up to date before merge),
+force-push and deletion blocked, **`enforce_admins: true`**, and **PR reviews deliberately not
+required**.
+
+Two of those are worth the words. **`enforce_admins`** is the difference between protection and
+advice: without it the owner bypasses every rule, and the push above would have *succeeded* -
+the proof would have "passed" by proving nothing. **Reviews are not required** because the owner
+is the only human and GitHub will not let an author approve their own pull request, so requiring
+one review would make `main` unmergeable. The cost is named: nothing but CI reviews a change, so
+the checks *are* the review, and weakening them weakens everything.
+
+### The phase in one idea: fetch-and-authorize, not fetch-then-check
+
+Phase 3a's risk was **API5** - a missing role check on the eleventh endpoint. Phase 3b's is
+**API1**, and the omission is *smaller*, which is why it is worse. The natural way to write a note
+endpoint is two steps:
+
+```python
+note = db.get(Note, note_id)          # step 1: load the object
+if note.owner_user_id != user.id:     # step 2: check whose it is
+    raise Forbidden
+```
+
+That code is correct. It is also the most common source of real BOLA findings, for three
+structural reasons:
+
+1. **Step 2 is optional and step 1 is not.** Step 1 is required for the endpoint to do anything,
+   so it is never forgotten. Step 2 does not affect the happy path - delete it and every test
+   written from the user's point of view still passes, the feature still works, and the endpoint
+   now serves every note in the database. A control whose absence is invisible in testing is a
+   control that will eventually be absent.
+2. **It has to be repeated once per handler.** Four endpoints, four copies; API1 is a bug of
+   omission, and the fourth copy is the one that ships without it.
+3. **The intermediate value is the vulnerability.** After step 1 the handler is *holding* another
+   tenant's row. A log line, an early return, an exception renderer, a refactor that moves the
+   check into a branch - each is a way to leak it. The object does not need to be returned to
+   leak; being loaded is enough.
+
+So `visible_notes_statement` carries **both** predicates - the membership join and the visibility
+test - and every read in the module starts from it. There is no `db.get(Note, ...)` anywhere in
+the codebase and no function that loads a note without the predicates, *not even "for internal
+use"*, because the existence of such a function is what a future handler would call.
+
+The consequence: a missing check cannot be a bug here, because there is no step at which the check
+is a separate statement that could be removed. Removing a predicate changes the **query** - one
+line, in one function, used by four endpoints - and thirteen or eleven tests fail at once.
+
+### The decision most likely to be argued with: owners cannot read private notes
+
+A `private` note is readable by its author and **nobody else** - not the workspace's owner, not
+its admins. The case *for* an administrative exception is real (it is their workspace, they may
+be accountable for its contents, and every corporate tool works that way), and it was rejected
+for three reasons that compound:
+
+1. **A privacy control with an administrative exception is not a privacy control.** If the product
+   offers "private", a user reads that as "nobody else sees this". If an owner can read it, the
+   honest label is "private from your colleagues" - and users would behave differently if they
+   knew. Promising confidentiality and quietly excepting the most powerful account is the worst of
+   both: the data is exposed *and* the user has been told it is not.
+2. **It would make workspace ownership a data-exfiltration path.** Roles are grantable - an owner
+   may grant `owner` - so "owners may read private notes" means *the way to read somebody's
+   private notes is to become an owner*, which the current owner can arrange with one
+   `member_added` event. The blast radius of a compromised owner account grows from "the shared
+   content of this workspace" to "everything anybody ever wrote in it", retroactively.
+3. **The alternative exists and is visible.** A user who wants their note moderatable sets
+   `visibility=workspace`. That is an explicit act, it is audited, and it leaves the decision with
+   the person whose content it is.
+
+**The cost, stated and not minimised:** a workspace owner cannot moderate, review or export
+content they are nominally responsible for while it is private, and **cannot discover that it
+exists** - the scoped query makes it a 404, so it is invisible rather than forbidden. An
+organisation with a legal duty to inspect everything in its workspaces cannot meet it with this
+design. The right answer for such a deployment is not a back door in the policy table; it is a
+declared, audited, consent-visible access path, which would be a feature with its own threat
+model.
+
+**Editing is author-only at both visibilities**, which is the asymmetry with deletion. An admin who
+could edit a colleague's note could alter what that person is recorded as having written, under
+their name, with only `updated_at` to suggest it happened. That is attribution forgery, not
+moderation - and the moderation need ("something must be done about this note") is served by
+deletion, which removes content without rewriting authorship.
+
+### Why the policy is a table keyed on (action, visibility)
+
+Three actions x two visibilities is **six** decisions. Written as conditionals they would sit in
+three service functions, each reading plausibly on its own, with nothing listing them. The
+specific bug that produces is worth naming because it looks finished:
+
+```python
+if is_author or role in (Role.OWNER, Role.ADMIN):   # moderation branch
+    delete(note)
+```
+
+That grants a workspace owner the right to delete a **private** note, because the branch tests the
+*role* without re-testing the *visibility*. One missing conjunct. Here it is not expressible:
+`(DELETE, PRIVATE)` and `(DELETE, WORKSPACE)` are two different keys with two different answers,
+so the visibility cannot be forgotten - it is **half of the lookup**.
+
+### 404 covers three cases, and the third is the interesting one
+
+Not visible → **404**, byte-identical for: no such note, a note in another tenant, and **a private
+note belonging to a colleague in the caller's own workspace**. A 403 on the third would confirm
+the note exists, letting a workspace owner walk the id space and learn how many private notes a
+colleague keeps and when they were written, without reading one.
+
+Visible but not permitted → **403**. A workspace note the caller may read but not edit is already
+in their list, so 403 discloses nothing new and tells a correct client not to retry; a 404 there
+would be a lie about an object they can see.
+
+### Audit: two of four note operations, and the exemptions are arguments
+
+| Operation | Audited? | Why |
+|---|---|---|
+| `DELETE` | yes - `note_deleted` | destructive, irreversible, and the **only** operation in the API where a user acts on somebody else's object |
+| `PATCH` changing visibility | yes - `note_visibility_changed` | changes **who can see the content**; rare; a disclosure event |
+| `PATCH` changing text | no | the highest-volume operation there is; an author-only edit changes who can see nothing, and `updated_at` records that it happened |
+| `POST` | no | the note row **is** the record, more durably than a copy of it would be |
+
+`note_deleted` carries `author_user_id`, `by_moderator` and **the visibility at the moment of
+deletion**. The last is the one that makes the decision checkable: the policy permits a moderator
+delete only for a workspace-visible note, and the note is gone afterwards, so without it a
+`by_moderator=True` row would be indistinguishable from the one case the policy forbids. Title and
+content are **not** recorded - they are the user's text, the deletion is very likely a request to
+be rid of them, and this table has no deletion path at all (R6), so copying content in would turn
+"delete my note" into "move my note somewhere it can never be deleted".
+
+### Two inventories, both equalities
+
+**Audit coverage** (promised by the phase-wide DoD since Phase 3): every state-changing operation
+from `app.openapi()` must be either audited or exempt. It is **behavioural** - each audited route
+is really invoked and the row really counted - because a declarative check ("the service calls
+`record_event`") would be satisfied by a call that was unreachable, inside a branch, or rolled
+back. The two exemptions are themselves tested: a reason must be over 80 characters and must name
+`audit_service`, because `"n/a"` is how an exemption list becomes a way to opt out of the control
+it exists to enforce.
+
+**BOLA coverage:** every operation with an object id in its path must appear in the cross-tenant
+matrix - and the tests it names are **verified to exist**, so the mapping cannot rot into a list of
+tests somebody renamed. Both are compared as equalities, so a stale entry fails as loudly as a
+missing one.
+
+### Non-vacuity, four probes
+
+Each weakened, run against the **full** suite, restored with `git checkout --` before the next.
+
+| Weakening | Result |
+|---|---|
+| The visibility predicate removed from `visible_notes_statement` | **13 failed**, 680 passed |
+| The membership predicate removed from `visible_notes_statement` | **11 failed**, 682 passed |
+| `(DELETE, PRIVATE)` widened to workspace owner and admin | **7 failed**, 686 passed |
+| An unaudited state-changing route added | **2 failed**, 169 passed* |
+
+\* the fourth was run against the two integration modules that hold every inventory test (169
+tests) rather than the whole suite, because an added route can only affect the three inventories
+and they all live there. Stated so the number is not mistaken for a full-suite count.
+
+**Two things the probes taught that the design did not predict:**
+
+1. **The membership predicate does two jobs, and only one is obvious.** Removing it was expected
+   to leak across tenants. It also made the caller's **role arbitrary**: the join becomes
+   one-to-many over the workspace's memberships, so `.first()` returns *somebody's* role -
+   possibly the owner's - and the failure list included
+   `test_deleting_a_note_as_every_identity[workspace-a_other_member]`, a plain member who was
+   suddenly able to delete a shared note. A predicate that selects the right row is also what
+   makes the role the *caller's*.
+2. **Widening a policy cell is masked by the scoped query.** Probe 3 failed 7 unit and document
+   tests and **zero integration tests**, because the query refuses a private note before the
+   policy is consulted. That is defence in depth working exactly as intended, and it is an honest
+   limit on what the HTTP matrix can prove: the unit property tests are the control for the
+   policy table, which is why `NOTE_PERMISSIONS` has three property tests and not only
+   cell-by-cell equality.
+
+### Found by running it rather than reading it
+
+- **Alembic applies the naming convention to `drop_constraint` too.** The `audit_events` CHECK has
+  to be dropped by its **bare** name (`event_type_allowed`), not the name `\d audit_events` shows,
+  or the migration fails with
+  `constraint "ck_audit_events_ck_audit_events_event_type_allowed" does not exist`. 3a hit this
+  and the comment did not survive into the obvious place, so 0010 now carries the reasoning.
+- **The route-isolation test failed on its own module docstring**, which explains at length that
+  `db.get(Note, ...)` does not appear in the file. Rebuilt as an **AST check** - the session is
+  asserted to have no attribute access at all, no ORM name is referenced, nothing is imported from
+  `app.models`. A substring scan cannot tell code from prose, and would force the documentation to
+  avoid naming the thing it documents. It is also *stronger*: three checks that fail at three
+  different moments (adding the import, using it, reaching for the session without either).
+- **The byte-identity test failed at index 41** of the body - the error envelope contains a
+  per-request `request_id`. Fixed by pinning `X-Request-ID` across both requests, which is
+  stronger than excluding the field from the comparison: it proves the bodies are *identical*
+  rather than identical-apart-from-the-bits-we-chose-not-to-look-at.
+- **The doc-table parser blanked every visibility.** It stripped the word "workspace" from labels
+  to turn `workspace `admin`` into `admin` - and `workspace` is also one of the two *visibility
+  values*, so all six rows collapsed onto three keys and the table appeared to disagree with the
+  code. Two label functions now, with a comment saying why they are not interchangeable.
+- **Adding two `Action` members produced 16 failing tests before a single note endpoint was
+  tested** - the independent expectation table, the HTTP probes and the generated document each
+  naming what had not been declared. The 3a completeness machinery doing precisely its job, which
+  is the first time it has been load-bearing for somebody *else's* change.
+
+### Real output
+
+```
+$ .venv\Scripts\ruff.exe check .
+All checks passed!
+
+$ .venv\Scripts\python.exe -m pytest -q
+693 passed in 154.80s (0:02:34)
+
+$ .venv\Scripts\alembic.exe check
+No new upgrade operations detected.
+
+$ .venv\Scripts\alembic.exe -x db=test check
+No new upgrade operations detected.
+
+$ .venv\Scripts\python.exe -m pytest tests/integration/test_database_privileges.py -q
+23 passed in 3.56s
+
+$ docker compose exec -T db psql -U apiguard -d apiguard -tA -c "select privilege_type from information_schema.table_privileges where grantee='apiguard_app' and table_name='notes' order by 1;"
+DELETE
+INSERT
+SELECT
+UPDATE
+```
+
+(The grants are the ones migration `0010` makes, which is why they are checked here rather than
+assumed: D10 moved table grants into the migration that adds the table, so a grant is now part of
+the diff that introduces the table and `test_the_runtime_role_holds_exactly_the_expected_grants`
+asserts the whole map as an **equality** - a hand-widened privilege is a failing test, since a
+migration cannot repair one the way the old bootstrap script did.)
+
+### What is NOT done
+
+- **No global request-body ceiling.** Field bounds are enforced in the schema, the column type and
+  a `char_length` CHECK, but a 50 MB body aimed at `POST /notes` is read and parsed before any of
+  them apply. **Phase 4b**, and the honest limit of this phase's answer to T4.2.
+- **No per-note sharing, no permission flags on the response, no revision history** - each a
+  decision with a reason, all three in `docs/ROADMAP.md` and `SECURITY_ARCHITECTURE.md` §7.
+- **A third copy of the keyset cursor codec** (security-events, workspaces, notes). Knowingly
+  added: unifying it would rewrite two already-tested services during the phase whose subject is
+  object authorization. **Flagged for the owner** - this is the one piece of debt 3b adds on
+  purpose.
+- **Owner invariants, demotion, removal, transfer and the `auth_time` freshness gate** are still
+  3c. Adding a note is not destructive, so 3b again had nothing to hang
+  `require_fresh_authentication` on.
+
+### Next task
+
+**Phase 3c — member removal, role changes, owner invariants, the freshness gate, and the platform
+admin endpoint.** It is the phase of **destructive** actions, so it is the one that must reuse
+`require_fresh_authentication` rather than build a second definition of "recently authenticated",
+and the one where `workspace_memberships` finally needs `UPDATE` and `DELETE` grants - which
+should arrive in the migration that needs them, visible in the diff.
+
+## 2026-12-03 — Phase 3a closed out: the pull request, and the first `pull_request` CI run
 
 No application code changed in this session. Phase 3a's five commits were already pushed; what
 was missing was the pull request, a CI run triggered by one, and the honest re-verification that

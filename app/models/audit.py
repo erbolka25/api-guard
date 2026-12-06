@@ -91,12 +91,22 @@ class AuditEventType:
     # about a tenant rather than about an account.
     WORKSPACE_CREATED = "workspace_created"
     MEMBER_ADDED = "member_added"
+    # Phase 3b. Note CREATION and ordinary EDITS are deliberately not audited - the reasoning is
+    # in `app/services/audit_service.py`, and `test_every_state_changing_route_is_audited_or_
+    # exempt` is where that decision is recorded as an explicit exemption rather than a gap.
+    #
+    # These two are audited because they are the note operations that change *who can see what*:
+    # a deletion removes content (and may be done by somebody other than its author), and a
+    # visibility change exposes content that was private to an entire workspace.
+    NOTE_DELETED = "note_deleted"
+    NOTE_VISIBILITY_CHANGED = "note_visibility_changed"
 
 
 #: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
-#: this tuple and the constraint lines up - ``0004_audit_events.py`` for the first five, and
-#: ``0009_workspaces_and_memberships.py``, which drops and re-adds the constraint, for all
-#: seven. The constraint is re-created rather than widened because PostgreSQL has no
+#: this tuple and the constraint lines up - ``0004_audit_events.py`` for the first five,
+#: ``0009_workspaces_and_memberships.py`` for the two workspace events, and ``0010_notes.py``
+#: for the two note events; each drops and re-adds the constraint with the full list.
+#: The constraint is re-created rather than widened because PostgreSQL has no
 #: ``ALTER ... CHECK``; that is the cost of a CHECK over an ENUM, and it is the cheaper cost.
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.USER_REGISTERED,
@@ -106,6 +116,8 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.REFRESH_REUSE_DETECTED,
     AuditEventType.WORKSPACE_CREATED,
     AuditEventType.MEMBER_ADDED,
+    AuditEventType.NOTE_DELETED,
+    AuditEventType.NOTE_VISIBILITY_CHANGED,
 )
 
 EVENT_TYPE_MAX_LENGTH = 50

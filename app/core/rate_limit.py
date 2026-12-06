@@ -400,3 +400,12 @@ class RateLimitPolicy:
     # caller controls - see `user_key` for why that dimension is the right one for this endpoint,
     # and THREAT_MODEL R9 for what it is bounding.
     member_add_user: Rule
+    # Phase 3b. ONE rule for all three note write endpoints (create, update, delete), keyed on
+    # the caller.
+    #
+    # One budget rather than three, and that is the decision: the resource being protected is
+    # "writes to the notes table by one account" - storage, WAL, and the work of parsing bodies
+    # up to 20 000 characters - and three separate budgets would simply let an attacker spend
+    # three of them. Splitting them would be right if the three operations had different costs or
+    # different abuse stories; they do not. What they share is the table they write to.
+    note_write_user: Rule

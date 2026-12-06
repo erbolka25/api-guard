@@ -208,6 +208,22 @@ class Settings(BaseSettings):
     member_add_rate_limit_per_user: int = Field(default=20, ge=1, le=10_000)
     member_add_rate_limit_per_user_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
 
+    # Note writes (create + update + delete), per authenticated caller, Phase 3b.
+    #
+    # 120/hour is chosen against the human activity, like the number above, but the activity is a
+    # different shape: inviting colleagues is occasional, while writing and editing notes is what
+    # this product IS. Somebody drafting through a morning, saving as they go, can easily make
+    # several dozen writes in an hour - so a limit tuned to the attacker (single digits) would
+    # break the primary use case, and a control users route around is not a control.
+    #
+    # What 120 actually bounds is the cost: 120 writes x 20 000 characters is ~2.4 MB per account
+    # per hour, which is the number to re-derive if `NOTE_CONTENT_MAX_LENGTH` changes. It is not
+    # a defence against a determined attacker with many accounts - that is what registration's
+    # per-IP limit is for, and what Phase 4a's concurrency cap is for. It is a bound on what ONE
+    # authenticated account can cost, which is the dimension that cannot be changed for free.
+    note_write_rate_limit_per_user: int = Field(default=120, ge=1, le=10_000)
+    note_write_rate_limit_per_user_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
+
     # --- Argon2id cost parameters -------------------------------------------------------
     # Tunable per deployment, because the right value is a property of the *machine* and not
     # of the code: the ceiling is (RAM available to the app) / (concurrent logins being
@@ -278,6 +294,10 @@ class Settings(BaseSettings):
             member_add_user=Rule(
                 limit=self.member_add_rate_limit_per_user,
                 window_seconds=self.member_add_rate_limit_per_user_window_seconds,
+            ),
+            note_write_user=Rule(
+                limit=self.note_write_rate_limit_per_user,
+                window_seconds=self.note_write_rate_limit_per_user_window_seconds,
             ),
         )
 

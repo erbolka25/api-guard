@@ -619,7 +619,7 @@ claimed. The script's `REVOKE ALL`-and-re-assert *repair* property is gone and i
 *detection* (`test_the_runtime_role_holds_exactly_the_expected_grants`, asserted as equality);
 that trade is recorded in full in the migration's docstring.
 
-## Phase 3 — Authorization 🟡 (3a done; 3b, 3c open)
+## Phase 3 — Authorization 🟡 (3a and 3b done; 3c open)
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
 
@@ -628,11 +628,11 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
 
 - **3a — workspaces, memberships, the permission matrix.** ✅ Done (2026-12-02). The tenant
   boundary itself.
-- **3b — notes + BOLA.** ⚪ Object-level authorization *inside* a tenant.
+- **3b — notes + BOLA.** ✅ Done (2026-12-03). Object-level authorization *inside* a tenant.
 - **3c — member removal, role changes, ownership transfer, workspace deletion.** ⚪ The
   destructive actions, and the first use of the 2c-4 freshness gate outside security-events.
 
-**Phase-wide DoD (the original list, still the target for 3b/3c):**
+**Phase-wide DoD (the original list, still the target for 3c):**
 - Cross-tenant matrix test: every note/workspace endpoint × method returns 404 for non-members, and the DB is unchanged
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
 - Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
@@ -647,6 +647,15 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
   exemption list is as important as the coverage: "not audited" must be a decision with a
   reason attached (`token_refreshed` and `rate_limited` already are), never an oversight that
   looks identical to one.
+  **✅ Landed in 3b** as `test_every_state_changing_route_is_audited_or_explicitly_exempt`,
+  enumerated from `app.openapi()` and compared as an equality so it fails for a stale entry as
+  well as for a missing one. It is **behavioural**: each audited route is really invoked and the
+  audit row really counted, because a declarative check ("the service calls `record_event`")
+  would be satisfied by a call that was unreachable, inside a branch, or rolled back. Two
+  exemptions (`POST /auth/refresh`, `POST /notes`), each required by its own test to be an
+  argument of real length that names where the decision is written up - because `"n/a"` is how an
+  exemption list becomes a way to opt out of the control it exists to enforce. Non-vacuity: an
+  unaudited state-changing route fails it by name.
 - **The first destructive action — workspace deletion or a member role change, whichever lands
   first — requires `auth_time` freshness through the existing 2c-4 gate.** Reuse it; do not build
   a second mechanism. Concretely: depend on `require_fresh_authentication`, read `auth_time` from
@@ -748,6 +757,107 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
       matrix; that matrix now lives in `docs/SECURITY_ARCHITECTURE.md` §2, generated from the
       code and checked by a test, which is strictly better than a second hand-written document.
       The DoD line is stale rather than unmet.
+
+### Phase 3b — Notes and object-level authorization (BOLA) ✅ Done (2026-12-03)
+
+**Deliverable:** `Note` model and migration `0010`, the object-level policy in
+`app/core/permissions.py` (`NoteAction` x `Visibility` -> `NoteGrant`), `app/services/note_service.py`
+(fetch-and-authorize in one scoped query), `app/schemas/note.py`, `app/api/v1/notes.py`
+(5 endpoints), two new audit event types, `docs/SECURITY_ARCHITECTURE.md` §2.3 generated from the
+code, a per-caller note-write rate limit, and **two inventories** - audit coverage and BOLA
+coverage.
+
+**DoD:**
+- [x] **Model + migration**, with the grants in the migration (D10). `notes` (id, workspace_id,
+      owner_user_id, title ≤ 200, content ≤ 20 000, visibility, created_at, updated_at), three
+      CHECK constraints, two justified indexes. `notes` is the **first table where the runtime
+      role can destroy user data** (all four privileges), which is stated rather than passed over;
+      `audit_events` stays INSERT+SELECT, so the damage cannot be quiet.
+- [x] **Object-level policy as a second table**, keyed on `(action, visibility)` and resolved
+      against the caller's relationship to the row. Six cells, complete over the product of both
+      enums, asserted by a test. The shape is the control: the moderation bug
+      (`if is_author or role in (OWNER, ADMIN)`, which drops the visibility test) is **not
+      expressible**, because the visibility is half of the lookup.
+- [x] **A private note is readable by its author and by nobody else**, workspace owners and
+      admins included, with the privacy reasoning written out and **the cost named** (an owner
+      cannot moderate or even discover content they are nominally responsible for).
+- [x] **Edit is author-only at both visibilities** - attribution forgery, not moderation.
+- [x] **Delete is the author, or a workspace owner/admin for workspace-visible notes only**,
+      audited with `by_moderator` and the visibility at deletion.
+- [x] **Fetch-and-authorize in ONE scoped query.** `visible_notes_statement` carries the
+      membership join and the visibility predicate; all four read paths start from it; there is no
+      `db.get(Note, ...)` in the codebase. Why fetch-then-check is where BOLA comes from is
+      written out in the service module.
+- [x] **Not visible → 404** (three cases byte-identical, including a colleague's private note in
+      the caller's own workspace); **visible but not permitted → 403**. Byte-identity asserted
+      with a pinned `X-Request-ID`.
+- [x] **Five endpoints**: create (author from the token only, `extra="forbid"`), list
+      (`workspace_id` required, keyset-paginated, per-row filtered), read one, PATCH (title,
+      content, visibility only), DELETE (204, no body).
+- [x] **`workspace_id` / `owner_user_id` on PATCH → 422 with no change**, by **absence from the
+      model** rather than by a check.
+- [x] **Per-caller rate limit on all three write endpoints**, one shared budget, with a test
+      proving the configured number fires and that a second account on the same address is not
+      affected.
+- [x] **Audit**: `note_deleted` (author id, moderator flag, visibility at deletion) and
+      `note_visibility_changed` (both directions). Creation and text edits **exempt with a
+      written argument**, plus a test asserting a title-only edit writes nothing.
+- [x] **The audit-coverage inventory** promised by the phase-wide DoD above.
+- [x] **The BOLA inventory**: every operation with an object id in its path must appear in the
+      cross-tenant matrix, and the named tests are **verified to exist** so the mapping cannot rot
+      into a list of tests somebody renamed.
+- [x] **The exhaustive cross-identity matrix**: 3 operations x 8 callers x 2 visibilities, against
+      a table written independently of `NOTE_PERMISSIONS`, with **the row asserted after every
+      denied write**.
+- [x] **Mass-assignment tests**: 8 cases → 422 **and** the row unchanged. Oversized title and
+      content → 422, with the exactly-at-the-limit case asserted too.
+- [x] **Non-vacuity demonstrated**, four probes, each weakened/run/restored: the visibility
+      predicate removed (**13**), the membership predicate removed (**11**), admins allowed to
+      delete private notes (**7**), an unaudited state-changing route added (**2**).
+- [x] `ruff`, full `pytest` (**693 passed**), `alembic check` on both databases.
+
+**Found by running it rather than reading it:**
+- [x] **Alembic applies the naming convention to `drop_constraint` too**, so the `audit_events`
+      CHECK must be dropped by its **bare** name. The prefixed name is the one `\d` shows, so it
+      is the one a person naturally writes - and the failure is
+      `constraint "ck_audit_events_ck_audit_events_event_type_allowed" does not exist`.
+- [x] **The route-isolation test failed on its own module docstring**, which explains at length
+      that `db.get(Note, ...)` does not appear in the file. Rebuilt as an **AST check**: a
+      substring scan cannot tell code from prose, and would force the documentation to avoid
+      naming the thing it documents.
+- [x] **Byte-identity failed at index 41** - the error body contains a per-request `request_id`.
+      Fixed by pinning `X-Request-ID`, which is stronger than excluding the field: it proves the
+      bodies are identical rather than identical-apart-from-what-we-chose-not-to-look-at.
+- [x] **Removing the membership predicate also makes the caller's ROLE arbitrary.** The join
+      becomes one-to-many over the workspace's memberships, so `.first()` returns *somebody's*
+      role - possibly the owner's - and a plain member was able to delete a shared note. The
+      predicate does two jobs, and only one of them is obvious.
+- [x] **Widening a policy cell is masked by the scoped query.** Letting admins delete private
+      notes failed 7 unit and document tests and **no integration test**, because the query
+      refuses the note before the policy is consulted. Defence in depth working as intended, and
+      an honest limit on what the HTTP matrix can catch - the unit property tests are the control
+      for the policy table.
+
+**Not done, and recorded rather than left implicit:**
+- [ ] **No global request-body ceiling.** Field bounds are enforced in three places, but a 50 MB
+      body aimed at `POST /notes` is read and parsed before any of them apply. **Phase 4b**, and
+      the honest limit of this phase's answer to T4.2.
+- [ ] **No per-note sharing** (`shared_with`). A third access model beside membership and
+      visibility; if it is ever wanted it should replace `visibility`, not join it.
+- [ ] **No permission flags on the note response** (`can_edit` / `can_delete`). A client infers
+      its rights from §2.3 or learns them from a 403. A per-row rendering would be a second
+      implementation of the policy, free to disagree with it.
+- [ ] **No note revision history.** Ordinary edits are unaudited by decision, so there is no
+      record of what a note used to say - only of visibility changes and deletions.
+- [ ] **A third copy of the keyset cursor codec** now exists (security-events, workspaces, notes).
+      Knowingly added rather than extracted: unifying it would rewrite two already-tested services
+      during the phase whose subject is object authorization. Flagged for the owner.
+- [ ] **The audit inventory asserts the route has an audited path, not that every call audits
+      one.** `PATCH /notes/{id}` writes a row for a visibility change and nothing for a text edit;
+      the second half is a separate deliberate test rather than part of the inventory.
+- [ ] **Owner invariants, demotion, removal, transfer and the freshness gate** remain **3c**.
+      Adding a note is not destructive, so 3b still has nothing to hang
+      `require_fresh_authentication` on.
 
 ## Phase 4 — Security controls ⚪
 

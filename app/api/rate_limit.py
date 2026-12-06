@@ -63,6 +63,10 @@ REGISTER_SCOPE = "register"
 REFRESH_SCOPE = "refresh"
 MEMBER_ADD_SCOPE = "member_add"
 
+#: One scope for all three note write endpoints, so they share one per-caller budget. See
+#: `RateLimitPolicy.note_write_user` for why one and not three.
+NOTE_WRITE_SCOPE = "note_write"
+
 
 def client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
     """The address this request is attributed to for rate limiting.
@@ -218,6 +222,8 @@ def _user_rule(policy: RateLimitPolicy, scope: str) -> Rule:
     """
     if scope == MEMBER_ADD_SCOPE:
         return policy.member_add_user
+    if scope == NOTE_WRITE_SCOPE:
+        return policy.note_write_user
     raise ValueError(f"No per-user rate-limit rule is defined for scope {scope!r}.")
 
 
