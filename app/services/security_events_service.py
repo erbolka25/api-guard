@@ -1,23 +1,28 @@
-"""Reading a user's own security events: the keyset query and the cursor.
+"""Reading a user's own security events: the keyset query, and the scoping predicate.
 
 Separate from ``audit_service`` (which writes) because the two have opposite risk profiles. The
 write side's job is to refuse data that should not be stored; the read side's job is to refuse
 *rows that belong to somebody else*. Keeping them apart means the scoping predicate lives in
 exactly one function, which is the only reason to believe it is always applied.
+
+The cursor codec is **not here**. It lives in :mod:`app.core.pagination`, shared with the
+workspace and note list endpoints; this module's share of pagination is the ordering, the index
+it matches, and the ``WHERE`` clause that makes the window the caller's own.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
-import uuid
-from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
+from app.core.pagination import (
+    Cursor,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+)
 from app.models.audit import AuditEvent
 from app.models.user import User
 
@@ -36,62 +41,22 @@ VISIBLE_EVENT_TYPES: tuple[str, ...] = (
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 
-_CURSOR_SEPARATOR = "|"
-
-
-class InvalidCursorError(Exception):
-    """The cursor could not be decoded. Carries no detail: see the route."""
-
-
-@dataclass(frozen=True)
-class Cursor:
-    """The position of the last row of the previous page."""
-
-    event_time: datetime
-    event_id: uuid.UUID
-
-
-def encode_cursor(event_time: datetime, event_id: uuid.UUID) -> str:
-    """Opaque continuation token.
-
-    Base64 of ``<iso8601>|<uuid>``. Opaque **by contract, not by obscurity** - anybody can
-    decode it, and nothing is protected by their not doing so. The encoding exists so clients
-    treat it as a token rather than building their own, which is what lets the keyset change
-    later without a breaking API change.
-
-    It is deliberately **not signed**. A signature would imply the value is trusted, and it is
-    not: the query is scoped to the authenticated caller no matter what the cursor contains, so
-    the worst a forged cursor can do is move the caller's own window within their own rows.
-    Signing it would add key management to protect nothing.
-    """
-    raw = f"{event_time.isoformat()}{_CURSOR_SEPARATOR}{event_id}"
-    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-def decode_cursor(cursor: str) -> Cursor:
-    """Parse a cursor, or raise ``InvalidCursorError``.
-
-    Every failure mode is one exception, because the caller answers the same way for all of
-    them and a decoder that raised three different exception types would eventually have one
-    of them escape as a 500 - which is both an availability bug and, since a 500 is
-    distinguishable from a 422, an oracle. The same discipline as ``decode_access_token``.
-    """
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        raw = base64.urlsafe_b64decode(cursor + padding).decode("utf-8")
-        timestamp, _, event_id = raw.partition(_CURSOR_SEPARATOR)
-        parsed_time = datetime.fromisoformat(timestamp)
-        parsed_id = uuid.UUID(event_id)
-    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
-        raise InvalidCursorError from exc
-
-    if parsed_time.tzinfo is None:
-        # A naive timestamp would be compared against a timezone-aware column and raise inside
-        # the query. Treat it as UTC rather than rejecting it: the encoder always emits an
-        # offset, so a naive value means somebody rebuilt the cursor by hand, and being lenient
-        # here costs nothing - the predicate is still scoped to the caller.
-        parsed_time = parsed_time.replace(tzinfo=UTC)
-    return Cursor(event_time=parsed_time, event_id=parsed_id)
+#: The keyset codec is :mod:`app.core.pagination`, not a copy in this module.
+#:
+#: Re-exported here so that the route keeps importing its cursor vocabulary from the service it
+#: calls - one import, one module, rather than a route that has to know which half of its
+#: pagination comes from where. See that module for why the codec is shared and the page-size
+#: limits above are not.
+__all__ = [
+    "DEFAULT_LIMIT",
+    "MAX_LIMIT",
+    "VISIBLE_EVENT_TYPES",
+    "Cursor",
+    "InvalidCursorError",
+    "decode_cursor",
+    "encode_cursor",
+    "list_security_events",
+]
 
 
 def list_security_events(
@@ -153,7 +118,7 @@ def list_security_events(
     if cursor is not None:
         statement = statement.where(
             tuple_(AuditEvent.event_time, AuditEvent.id)
-            < tuple_(cursor.event_time, cursor.event_id)
+            < tuple_(cursor.timestamp, cursor.row_id)
         )
 
     rows = list(db.scalars(statement))

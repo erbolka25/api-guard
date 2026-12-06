@@ -5,6 +5,11 @@ work that happens once a caller has been allowed to do it, plus the two rules th
 *what* may be written rather than *who* may write it (the role-assignment check and the
 duplicate-membership conflict).
 
+The keyset cursor codec is **not here**: it is `app.core.pagination`, shared with the
+security-events and note list endpoints, and re-exported below so the route's imports do not
+change. This module's share of pagination is the ordering, the index it matches and the `WHERE`
+clause that makes the window the caller's own.
+
 Everything here writes inside one transaction per operation, with the audit event in the same
 transaction as the thing it records - the property `audit_service.record_event` exists to
 provide. A workspace that was created without a `workspace_created` row, or a member added
@@ -13,17 +18,19 @@ without a `member_added` row, is a state this module cannot produce.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 import uuid
-from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from sqlalchemy import select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.pagination import (
+    Cursor,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+)
 from app.core.permissions import Action, Role, may_assign
 from app.models.audit import AuditEventType
 from app.models.user import User, normalize_email
@@ -42,10 +49,32 @@ logger = logging.getLogger(__name__)
 #: asserting the status code, and the migration keeps the name explicit.
 UNIQUE_MEMBERSHIP_CONSTRAINT = "uq_workspace_memberships_user_workspace"
 
+#: This endpoint's page sizes. Deliberately **not** hoisted into `app.core.pagination` with
+#: the codec: a page size is a policy decision per endpoint - how much of this collection is
+#: reasonable to serve at once - and a shared constant could not be changed for one endpoint
+#: without changing it for all three. The codec is a mechanism; these are decisions.
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 
-_CURSOR_SEPARATOR = "|"
+#: `Cursor`, `InvalidCursorError`, `encode_cursor` and `decode_cursor` come from
+#: `app.core.pagination` and are re-exported, so the route keeps importing its whole cursor
+#: vocabulary from the service it calls rather than from two modules.
+__all__ = [
+    "DEFAULT_LIMIT",
+    "MAX_LIMIT",
+    "UNIQUE_MEMBERSHIP_CONSTRAINT",
+    "Cursor",
+    "InvalidCursorError",
+    "InvitedUserNotFoundError",
+    "MemberAlreadyExistsError",
+    "RoleAssignmentDeniedError",
+    "add_member",
+    "create_workspace",
+    "decode_cursor",
+    "encode_cursor",
+    "list_workspaces_for_user",
+    "read_workspace",
+]
 
 
 class MemberAlreadyExistsError(Exception):
@@ -86,56 +115,6 @@ class RoleAssignmentDeniedError(Exception):
         super().__init__(f"role {actor_role.value!r} may not grant {target_role.value!r}")
         self.actor_role = actor_role
         self.target_role = target_role
-
-
-@dataclass(frozen=True)
-class Cursor:
-    """A decoded keyset position: the membership's `created_at` and `id`."""
-
-    created_at: datetime
-    membership_id: uuid.UUID
-
-
-class InvalidCursorError(Exception):
-    """The cursor could not be decoded. Carries no detail; see the route."""
-
-
-def encode_cursor(created_at: datetime, membership_id: uuid.UUID) -> str:
-    """Opaque continuation token: base64 of `<iso8601>|<uuid>`.
-
-    Opaque **by contract, not by obscurity** - anybody can decode it and nothing is protected by
-    their not doing so. The encoding exists so clients treat it as a token instead of building
-    their own, which is what lets the keyset change later without a breaking API change.
-
-    Deliberately **not signed**, the same decision as the security-events cursor: the query is
-    scoped to the authenticated caller whatever the cursor says, so the worst a forged cursor can
-    do is move the caller's own window within their own memberships. Signing it would add key
-    management to protect nothing - and, worse, would imply the value is trusted.
-    """
-    raw = f"{created_at.isoformat()}{_CURSOR_SEPARATOR}{membership_id}"
-    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-def decode_cursor(cursor: str) -> Cursor:
-    """Parse a cursor, or raise :class:`InvalidCursorError`.
-
-    Every failure mode becomes one exception, because the caller answers the same way for all of
-    them and a decoder that raised three types would eventually let one escape as a 500 - which
-    is both an availability bug and, since a 500 is distinguishable from a 422, an oracle. Same
-    discipline as `decode_access_token` and the security-events cursor.
-    """
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        raw = base64.urlsafe_b64decode(cursor + padding).decode("utf-8")
-        timestamp, _, membership_id = raw.partition(_CURSOR_SEPARATOR)
-        parsed_time = datetime.fromisoformat(timestamp)
-        parsed_id = uuid.UUID(membership_id)
-    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
-        raise InvalidCursorError from exc
-
-    if parsed_time.tzinfo is None:
-        parsed_time = parsed_time.replace(tzinfo=UTC)
-    return Cursor(created_at=parsed_time, membership_id=parsed_id)
 
 
 def create_workspace(db: Session, creator: User, name: str) -> Workspace:
@@ -260,7 +239,7 @@ def list_workspaces_for_user(
     if cursor is not None:
         statement = statement.where(
             tuple_(WorkspaceMembership.created_at, WorkspaceMembership.id)
-            < tuple_(cursor.created_at, cursor.membership_id)
+            < tuple_(cursor.timestamp, cursor.row_id)
         )
 
     # The membership's created_at and id are selected too, because the cursor is built from them
