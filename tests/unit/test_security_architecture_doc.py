@@ -384,17 +384,39 @@ def test_the_private_note_rows_grant_nothing_to_any_role(note_region: str) -> No
 
 
 def test_the_document_states_what_is_not_enforced(document: str) -> None:
-    """The honesty section has to exist, with the items this phase deliberately left out.
+    """The honesty section has to exist, naming the gaps a reader would most reasonably assume shut.
 
-    A security document that lists only what works is a marketing document. These four are the
-    ones a reader would most reasonably assume are present - "exactly one owner" especially,
-    because every other multi-tenant system they have used enforces it.
+    A security document that lists only what works is a marketing document.
+
+    **The list this asserts changed in Phase 3c-1**, and the change is the point rather than
+    maintenance. 3a required this section to declare "Owner invariants", "Demotion and removal"
+    and "Freshness" as *unenforced*; 3c-1 enforces all three, so requiring the old words would
+    now require the document to be wrong. What the test holds onto instead is the harder property:
+    the section must still name the gaps that are open **now**. Each item below is one a reader
+    would otherwise assume closed, and each has a cost somebody could be surprised by.
+
+    Deliberately not asserted: the total length of the section, or that it only shrinks. A phase
+    that closes a gap should be able to delete a line here. What it must not do is delete a line
+    without closing anything, and a named item is what makes that visible in the diff.
     """
     not_enforced = document.split("## 7. What is NOT enforced yet", 1)
     assert len(not_enforced) == 2, "the 'what is NOT enforced yet' section has been removed"
     section = not_enforced[1].split("\n## ", 1)[0]
-    for expected in ("Owner invariants", "Demotion and removal", "Note-level", "Freshness"):
+    for expected in (
+        # 3c-1's own accepted costs.
+        "transfer-of-ownership",
+        "notes are kept",
+        "one audit event",
+        "No undo",
+        # Still open from 3b.
+        "per-note sharing",
+        "revisions are not kept",
+    ):
         assert expected in section, f"{expected!r} is no longer declared as unenforced"
+    assert "Still not enforced:" in section, (
+        "the section no longer separates what 3c-1 closed from what is still open, so a reader "
+        "cannot tell a pointer from a gap"
+    )
 
 
 def test_no_generated_table_claims_a_platform_admin_bypass(document: str) -> None:
