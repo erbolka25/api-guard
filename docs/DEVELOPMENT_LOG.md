@@ -4,7 +4,196 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-07 (latest) — Phase 3c-1: the destructive actions, and the invariant that had to be re-stated
+## 2026-12-07 (latest) — Phase 3c-2: the platform administrator, and D2 moved from a schema to the database
+
+Branch `phase-3c-2`, branched off `phase-3c-1` rather than `main` — see the note at the end about
+PR #3. Seven commits. **Phase 3 closes with this.**
+
+**What landed:** migration `0012`, `require_platform_admin`, `GET /api/v1/admin/audit-events`,
+`app/services/admin_service.py`, `app/schemas/admin.py`, a per-administrator rate limit,
+`app/scripts/platform_admin.py`, and three test modules.
+
+### The probe ran first again, and it found the half of D2 I was not asked about
+
+The task asked for column-level `UPDATE` on `users` excluding `is_platform_admin`. Before writing
+the migration I measured the current state on the **test** database only, with every change made
+and reversed by the schema owner and the grant map verified unchanged afterwards
+(`RESTORED EXACTLY: True`).
+
+```
+as apiguard_app, with today's TABLE-level grants:
+  UPDATE users SET is_platform_admin = true   -> ALLOWED (0 rows, but permitted)
+  INSERT INTO users (id, email, password_hash, is_platform_admin)
+         VALUES (gen_random_uuid(), 'probe@example.com', 'x', true)  -> ALLOWED
+
+after REVOKE INSERT, UPDATE + GRANT INSERT (id, email, password_hash),
+                              GRANT UPDATE (password_hash, is_active, updated_at):
+  UPDATE users SET is_platform_admin = true   -> permission denied for table users
+  INSERT ... is_platform_admin               -> permission denied for table users
+  UPDATE users SET password_hash = 'x'        -> ALLOWED        (the positive control)
+  UPDATE users SET is_active = false RETURNING is_platform_admin -> ALLOWED
+```
+
+Five things worth keeping:
+
+1. **`INSERT` was the hole I was not asked to close.** Table-level `INSERT` let the role *create*
+   a ready-made platform administrator. It fails today only incidentally — the `NOT NULL` on `id`
+   when `id` is omitted — which is not a control, it is a coincidence of how the ORM writes. A
+   migration that revoked only `UPDATE` would have left D2 half made and the test suite would have
+   been perfectly green about it.
+2. **The refusal message does not name the column.** `permission denied for table users`, not
+   `... column is_platform_admin`. Good for us (no oracle) and worth knowing when reading a log.
+3. **`RETURNING is_platform_admin` still works**, because `SELECT` stays table-level. That is
+   hardening item H3's read half, still deferred, and it means this phase narrowed the blast
+   radius of an injection with *write* access and not of a read-only one. Said plainly in the
+   README rather than implied by the word "column-level".
+4. **`updated_at` has to be in the `UPDATE` list.** `onupdate=func.now()` puts it in *every* ORM
+   `UPDATE`, so a list derived from "which columns does the code assign?" is wrong. This is the
+   kind of thing a column grant surfaces and a table grant hides, and it only showed up because
+   the probe ran the real code path.
+5. **`information_schema.table_privileges` does not report column grants.** A test that checked
+   only that view would have reported this migration as having removed the privilege entirely.
+   `column_privileges` is the view, and it also lists columns covered by a table-level grant — so
+   the test has to subtract those or every column of every table looks individually granted.
+
+### The one column in the list with no call site, and why it is still there
+
+`UPDATE (is_active)` is granted and **no application code writes it.** No endpoint deactivates a
+user; the column exists for an operator path that does not exist yet.
+
+What writes it is **six rolled-back test arrangements**, as the runtime role, under the rule
+recorded on 2026-12-02: a test's *setup* may not escalate to the schema owner. They cannot
+escalate, because a second connection cannot see a row this test's transaction has not committed.
+So the choice inside this phase was: grant a column the application does not need, or rewrite six
+tests — including the headline byte-identical API2 tests — as committed modules.
+
+I granted it and named it, in the migration's docstring, in the test's expectation map, in the
+ROADMAP under 3c-2 and in the README's limitations. A grant wider than the code needs is exactly
+the kind of thing that stops being noticed, and the way it stops being noticed is being correct
+and undocumented. The follow-up is to give deactivation a real home — an operator script like the
+promotion one (the grant moves to the owner, and those six arrangements move with it), or an
+endpoint (the column gains a call site).
+
+### 404 and not 403, and the reason is not "404 for authorisation failures"
+
+This project's rule has never been that. A workspace **member** who lacks the role gets **403**,
+because they already know the workspace exists and a 404 would be a lie that breaks clients. A
+**non-member** gets 404, because the status would otherwise confirm a workspace id. A
+non-administrator has no relationship with the admin surface at all, so it is the second case.
+
+So: **404, `{"detail": "Not Found"}`**, byte-identical to the response for a path that does not
+exist — compared body *and* headers against a real unrouted path under the same prefix, with
+`X-Request-ID` pinned because that header is the one field designed to differ. The guard also runs
+**before** query-parameter validation, so six malformed-filter variants are 404 too; a 422 there
+would prove the route exists and the whole effect would be gone.
+
+What it honestly buys: nothing against anybody reading this public repository, where the route is
+in the source. What it does is deny a *prober* a signal — a scan cannot tell the admin surface
+from a typo, and `/docs`, `/redoc` and `/openapi.json` are all off in production, so the route
+list is not available either. A small, cheap property; the boundary is the guard, not the status.
+
+### Why this one read is audited when no other read is
+
+Ordinary reads are the traffic. Auditing them would grow an append-only table with no retention
+policy (R6) in proportion to request volume, and bury the handful of events somebody looks for
+during an incident. A caller reading their own data is not an event — it is the product working.
+
+This read is a **cross-tenant disclosure of other people's data to somebody with no relationship
+to it**, which is the definition of the thing an audit trail exists to record. A privileged-access
+control nobody can review afterwards is half a control.
+
+The row records the **query** and not the result: administrator, filters, `returned_count`. So a
+reviewer can re-run it and see what that administrator saw, without copying a slice of the audit
+log into the audit log — which would double the growth of the one table nobody can clean up, in
+the name of recording it. A **refused** read writes nothing, because a row per refusal is a write
+amplifier on an append-only table available to anybody with a token and a loop (the same shape
+`rate_limited` is exempt for).
+
+### The gates are ordered, and the ordering costs something
+
+Admin check first (a declared dependency), freshness second (3c-1's `FreshnessGate`, called in the
+handler body). A caller who is both unauthorised and stale gets the 404 with **no**
+`WWW-Authenticate` header: asking somebody to re-enter their password and then refusing them
+anyway trains them to type it on request, which is the behaviour every credential-phishing attack
+needs.
+
+The cost is a disclosure and it is pinned by a test so a later change of mind has to be
+deliberate: a stale **administrator** gets 401, a stale non-administrator gets 404, so a thief
+holding a live token learns whether the account they stole is a platform administrator.
+
+### Two things I did not build, as decisions
+
+- **No per-workspace audit-events endpoint**, which 3c's original scoping listed here. Returning
+  audit rows to a *workspace* role needs its own decision about which event types and which
+  metadata fields a member may see — a `member_removed` row names who removed whom, and a
+  `note_visibility_changed` row is about a note the reader may not be allowed to see. "The
+  cross-tenant page with a predicate added" is how that decision gets made by accident.
+- **No metadata free-text search and no actor filter** on the admin endpoint. A `LIKE` over a
+  JSONB column is an unindexed scan of an ever-growing table behind an authenticated endpoint; and
+  an actor filter is one `WHERE` clause from being the most useful tool a hostile administrator
+  could ask for — *everything this one person has ever done*. `workspace_id` plus a time window
+  answers the investigative question without either.
+
+### Found by running it
+
+- **The test database's `audit_events` holds every row this suite has ever written**, and my first
+  version of the cross-tenant module did not account for it. `assert len(events) == 2` (two
+  workspaces created) **measured 20**, and a paged walk of three-row pages never terminated inside
+  its 50-page bound. Both assertions were about the whole history of the database rather than
+  about the test. Fixed by bracketing each arrangement with two instants read from the
+  **database's** `clock_timestamp()` — not Python's `now()`, which in CI is a different container —
+  and passing them as `since`/`until`. The general lesson: in a table nothing can delete from, a
+  test that counts rows has to say *which* rows, and the only honest way to name them is the
+  window it created them in.
+- **A bug in my own script, found by the test written to prove its error path.** `_owner_engine`
+  was called **outside** `main()`'s `try`, so a missing `MIGRATION_DATABASE_URL` raised
+  `InsecureConfigurationError` as a traceback instead of returning exit 1 — against the module's
+  own rule that a management command reports and does not raise, and a traceback is the output most
+  likely to carry a connection string. Moved inside the `try`, with the reason in a comment.
+- **Ruff `S608` fired on an assertion *message*.** The refusal test's failure message began
+  `"UPDATE users SET ..."` as an f-string. The rule was right: the fix was to make every probe
+  statement a **literal** in the parametrise data, not to add a `noqa`. A lint rule suppressed
+  where it is inconvenient is a rule nobody can cite.
+- **One pre-existing test was broken by the new grant, by design.**
+  `test_me_never_exposes_the_hash_or_the_platform_admin_flag` set the flag on its own session,
+  which is now `permission denied for table users` — the control working. It **moved** to the
+  committed module with a pointer left in `test_login.py`: the same move the three deleted-subject
+  tests made on 2026-12-02, and for the same rule, *escalate the setup step, not the test*.
+- **`test_no_generated_table_claims_a_platform_admin_bypass` was over-broad**, and a correction
+  rather than a weakening (D12). It scanned every table row in the **whole** security document for
+  the word "platform", so the new §10 table *describing* the four controls on the admin surface
+  failed it — as would any future table that merely mentions the flag. The test was wrong about
+  its own subject: its docstring says "a permission table", and the permission tables are the two
+  **generated** regions. Scope narrowed to those, with the correction in the docstring. The
+  stronger claim — that `app/core/permissions.py` contains no such branch — is a different test
+  and is untouched.
+
+### Non-vacuity, run and restored
+
+```
+admin dependency replaced with CurrentCaller:
+  9 failed, 28 passed
+  (6 in test_admin_surface.py incl. the inventory and its own non-vacuity test,
+   3 in test_admin_audit_events.py)
+restored -> 37 passed
+
+GRANT UPDATE ON users TO apiguard_app (table level, test DB only):
+  6 failed, 24 passed
+  (both grant-map equality tests + all four column refusals)
+restored -> 30 passed
+```
+
+### A note on PR #3
+
+The task opened with "PR #3 is merged". It is **open**: `gh pr view 3` reports `state: OPEN`,
+`mergedAt: null`, `mergeStateStatus: CLEAN`, all three checks `SUCCESS`. So `phase-3c-2` is
+branched off `phase-3c-1` and its PR is stacked on that branch rather than on `main` — a PR based
+on `main` would have shown 3c-1's diff as part of this phase's, which makes the one thing a
+reviewer needs (what changed *here*) unreadable. Recorded rather than silently worked around.
+
+---
+
+## 2026-12-07 — Phase 3c-1: the destructive actions, and the invariant that had to be re-stated
 
 Branch `phase-3c-1`. Ten commits, two of them the chores the 3b report had flagged for the owner
 (`058d70d` the cursor codec, `53dfba1` the licence field), then eight for the phase itself.
