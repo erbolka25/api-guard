@@ -94,8 +94,10 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, 3a and 3b are done; **3c-1 is in review**; 3c-2 is next.
-Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+**Work in progress.** Phases 0–2e and **all of Phase 3** are done; **3c-1 and 3c-2 are in
+review**; Phase 4 (security controls) is next. Full detail, including every definition-of-done
+checkbox and everything each phase deliberately did *not* build, is in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
 |---|---|---|
@@ -112,8 +114,8 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 | 3a | Workspaces, memberships, the permission matrix generated from the code | ✅ |
 | 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | ✅ |
 | 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | 🟡 in review |
-| 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and the workspace audit-events endpoint | ⚪ next |
-| 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ |
+| 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | 🟡 in review |
+| 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ next |
 
 ### What works today
 
@@ -140,6 +142,37 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - `POST /api/v1/notes`, `GET /api/v1/notes?workspace_id=…`, `GET|PATCH|DELETE /api/v1/notes/{id}` — object-level authorization per row: a private note is invisible to everyone but its author (workspace owners and admins included, **existence included**), editing is author-only at both visibilities, and deletion is the author or a moderator for workspace-visible notes only
 - Roles are **workspace-scoped**: `admin` in workspace A has no privileges in workspace B (D1)
 
+**Platform administration**
+
+- `GET /api/v1/admin/audit-events` — the audit trail of **every** tenant, which is the only
+  endpoint in this API that is not tenant-scoped. Four controls on it, and the gap none of them
+  closes is [written down](docs/THREAT_MODEL.md) as accepted risk R11:
+  - the flag it requires is **not settable through the API at all** — not by any request, any ORM
+    path, or arbitrary SQL through the application's own connection, because the application's
+    database credential holds column-level `UPDATE` on `users` that does not include
+    `is_platform_admin`;
+  - it is read from the database **per request**, so revoking it takes effect on the very next
+    request rather than when a token expires — tested on a token that is still perfectly valid;
+  - it needs a **recent password verification** (the same step-up gate as security-events), because
+    the audit trail is the most useful thing a thief with a stolen token could read: it tells them
+    which of their own steps were recorded;
+  - every successful read **writes an audit event of its own** naming the administrator, the
+    filters and how many rows were disclosed. Ordinary reads are not audited; this one is, because
+    it discloses other people's data to somebody with no relationship to it — *who watches the
+    watchers*. A refused read writes nothing, so the append-only table cannot be inflated by
+    anybody with a token and a loop.
+- A platform administrator is **not a super-role**: the flag appears nowhere in the permission
+  matrix, so they get the ordinary non-member **404** from a workspace they are not in while
+  reading that same workspace's audit rows (threat T5.5)
+- A non-administrator gets a **404** from every `/api/v1/admin/*` route, byte-identical to a path
+  that does not exist. Every route under that prefix is checked by a test that really calls it with
+  an ordinary credential, so an admin route added without the guard is a red test
+- `python -m app.scripts.platform_admin grant|revoke --email <address>` — the **only** thing that
+  sets the flag. It runs locally on the schema owner's credential (an operator act, not an
+  application one), makes you retype the address to confirm, and writes an audit event whose actor
+  is deliberately `NULL`: an operator at a terminal is not an authenticated caller, and inventing
+  an id would be a false attribution in a table that can never be corrected
+
 **Platform**
 
 - `GET /api/v1/health` and the readiness probe
@@ -147,10 +180,13 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: the platform-admin surface and the workspace audit-events endpoint (3c-2),
-request-body ceilings and security headers (Phase 4), the security test suite (Phase 5) and the
-CLI (Phase 6). There is deliberately **no transfer-of-ownership endpoint**: ownership moves by
-promoting a successor and then stepping down, so `owner` is granted in exactly one place.
+Not built yet: request-body ceilings, an Argon2 concurrency cap and security headers (Phase 4),
+the security test suite (Phase 5) and the CLI (Phase 6). Two things are deliberately **not** built
+rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
+successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
+per-workspace audit-events endpoint** — returning audit rows to a *workspace* role needs its own
+decision about which event types and which metadata fields a member may see, and "the cross-tenant
+page with a predicate added" is how that decision gets made by accident.
 
 ### Security design, in one place each
 
@@ -220,10 +256,19 @@ docker compose ps        # wait until the db service shows "healthy"
 .venv\Scripts\alembic.exe upgrade head
 .venv\Scripts\alembic.exe -x db=test upgrade head
 
-# 5. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
+# 5. OPTIONAL: make somebody a platform administrator. This is the ONLY way to set the flag;
+#    there is no endpoint, no signup field and no UI, and the application's own database
+#    credential cannot write the column (it has column-level UPDATE on users that excludes it).
+#    So this runs as the SCHEMA OWNER - an operator act, not an application act - and it asks
+#    you to retype the address, because the dangerous mistake is being sure about the wrong
+#    account. Register the account through the API first.
+.venv\Scripts\python.exe -m app.scripts.platform_admin grant --email you@example.com
+.venv\Scripts\python.exe -m app.scripts.platform_admin revoke --email you@example.com   # takes effect on their next request
+
+# 6. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
 .venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 
-# 6. Tests and lint
+# 7. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
 .venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-4)
 .venv\Scripts\ruff.exe check .
@@ -259,6 +304,13 @@ Notes:
   role is never reached because a `GRANT` refuses the statement first). "The test fails otherwise"
   is not a reason, and neither is "the *setup* needs a privilege the app lacks" — **escalate the
   setup step, not the test.**
+- **Three test modules commit instead of rolling back** (`@pytest.mark.writes_committed`), and the
+  newest two are a consequence of the rule above rather than an exception to it: a platform-admin
+  test cannot arrange its own flag, because the application's credential may not write that
+  column. Escalating the setup step means a second connection, and a second connection cannot see
+  an uncommitted row — so those tests commit, which is also exactly how production reaches that
+  state. They leave rows behind in the test database on purpose: `audit_events` refuses `DELETE`
+  even to the schema owner, so a login during a test is in that table for good.
 - `ENVIRONMENT=production` makes the app refuse to start with a weak `SECRET_KEY`, `DEBUG=true`, `CORS_ORIGINS` containing `*`, or `RATE_LIMIT_ENABLED=false`. It also refuses, in **every** environment, if a `TRUSTED_PROXIES` entry is not a valid IP address.
 - The auth routes are rate limited per source address, and `/auth/login` additionally per email address (failed attempts only). Note writes are limited per caller. `X-Forwarded-For` is **ignored** unless the direct peer is listed in `TRUSTED_PROXIES`, which is empty by default — so behind a reverse proxy you must set it, or every request will be attributed to the proxy and all your users will share one bucket. The limiter's state is **per process**, so the MVP runs with a single uvicorn worker (accepted risk R4).
 
@@ -324,8 +376,12 @@ true: the three new endpoints need `UPDATE` and `DELETE` on `workspace_membershi
 on `workspaces`, and `ON DELETE CASCADE` needs no privilege on the child tables, so that one grant
 is in effect the right to destroy every note in a tenant. The application's own authorization
 checks are now the only thing in the way. What the role still cannot do: touch an audit row beyond
-inserting one, alter a schema, delete a user, or **rename** a workspace - that last absence is
-load-bearing, because the name is what the deletion confirmation compares against.
+inserting one, alter a schema, delete a user, **rename** a workspace - that last absence is
+load-bearing, because the name is what the deletion confirmation compares against - or, since
+Phase 3c-2, **make anybody a platform administrator**, which is a column the grant deliberately
+excludes. The layer that would restore something against tenant destruction by a compromised
+process is Phase 7's row-level security, not more application code; that is recorded as hardening
+item H2 rather than scheduled.
 
 **A workspace owner cannot see, moderate or even discover a member's private note.** That is the
 design, not a gap (and it has no consent or break-glass path): a privacy control with an
@@ -398,6 +454,17 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   content-destruction tool; handing them to the owner would mean every private note is one
   removal away from being readable by whoever can issue the removal.
 
+- **R11** - a platform administrator reads the audit trail of **every** tenant, and nothing
+  constrains *why*. There is no reason field, no second-administrator approval, no notification to
+  the tenants whose events were read, and nobody obliged to read the `admin_audit_read` rows that
+  record every such read. Those rows make a read reproducible by a reviewer; they are a deterrent
+  and an investigative aid, not an access control. Every remaining mitigation is a *process*
+  control that needs more than one person to mean anything, and this project has one - who would
+  also be the person reviewing their own reads. Saying otherwise would be pretending. The related
+  limit: `platform_admin_granted` carries a **NULL actor**, so the trail records what happened and
+  to whom but never which operator did it; what identifies them is who holds the owner credential
+  and the shell history of the machine.
+
 Also true, and smaller:
 
 - There is **no push channel** — no email, no device notification — so a user learns about a
@@ -411,6 +478,18 @@ Also true, and smaller:
   so a member who asks why they lost access finds a count rather than a row about themselves.
 - Nothing rate-limits the destructive actions specifically; they are bounded only by the general
   per-caller write limit.
+- The application's database role holds `UPDATE (is_active)` on `users` **for six test
+  arrangements, not for application code** — no endpoint and no service writes that column today.
+  It is named here rather than left as a comment, because a grant wider than the code needs is
+  exactly the kind of thing that stops being noticed. The follow-up is in
+  [ROADMAP](docs/ROADMAP.md) under 3c-2.
+- `SELECT` on `users` is still **table-level**, so the runtime role can read `password_hash` for
+  every user. Phase 3c-2 narrowed the *write* privileges on that table, not the read ones: the
+  blast radius of a **read-only** injection is unchanged (hardening item H3).
+- A workspace owner **cannot see their own tenant's audit trail**. The only audit endpoint is the
+  cross-tenant administrator one; a per-workspace view is deliberately not built, because deciding
+  which event types and which metadata fields a member may see is its own decision and not a
+  predicate added to this page.
 - No load or denial-of-service testing, by project rule. The CLI will never gain brute-force,
   spraying, DoS, evasion, persistence or exfiltration features.
 
