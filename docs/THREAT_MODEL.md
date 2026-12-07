@@ -148,6 +148,28 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
   *(**Addressed in Phase 3b.** Neither field exists on `NoteUpdate`, and `NoteCreate` has no `owner_user_id`, `id`, `created_at` or `updated_at` - so each is a **422 from validation with nothing written**, asserted per field with the row compared before and after. Full reasoning under T1.7: absence rather than refusal. `NoteUpdate` also refuses an explicit `null` on all three of its real fields, because `{"title": null}` and an omitted `title` are indistinguishable by the time a normal validator runs, and they mean opposite things.)*
 - **T3.2** `PATCH /memberships/{id}` by a `member` with `{"role": "owner"}`. *(No such endpoint exists yet - 3c - and 3a's create/add schemas use `extra="forbid"`, so `role` and `workspace_id` in a body are a 422 with nothing written. Note also that the runtime role has no UPDATE grant on `workspace_memberships`, so a role change is not expressible by the application at all.)* → A3
 - **T3.4 Platform-admin escalation by mass assignment:** signup (`POST /auth/signup`) or profile update (`PATCH /users/me`) with `{"is_platform_admin": true}`. If any input schema or `model_dump()` → ORM update path accepts it, any user becomes a platform admin. → A3 (all tenants). Prevented by decision D2.
+  *(**Addressed in Phase 3c-2, in two layers that fail independently.** Layer one is the schema:
+  the flag appears in **no** input schema in the application - asserted by sweeping every schema
+  in `app.openapi()`, not by checking the four that exist today - and every input schema uses
+  `extra="forbid"`, so the field in a body is a **422 with nothing written**. Layer two is the
+  database: migration `0012` replaced the runtime role's table-level `INSERT`/`UPDATE` on `users`
+  with **column-level** grants that do not include `is_platform_admin`, so
+  `UPDATE users SET is_platform_admin = true` as `apiguard_app` is `permission denied for table
+  users`.*
+
+  *Why both. Layer one depends on a property of every present and future schema, and the
+  threat as written is not only about a schema - it is about any `model_dump()` → ORM path. A
+  future endpoint that passed a validated dict into an ORM update, or any `setattr` loop over
+  caller-controlled keys, would be inside layer one and stopped by layer two anyway. Layer two is
+  also the layer that holds if the process is compromised rather than merely misused: an attacker
+  with arbitrary SQL through the application's own connection still cannot grant themselves the
+  flag. What layer two does **not** stop is the owner or superuser credential, which no API
+  request holds (and see H3).*
+
+  *The measured baseline, before the migration, is recorded in the migration's docstring: both
+  `UPDATE users SET is_platform_admin = true` **and** an `INSERT` creating a ready-made platform
+  admin were permitted for `apiguard_app` - so closing only `UPDATE` would have left D2 half
+  made.)*
 - **T3.3 Excessive data exposure:** `GET /users/me` or the member list returns `password_hash`, internal flags, or other members' emails to people who should not see them. → A2, A6
   *(**Narrowed in Phase 3b** for notes: `NoteRead` is a seven-field allow-list. It exposes `owner_user_id` - a UUID, deliberately not an email address or display name, so a shared note says who wrote it without handing out contact details - and carries no workspace name, no author profile, and no `can_edit`/`can_delete` flags. The flags are omitted on purpose: they would be a second rendering of §2.4 computed per row, free to disagree with `NOTE_PERMISSIONS` the day somebody writes it with one conjunct missing.)*
 - **T3.5** **A list endpoint discloses by redaction.** A note list that returned another member's private note as `{"id": ..., "title": "[redacted]"}` would leak its existence, its id and its creation time - defeating the 404 on the single-note endpoint, which exists precisely so that a workspace admin cannot learn how many private notes a colleague keeps. → A1
@@ -168,6 +190,14 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T5.3** An `admin` demotes or removes the `owner`. *(**Addressed in 3c-1.** Refused by `MANAGEABLE_ROLES`, which gives the admin row `{member}` and nothing else - so an admin may not act on an owner **or on a peer admin**. The peer cell is the one a reader should look at twice: without it, one admin could demote every other admin and be the only administrator left, which is the quiet version of this same takeover. The refusal is **403, not 409**, even when the owner they aimed at is the last one, so the status cannot be used to count the workspace's owners.)* → A3
 - **T5.4** A non-platform-admin (including a workspace `owner`) calls `/api/v1/admin/*`. Also: a workspace role check gets reused for `/admin/*` by mistake, so a workspace owner passes as a platform admin. → A3, A6
 - **T5.5** A platform admin reaches tenant notes through ordinary `/api/v1/workspaces/*` routes because the service layer short-circuits on `is_platform_admin`. → A1
+  *(**Addressed in Phase 3c-2 by absence, which is the only way this one can be addressed.**
+  `is_platform_admin` appears nowhere in `app/core/permissions.py` and `authorize()` has no
+  branch for it, so there is no short-circuit to disable. Asserted over HTTP rather than by
+  reading the code: a real committed platform administrator who can read **every** audit row in
+  the deployment - including the rows recording what happens inside workspace A - gets the
+  ordinary non-member **404** from workspace A itself, and their own workspace list is empty.
+  The 404 and not a 403: a platform administrator is a non-member like any other and must not be
+  able to learn that a workspace exists from a status code.)*
 
 ### API6:2023 — Unrestricted Access to Sensitive Business Flows
 - **T6.1** Automated mass signup to create many workspaces/accounts (spam, enumeration staging). *(Bounded in 2c-2: 5 registrations per hour per source address.)* → A6, A7
@@ -1068,6 +1098,14 @@ means private, and a rule that unlocked a note "once its author leaves" would me
 note in the product is one removal away from being readable by whoever can issue the removal. The
 owner holding that power is precisely why they must not also hold that key.
 
+**Owner's decision, 2026-12-07 (asked at the end of 3c-1, answered before 3c-2).** A read-only
+"departed members" view for owners - a list of the people whose rows are still in the workspace -
+was proposed and **declined**. It would turn the gap into a feature and so into something that has
+to keep working, and the thing it would actually be useful for is deciding what to delete, which
+is `audit_events`' R6 problem in a second place: there is no retention policy to act on, so the
+view would answer a question nobody can yet do anything about. **R10 stays accepted until a
+retention policy exists**, and a retention policy is the thing that closes it rather than a view.
+
 **What this is not.** It is not data loss - nothing is deleted - and it is not a disclosure -
 nobody gains access to anything. It is an *availability* cost, borne by the removed member and by
 anybody who hoped to find their notes, and the honest description is "temporarily unreachable",
@@ -1097,6 +1135,50 @@ which point this becomes a product feature rather than a quiet state, or (b) a r
 exists at all, at which point unreachable notes are one of the things it has to name.
 
 ---
+
+### R11 - A platform administrator reads the whole deployment, and one person is the whole control (ACCEPTED, Phase 3c-2)
+
+**The risk.** `GET /api/v1/admin/audit-events` returns the audit trail of **every tenant** with no
+workspace predicate. One account with `is_platform_admin` therefore sees, for every workspace in
+the deployment: who its members are, who added and removed them, what roles they hold, when each
+of them logged in, which notes were created and by whom, and when a workspace was deleted and how
+much it contained. It does not return note *content* - no endpoint does, across tenants - but a
+metadata view of that completeness is itself a serious disclosure, and it is exactly the view a
+tenant has not consented to.
+
+**What bounds it, honestly.** Four things, none of which is a second pair of eyes:
+
+- The flag is **not grantable through the API** at all (T3.4, D2, migration `0012`): it takes the
+  schema owner's credential and a deliberate command.
+- The flag is read from the database **per request**, so revocation takes effect on the next
+  request rather than when a token expires - tested on a still-valid token.
+- The read demands **fresh authentication** (RFC 9470), so a stolen access token alone does not
+  open it - the thief needs the password within the freshness window.
+- Every successful read **writes an `admin_audit_read` row** naming the administrator, the filters
+  and how many rows were disclosed, into a table that refuses `UPDATE` and `DELETE`. The read is
+  therefore reproducible by somebody reviewing it later.
+
+**What is not bounded, and is the risk being accepted.** Nothing requires a *reason* for a read,
+nothing notifies the tenants whose events were read, nothing requires two administrators to agree,
+and nobody is obliged to look at the `admin_audit_read` rows. A trail that records who looked is a
+deterrent and an investigative aid; it is not an access control. In a deployment with one operator
+- which is this project - the operator is also the person who would review their own reads, and
+saying otherwise would be pretending.
+
+**And the promotion itself has no API actor.** `platform_admin_granted` is written with
+`actor_user_id = NULL`, because an operator at a terminal is not an authenticated caller and
+inventing an id would put a false attribution in a table that can never be corrected. The row says
+*what* happened and *to whom*, never *who did it*. What identifies the operator is outside the
+database: who holds the `MIGRATION_DATABASE_URL` credential, and the shell history of the machine
+the command ran on. That is a real limit of the audit trail and it is stated here rather than
+papered over.
+
+**Why accepted.** Every mitigation for the remaining part - a second-administrator approval, a
+mandatory reason field, tenant notification - is a *process* control that needs more than one
+person to be worth anything, and there is one person. Revisit at the first deployment with a
+second operator; with Phase 7's row-level security the technical half changes too, because a
+policy the application role cannot bypass would make "no workspace predicate" a statement the
+database has to agree with rather than a query the service chose to write.
 
 ## 9. Recorded hardening, not scheduled
 
@@ -1135,10 +1217,39 @@ rows, or shipping events to an append-only store outside this database, would ma
 2e built, with its own failure modes (a broken chain is an outage of the audit path), and because
 the credential it defends against is one no API request ever holds.
 
-### H3 - Column-level grants on `users` (recorded 2026-12-02, from the Phase 2e report)
+**Added 2026-12-07 (owner's call, from the Phase 3c-1 report).** There is a second thing only this
+item could restore, and it is not about the audit table at all. Since 3c-1 the application's own
+credential can `DELETE` a `workspaces` row, and `ON DELETE CASCADE` needs no privilege on the
+child tables - so a **compromised process**, not merely a misused API, can destroy a tenant's
+memberships and notes with one statement, and the `workspace_deleted` event it leaves behind is
+written by the same process. The surviving event is evidence only against an attacker who does
+not know to stop writing it. Against a compromised process the layer that would have to come back
+is **Phase 7's row-level security** (a policy the application role cannot bypass), not this item;
+H2 would make the *rewriting of history* detectable, which is the other half. Both are recorded
+so neither is mistaken for the other, and neither is scheduled before Phase 7.
 
-`users` is granted at table level, so the runtime role can read `password_hash` for every user -
+### H3 - Column-level grants on `users` (recorded 2026-12-02; the WRITE half done 2026-12-07)
+
+~~`users` is granted at table level, so the runtime role can read `password_hash` for every user -
 which it genuinely needs, on exactly one code path (login). Column-level grants would narrow the
 blast radius of a read-only SQL injection. Deferred: PostgreSQL column grants interact badly with
 `SELECT *` and with ORM-generated queries that fetch whole entities, so this would be a change to
-how every query is written for a benefit that the ORM's own column lists mostly already provide.
+how every query is written for a benefit that the ORM's own column lists mostly already provide.~~
+
+**Correction and partial completion, 2026-12-07 (D12: visible, not a silent rewrite).** The text
+above treated this as one item. It is two, and they have opposite cost profiles:
+
+- **Writes: done in Phase 3c-2.** `INSERT` and `UPDATE` on `users` are now column-level -
+  `INSERT (id, email, password_hash)` and `UPDATE (password_hash, is_active, updated_at)` - which
+  is what makes decision D2 enforced by the database rather than only by a Pydantic schema
+  (T3.4). The objection quoted above does **not** apply to writes: an ORM `UPDATE` names exactly
+  the columns that changed, so there is no `SELECT *` problem to have. One real cost was found by
+  measuring rather than reasoning: `updated_at` has to be in the list because `onupdate` puts it
+  in every ORM `UPDATE`, which is the kind of thing a column grant surfaces and a table grant
+  hides.
+- **Reads: still deferred, and the original objection stands.** `SELECT` remains table-level, so
+  the runtime role can still read `password_hash` for every user. The ORM fetches whole entities,
+  so narrowing `SELECT` really would mean changing how every query is written.
+
+So the blast radius of a **read-only** injection is unchanged; what changed is that an injection
+with write access can no longer promote anybody. Revisit the read half with Phase 7.

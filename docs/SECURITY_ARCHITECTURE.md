@@ -48,7 +48,11 @@ and is a member of another has two roles.
 only, it appears in no input schema, and it is read nowhere in `app/core/permissions.py` or
 `app/services/authorization_service.py` — asserted by
 `test_the_matrix_has_no_platform_admin_escape_hatch`. A "platform admins may do anything"
-short-circuit is threat **T5.5**, and the way not to have it is not to write it.
+short-circuit is threat **T5.5**, and the way not to have it is not to write it. Since Phase 3c-2
+the claim is also enforced by the **database**: the application's credential holds column-level
+`UPDATE` on `users` that does not include `is_platform_admin`, so no code path of the
+application's - present or future - can set it. The surface it guards, and the four controls on
+it, are **§10**.
 
 ---
 
@@ -198,6 +202,7 @@ the rule the decisions came from".
 | Caller may act, but the workspace's **state** forbids it (last owner) | **409** | that this workspace has one owner — and only a caller who may already demote them learns it |
 | `confirm_name` does not match | **409** | nothing; the refusal echoes neither the real name nor the submitted one |
 | Authenticated, authorised, password proof too old | **401** + RFC 9470 challenge | that a recent password is required — which a client must be told, or it refreshes forever |
+| Authenticated, **not** a platform admin, on any `/api/v1/admin/*` route | **404** | nothing — byte-identical to a path that does not exist (§10) |
 
 **A non-member must get 404.** If they got 403, the status code would be an *existence oracle*: an
 attacker with any valid account could send workspace ids and sort the answers into "real
@@ -374,6 +379,12 @@ is a question somebody will ask of this section:
   roles involved, which the route does not know.
 - **Note-level authorization** is **done** (Phase 3b, §2.4). What it did *not* close is below.
 
+Closed by Phase 3c-2:
+
+- **The platform-admin surface** is **built and guarded** — `GET /api/v1/admin/audit-events`
+  behind `require_platform_admin`, the flag unwritable by the application's own credential, and
+  the promotion script that is the only thing which sets it. **§10.**
+
 Still not enforced:
 
 - **No transfer-of-ownership endpoint.** Ownership moves in two requests — promote a successor,
@@ -414,6 +425,21 @@ Still not enforced:
   editable-by-admin note makes attribution unreliable.
 - **A per-user cap on workspace creation.** Any authenticated caller may create workspaces without
   limit beyond rate limiting. An availability concern (API4) rather than an authorization one.
+- **Nothing constrains *why* a platform administrator reads the audit trail.** No reason field,
+  no second-administrator approval, no notification to the tenants whose events were read, and
+  nobody obliged to look at the `admin_audit_read` rows afterwards. Accepted risk **R11**. Every
+  one of those is a *process* control that needs more than one person to mean anything, and this
+  project has one. The technical half changes with Phase 7's row-level security, not before.
+- **The promotion events name no operator.** `platform_admin_granted` carries
+  `actor_user_id = NULL`, because an operator at a terminal is not an authenticated caller. The
+  row says what happened and to whom, never who did it; what identifies the operator is who holds
+  the owner credential and the shell history of the machine. Part of **R11**.
+- **A workspace owner cannot see their own tenant's audit trail.** The only audit endpoint is the
+  cross-tenant admin one; a tenant's own view of "who added and removed whom in my workspace" does
+  not exist. It is a scoped query away and was deliberately left out of 3c-2, because an endpoint
+  that returns audit rows to a *workspace* role needs its own decision about which event types and
+  which metadata fields a member may see — and that decision is not "the same page with a
+  predicate added".
 - **Concurrent *additions* are reasoned, not demonstrated.** Two simultaneous adds of the same
   user race on `uq_workspace_memberships_user_workspace`; the argument that a unique index is the
   only atomic arbiter is demonstrated for `users` in `test_register_concurrency.py` and inherited
@@ -527,3 +553,113 @@ it. So an owner or admin can use it to check whether an address has an account h
   per hour. Per caller, not per IP, because an attacker changes IP for free and cannot change which
   account a token belongs to without logging in again. That number is literally *how many
   address-existence checks one account may make per hour*.
+
+---
+
+## 10. The platform-admin surface (Phase 3c-2)
+
+`/api/v1/admin/*` is the only part of this API that is **not** tenant-scoped. One endpoint lives
+there today — `GET /api/v1/admin/audit-events`, which returns the audit trail of every workspace
+in the deployment with no workspace predicate in the query. Everything below exists because that
+sentence is true.
+
+### 10.1 The privilege is a key to one door, not a rank
+
+`is_platform_admin` is a boolean column on `users`. It is **not** a role: it does not appear in
+§2's tables, `authorize()` has no branch for it, and there is no ordering in which it sits above
+`owner`. A platform administrator who is not a member of a workspace gets the same **404** from
+that workspace as any other stranger — asserted over HTTP with a real administrator who is
+simultaneously reading both tenants' audit rows, which is the only way to state the two facts
+together.
+
+The way not to have the escalation is not to write it (T5.5). A short-circuit would be three
+lines, would make every test in §2 pass, and would be discovered by somebody reading the code
+during an incident.
+
+### 10.2 Four controls, and what each one is for
+
+| Control | What it stops | What it does not stop |
+|---|---|---|
+| The flag is settable only by the **schema owner's** credential | Any request, any ORM path, any SQL injection through the application's connection, from granting it (T3.4) | An operator who holds `MIGRATION_DATABASE_URL`, and the bootstrap superuser |
+| Read **from the database per request** | A revoked administrator continuing until their token expires | Anything, during the request already in flight |
+| **Fresh authentication** (RFC 9470, 2c-4's gate) | A thief with a stolen access token alone reading the trail | A thief who also has the password, within the window |
+| **Per-administrator rate limit** | Mass export of the whole trail, and write amplification on the append-only table | A patient reader; the limit bounds rate, not totals |
+
+None of the four is a second pair of eyes. That gap is accepted risk **R11** and is named in §7.
+
+### 10.3 Why a non-administrator gets 404 and not 403
+
+§4's rule is often misread as "403 for authorisation failures". It is not: a workspace *member*
+gets 403 because they already know the workspace exists, and a *non-member* gets 404. A
+non-administrator has no relationship with the admin surface at all, so it is the second case.
+
+The response is **byte-identical** to the one for a path that does not exist — same status, same
+body, same headers — compared against a real unrouted path under the same prefix with
+`X-Request-ID` pinned, because that header is the one field designed to differ. The guard also
+runs **before** query-parameter validation, so a malformed `event_type` is a 404 too: a 422 there
+would prove the route exists and the whole effect would be gone.
+
+What this buys, stated honestly: against anybody reading this public repository it conceals
+nothing. What it does is deny a *prober* a signal — a scan cannot distinguish the admin surface
+from a typo, and `/docs`, `/redoc` and `/openapi.json` are all off in production, so the route
+list is not available either. It is a small, cheap property, not a security boundary; the boundary
+is the guard.
+
+### 10.4 The gates are ordered: admin first, freshness second
+
+A caller who is both unauthorised **and** stale gets the 404, with no `WWW-Authenticate` header.
+Same rule as 3c-1's "403 before the 401 challenge" and for the same reason: asking somebody to
+re-enter their password and then refusing them anyway trains them to type it on request, which is
+the behaviour every credential-phishing attack needs.
+
+This is why the freshness check is a **call in the handler body** (3c-1's `FreshnessGate`) rather
+than a second declared dependency. Two declared dependencies would run in FastAPI's resolution
+order, which is a property of the framework and not a decision anybody wrote down. The cost of the
+ordering is a disclosure, and it is accepted rather than unnoticed: a stale caller gets 401 if they
+are an administrator and 404 if they are not, so a thief holding a live token can learn whether the
+account they stole is a platform administrator.
+
+### 10.5 One read is audited, and ordinary reads are not
+
+Every successful `GET /admin/audit-events` writes an `admin_audit_read` event. No other read in
+this API writes anything, and the difference is not inconsistency:
+
+- **Ordinary reads are the traffic.** Auditing them would make an append-only table (R6, no
+  retention policy) grow with request volume, and it would bury the handful of events somebody
+  actually looks for in an incident. A caller reading their own data is also not an event: it is
+  the product working.
+- **This read is a cross-tenant disclosure** of other people's data to somebody who has no
+  relationship with it. That is the definition of the thing an audit trail exists to record. A
+  privileged-access control that nobody can review afterwards is half a control — hence *who
+  watches the watchers*.
+
+What the row records is the **query**, not the result: the administrator, the filters, and how many
+rows were disclosed. So the read is reproducible by a reviewer, without copying a slice of the
+audit log into the audit log — which would double the growth of the one table nobody can clean up,
+in the name of recording it.
+
+A **refused** read writes nothing. A row per refusal would hand any authenticated caller a write
+amplifier on an append-only table with one loop, which is the same shape `rate_limited` is exempt
+from auditing for (§8.1). Refusals go to the application log, which can be rotated.
+
+### 10.6 Promotion is an operator act
+
+`python -m app.scripts.platform_admin grant|revoke --email <address>` connects with
+`MIGRATION_DATABASE_URL` — the schema owner, not the application. That is not a convenience: the
+application's credential **cannot** write the column, so the privilege boundary and the
+operational boundary are the same line instead of two lines free to drift. The command is what the
+narrow grant forces an operator to use, and a test asserts it **fails** when handed the
+application's credential.
+
+Confirmation is **retyping the address**, not `[y/N]`. A yes/no prompt guards against a slip of
+the finger; the dangerous mistake here is being certain about the wrong account — a copied address
+with a trailing character, the wrong one of two colleagues — and only a confirmation that makes the
+operator look at the account again catches that. Same reasoning as `confirm_name` (§5.1), with one
+deliberate difference: the retyped address is case-folded, because an address has a canonical form
+the database itself enforces, while a workspace name is free text whose exact form is the thing
+being confirmed. A prompt stricter than the database would refuse a correct answer, which is how a
+confirmation control teaches people to pass `--yes`.
+
+The audit row's actor is **NULL**, deliberately: there is no authenticated caller, and inventing
+one would be a false attribution in a table that can never be corrected. What that costs is in
+§7 and in R11.

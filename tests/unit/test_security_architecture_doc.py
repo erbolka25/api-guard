@@ -419,22 +419,37 @@ def test_the_document_states_what_is_not_enforced(document: str) -> None:
     )
 
 
-def test_no_generated_table_claims_a_platform_admin_bypass(document: str) -> None:
+def test_no_generated_table_claims_a_platform_admin_bypass(
+    generated_region: str, note_region: str
+) -> None:
     """Decision D2 restated as a property of the document.
 
     The prose discusses `is_platform_admin` on purpose - §1 explains why it is absent. What must
     never appear is a *row or column* for it in a permission table, which is what a reader would
     take as the model having one.
+
+    **Scope corrected in Phase 3c-2 (D12: visible, not a silent rewrite).** This test used to scan
+    every table row in the **whole document** for the word "platform", and §10's table of the four
+    controls on the admin surface failed it - as would any future table that merely *describes*
+    the flag. That was the test being wrong about its own subject: its docstring says "a permission
+    table", and the permission tables are exactly the two **generated** regions, which is where a
+    row for the flag would be a claim about the model rather than a description of a guard. The
+    control it exists to enforce is unchanged and is now checked where it applies; the structural
+    claim that `app/core/permissions.py` contains no such branch is a separate test
+    (`test_the_matrix_has_no_platform_admin_escape_hatch`) and is the stronger of the two.
     """
-    region_rows = [
-        line
-        for line in document.splitlines()
-        if line.strip().startswith("|") and "platform" in line.lower()
-    ]
-    assert region_rows == [], (
-        f"a permission table mentions platform admin, which the model has no concept of: "
-        f"{region_rows}"
-    )
+    for name, scanned in (
+        ("the permission matrix", generated_region),
+        ("the note policy", note_region),
+    ):
+        rows = [
+            line
+            for line in scanned.splitlines()
+            if line.strip().startswith("|") and "platform" in line.lower()
+        ]
+        assert rows == [], (
+            f"{name} mentions platform admin, which the model has no concept of: {rows}"
+        )
 
 
 def test_the_renderer_leaves_the_document_unchanged_when_run_again(
