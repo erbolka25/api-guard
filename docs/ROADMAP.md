@@ -619,7 +619,7 @@ claimed. The script's `REVOKE ALL`-and-re-assert *repair* property is gone and i
 *detection* (`test_the_runtime_role_holds_exactly_the_expected_grants`, asserted as equality);
 that trade is recorded in full in the migration's docstring.
 
-## Phase 3 — Authorization 🟡 (3a and 3b done; 3c open)
+## Phase 3 — Authorization 🟡 (3a, 3b and 3c-1 done; 3c-2 open)
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
 
@@ -629,13 +629,26 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
 - **3a — workspaces, memberships, the permission matrix.** ✅ Done (2026-12-02). The tenant
   boundary itself.
 - **3b — notes + BOLA.** ✅ Done (2026-12-03). Object-level authorization *inside* a tenant.
-- **3c — member removal, role changes, ownership transfer, workspace deletion.** ⚪ The
-  destructive actions, and the first use of the 2c-4 freshness gate outside security-events.
+- **3c — the destructive actions and the platform-admin surface.** Split again once started,
+  because the two halves share nothing but a letter:
+  - **3c-1 — member role changes, member removal, workspace deletion.** ✅ Done (2026-12-07).
+    The destructive actions, the at-least-one-owner invariant under real concurrency, and the
+    first use of the 2c-4 freshness gate outside security-events.
+  - **3c-2 — the platform-admin endpoint and the promotion script.** ⚪ `/api/v1/admin/*` behind
+    `require_platform_admin`, and the local script that sets `is_platform_admin` and writes an
+    audit event (decision D2). Also the workspace audit-events endpoint.
 
-**Phase-wide DoD (the original list, still the target for 3c):**
+**Phase-wide DoD (the original list; 3c-2 is what remains of it):**
 - Cross-tenant matrix test: every note/workspace endpoint × method returns 404 for non-members, and the DB is unchanged
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
-- Owner invariants enforced (exactly one owner, can't be demoted or removed except via transfer)
+- ~~Owner invariants enforced (exactly one owner, can't be demoted or removed except via
+  transfer)~~ **✅ 3c-1, and the invariant as written here was wrong.** "Exactly one owner" is
+  not enforceable without making ownership untransferable: there is no transfer endpoint, the
+  flow is promote-a-successor-then-step-down, and the window between those two requests is a
+  workspace with two owners. The enforceable invariant is **at least one**, and "can't be demoted
+  or removed except via transfer" is the same mistake from the other side - an owner may be
+  demoted or removed freely, as long as they are not the last one. Correction recorded in
+  `docs/DEVELOPMENT_LOG.md` 2026-12-07.
 - Mass-assignment tests: forbidden fields → 422
 - **Audit coverage is an inventory, not a habit.** Every **state-changing** route (anything
   that is not a read) either writes an audit event, or appears in an **explicit exemption list
@@ -664,6 +677,14 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
   drift, and the one nobody is thinking about is the one that stamps a new `auth_time` on
   rotation — the silent failure 2c-4 is built to prevent. The window may differ per action (the
   setting is a number, not a mechanism); the source of truth may not.
+  **✅ Landed in 3c-1**, reusing the gate and not rebuilding it - but *not* as a route
+  dependency, which is what "depend on `require_fresh_authentication`" above would have meant
+  literally. The decision depends on which roles the request touches (granting or revoking
+  `owner` needs it; a member↔admin change does not), and a route dependency cannot know that
+  because the route does not read the membership tables. So the gate is wrapped as a callable
+  (`FreshnessGate` in `app/api/deps.py`) and invoked by the service **after** authorization. One
+  mechanism, one `auth_time`, two call shapes. The cost is named: the requirement is no longer
+  visible in the route's signature.
 
 ### Phase 3a — Workspaces, memberships, permission matrix ✅ Done (2026-12-02)
 
@@ -849,15 +870,176 @@ coverage.
       implementation of the policy, free to disagree with it.
 - [ ] **No note revision history.** Ordinary edits are unaudited by decision, so there is no
       record of what a note used to say - only of visibility changes and deletions.
-- [ ] **A third copy of the keyset cursor codec** now exists (security-events, workspaces, notes).
+- [x] **A third copy of the keyset cursor codec** existed (security-events, workspaces, notes).
       Knowingly added rather than extracted: unifying it would rewrite two already-tested services
-      during the phase whose subject is object authorization. Flagged for the owner.
+      during the phase whose subject is object authorization. Flagged for the owner, and
+      **extracted into `app/core/pagination.py` at the start of 3c-1** with the existing
+      pagination tests unchanged. ✅
 - [ ] **The audit inventory asserts the route has an audited path, not that every call audits
       one.** `PATCH /notes/{id}` writes a row for a visibility change and nothing for a text edit;
       the second half is a separate deliberate test rather than part of the inventory.
-- [ ] **Owner invariants, demotion, removal, transfer and the freshness gate** remain **3c**.
-      Adding a note is not destructive, so 3b still has nothing to hang
-      `require_fresh_authentication` on.
+- [x] **Owner invariants, demotion, removal and the freshness gate** were **3c-1**, now done.
+      Adding a note is not destructive, so 3b had nothing to hang
+      `require_fresh_authentication` on. ✅
+- [x] **The third copy of the keyset cursor codec** was extracted into `app/core/pagination.py`
+      at the start of 3c-1, which is what the 3b item above asked the owner for. ✅
+
+### Phase 3c-1 — Destructive membership and workspace actions ✅ Done (2026-12-07)
+
+**Deliverable:** three endpoints — `PATCH /api/v1/workspaces/{id}/members/{user_id}`,
+`DELETE /api/v1/workspaces/{id}/members/{user_id}`, `DELETE /api/v1/workspaces/{id}` — migration
+`0011` for the grants and the three new audit event types, a **third** policy table
+(`MANAGEABLE_ROLES`), a declared freshness policy, and the at-least-one-owner invariant enforced
+under real concurrency.
+
+**The three decisions that shaped it:**
+
+1. **The authorization question has three inputs here, not two.** 3a's matrix is keyed
+   *(role, action)* and that is still the right control for "may this caller call this endpoint".
+   It is not sufficient for a role change: the answer also depends on **whose** membership is
+   being acted on and **which** role is being granted. So there are three tables, and checks 3
+   and 4 are both needed because neither implies the other — an admin demoting a peer admin
+   passes the assignment check and must fail the management check, and an admin promoting a
+   member to admin passes the management check and must fail the assignment check. The version
+   somebody writes in a hurry, `if target_role == Role.OWNER: raise`, stops the takeover and lets
+   an admin quietly demote every other admin.
+2. **The invariant is "at least one owner", not "exactly one".** 3a's DoD asked for the second
+   and it is not enforceable without making ownership untransferable. A visible correction, not
+   a silent rewrite (D12): the old wording is struck through above and the reasoning is in
+   `docs/DEVELOPMENT_LOG.md` 2026-12-07.
+3. **A Python check cannot hold it, so the database arbitrates.** Two owners demoting each other
+   each see two owners and conclude somebody will be left; under READ COMMITTED each pre-check
+   runs against a snapshot taken before the other's uncommitted write exists. `SELECT … FOR
+   UPDATE` on the owner membership rows, chosen over locking the `workspaces` row (it would have
+   needed `UPDATE ON workspaces`, a privilege with no endpoint behind it, on the table whose
+   `name` is what `confirm_name` compares against) and over a `CONSTRAINT TRIGGER` (same
+   snapshot blindness, moved into the database and harder to read).
+
+**Definition of done:**
+
+- [x] **Migration `0011`**: `UPDATE, DELETE` on `workspace_memberships`, `DELETE` on `workspaces`,
+      each grant named to the endpoint that needs it (D10), plus the audit vocabulary widened to
+      `member_role_changed`, `member_removed`, `workspace_deleted`. `downgrade()` revokes and
+      narrows back, and fails loudly on a database holding any of the three new events rather
+      than leaving the constraint `NOT VALID`.
+- [x] **The privilege probe ran before the design**, read-only, on the test database, every
+      transaction rolled back, grants granted-then-revoked by the owner and the map verified
+      unchanged. Two findings, one of which falsified a prior expectation:
+      `SELECT … FOR UPDATE` needs the **`UPDATE`** privilege specifically (`SELECT` + `DELETE` is
+      refused — the guess had been that `DELETE` would satisfy it), and **`ON DELETE CASCADE`
+      needs no privilege on the child table at all**, so `DELETE ON workspaces` destroys every
+      membership and note in the tenant while the role holds no `DELETE` on `notes`.
+- [x] **`MANAGEABLE_ROLES`**, the third table: owner → anybody, admin → members only, member →
+      nobody. Including `(owner, owner)`, without which a workspace could not be handed over, and
+      excluding `(admin, admin)`, without which one admin could demote every other.
+- [x] **The relational matrix over HTTP**: 27 *(actor role × target role × requested role)* cells
+      plus a 9-cell removal grid, against an expectation written independently of
+      `app/core/permissions.py`, every refusal asserting the membership row afterwards.
+- [x] **`MEMBER_LEAVE` is its own action**, so any role may remove themselves. Routing a
+      departure through `MANAGEABLE_ROLES` would trap every admin in every workspace.
+- [x] **No transfer endpoint.** Promote a successor, then step down or leave. `owner` is granted
+      in exactly one place, and the whole flow is tested end to end.
+- [x] **The invariant, sequentially**: demoting or removing the last owner → **409** with a
+      generic body carrying no owner count. 409 and not 403, because the caller's role permits
+      this exactly and it is the workspace's *state* that refuses them. An admin aiming at the
+      last owner gets **403 before** the invariant is consulted, so the status cannot be used to
+      count owners.
+- [x] **The invariant, concurrently**: `test_last_owner_concurrency.py`, `writes_committed`,
+      barrier-synchronised, **20/20** runs of the mutual demotion on a freshly built workspace
+      each time; the same race through `remove_member`; the mixed demote-vs-remove race that a
+      per-endpoint lock would pass; a hand-sequenced proof with `lock_timeout` that the second
+      transaction really **blocks** rather than being lucky; and the bound on the cost — the lock
+      is per workspace, so two tenants never contend.
+- [x] **Freshness reuses the 2c-4 gate**, wrapped as a callable rather than declared on the
+      route, because the decision depends on the roles touched. Required for workspace deletion
+      unconditionally, for any change granting or revoking `owner`, and for removing or leaving
+      as an owner. **Not** required for member↔admin changes, removing a plain member, or a
+      non-owner leaving. Both sides tested — the permitted side is what stops the gated side from
+      passing for a policy that demands a password for everything.
+- [x] **403 before the 401 challenge.** A caller whose role forbids the action is refused before
+      being asked for a password. Asking somebody to re-enter their password and then refusing
+      them anyway trains them to type it on request.
+- [x] **`confirm_name` on workspace deletion** (OWASP API6): mismatch → **409** echoing neither
+      the real name nor the submitted one, malformed → 422, whitespace trimmed, case **not**
+      folded. Three independent controls on the endpoint, and a caller satisfying two of them is
+      still refused — asserted, not assumed.
+- [x] **Cross-tenant 404 + database unchanged for all three id-bearing routes, in both
+      directions.** These are the first routes in the project with **two** path ids, which is a
+      new shape of the same bug: a handler that authorizes against one and acts on the other.
+- [x] **A non-member target is byte-identical to a user who does not exist**, compared with
+      `X-Request-ID` pinned, and structurally so — one scoped query with both predicates in the
+      `WHERE`, so at the point of refusal nothing knows whether the user exists.
+- [x] **A removed member loses access immediately on a still-valid token**, and nothing is
+      revoked to make that true: the membership row's absence *is* the revocation. Their token
+      still passes `GET /users/me`, which is correct — eviction is not a logout.
+- [x] **A removed member's notes are kept** — accepted risk **R10**, tested in both directions:
+      the rows survive, their private ones are reachable by nobody (owner and admin included)
+      while they are out, and re-adding restores them exactly.
+- [x] **Workspace deletion cascades memberships and notes; the audit rows survive.** Measured
+      against a surviving tenant, so "the notes are gone" cannot pass for "the notes of *that*
+      workspace are gone".
+- [x] **The three new routes are in both inventories** (`AUDITED_INVOCATIONS`, `BOLA_COVERAGE`),
+      which are compared as equality in both directions.
+- [x] **Audit content**: `from_role`, `by_self`, `role_at_removal` and the destroyed counts —
+      each there because the row is the only surviving trace once its subject is gone. A no-op
+      role change writes nothing; a refused action writes nothing (refusals go to the log, so an
+      append-only table is not floodable by anybody with a token and a loop).
+- [x] **Non-vacuity demonstrated, four probes**, each weakened / run / restored: `.with_for_update()`
+      removed (**3** race tests fail in the first run of each, `['succeeded', 'succeeded']`), the
+      freshness gate neutered (**6**), `ASSIGNABLE_ROLES[admin]` widened to include `owner`
+      (**4** unit + **1** integration), `MANAGEABLE_ROLES[admin]` widened to everything (**5**
+      unit + **3** integration).
+- [x] `ruff`, full `pytest`, `alembic check` on both databases.
+
+**Found by running it rather than reading it:**
+
+- [x] **A 500 on a plausible concurrent request.** Racing "Alice demotes Bob" against "Bob
+      leaves" left the loser flushing an `UPDATE` that matched zero rows — SQLAlchemy's
+      `StaleDataError`, unhandled, which over HTTP is a 500 with a stack trace. The owner lock
+      does not close this window and should not (it is taken only when the *target* is an owner).
+      Both write paths now convert it to `MemberNotFoundError`, the 404 the caller would have got
+      a millisecond later. Not a retry.
+- [x] **An expectation of mine was wrong, and the test said so.** "Alice demotes Bob" racing "Bob
+      removes himself" asserted one refusal and got two successes. The code was right: the
+      invariant is *at least one owner*, not *no two requests may touch one membership*. The test
+      now asserts only what the phase promised, and says why in its docstring.
+- [x] **`test_every_audit_workspace_id_refers_to_a_real_workspace` was structurally wrong from
+      this phase on.** It scanned the whole table and reasoned that "inside this test's
+      transaction no workspace has been deleted" — true only while nothing *could* delete a
+      committed workspace. An orphaned `workspace_id` is now the **designed** outcome of an
+      authorised action, so it is scoped to its own fixture's actors, with the correction visible
+      in the docstring and the opposite property asserted by a new test.
+- [x] **The HTTP probe for `workspace:delete` reported the owner's permitted cell as denied.** It
+      rebuilt the name as `f"Workspace {tenant.name.upper()}"` and got a 409 for every caller.
+      Exactly how a confirmation control makes a permission look broken; the probe reads the name
+      off the fixture now.
+- [x] **A closure in a `for` loop captured the loop variable** in the first version of the
+      concurrency races (Ruff `B023`). Every thread of every run would have read the last run's
+      workspace id. One worker function with explicit parameters instead.
+- [x] **The between-runs purge was refused `DELETE ON users`** — the D7 grant map working
+      correctly. Only the cleanup escalates to the schema owner; everything the tests assert
+      still runs as `apiguard_app`.
+
+**Not done, and recorded rather than left implicit:**
+
+- [ ] **No transfer-of-ownership endpoint**, by decision. The two-request flow leaves a window in
+      which the workspace has two owners, which anybody reading the data must expect.
+- [ ] **A workspace deletion writes one audit event, not one per evicted member.** So a member
+      who asks "why did I lose access?" finds a `workspace_deleted` row and a count, not a row
+      about themselves. The alternative lets one request write unboundedly many rows into an
+      append-only table.
+- [ ] **Nothing rate-limits destructive actions specifically.** An owner may demote, evict and
+      delete as fast as the general write limiter allows.
+- [ ] **No undo and no soft delete.** `confirm_name` is the whole of the protection against doing
+      it by accident, and it stops a mistake rather than an attacker.
+- [ ] **A thief with a live token can evict every plain member and demote every admin** without
+      proving they know the password. That is where the freshness line was drawn; the cost is
+      stated in the threat model (T6.4) and asserted as a test rather than left as prose.
+- [ ] **Unreachable notes have no retention story.** A workspace that evicts somebody and never
+      re-adds them keeps rows no endpoint will ever return (R10), the same gap R6 records for
+      `audit_events`.
+- [ ] **`/api/v1/admin/*`, the promotion script and the workspace audit-events endpoint** are
+      **3c-2**.
 
 ## Phase 4 — Security controls ⚪
 

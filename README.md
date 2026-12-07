@@ -44,10 +44,13 @@ wrong the day after it is written.
   tests" — and each phase's [development log](docs/DEVELOPMENT_LOG.md) entry pastes the real
   output. This is also where the method's **limits** are recorded rather than hidden: in Phase 3b,
   widening one policy cell failed seven unit tests and **no integration test at all**, because the
-  scoped query refuses the row before the policy is consulted. Mutation testing is Phase 5
+  scoped query refuses the row before the policy is consulted. The method also finds things
+  reasoning missed: Phase 3c-1's concurrency suite turned up an unhandled exception - a 500 - on
+  two administrators acting on the same membership at the same moment, and separately proved one
+  of my own expectations wrong rather than the code. Mutation testing is Phase 5
   precisely because a hand-run probe proves one control at a time.
 - **An honest threat model, with accepted risks instead of a clean bill of health.**
-  [THREAT_MODEL.md](docs/THREAT_MODEL.md) names nine accepted risks (R1–R9), each with its cost
+  [THREAT_MODEL.md](docs/THREAT_MODEL.md) names ten accepted risks (R1–R10), each with its cost
   and its revisit condition, keeps the designs that turned out to be **wrong** next to what
   replaced them, and records corrections visibly rather than rewriting them away. The
   [known limitations](#known-limitations) below are the short version.
@@ -91,7 +94,7 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e and 3a are done; **3b is in review** (PR #2); 3c is next.
+**Work in progress.** Phases 0–2e, 3a and 3b are done; **3c-1 is in review**; 3c-2 is next.
 Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
@@ -107,8 +110,9 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 | 2d | Full-history secret scan, first push, CI (test / audit / secrets) | ✅ |
 | 2e | Least-privilege database roles: a runtime role that owns nothing, a migration role that owns the schema, and a start-up check | ✅ |
 | 3a | Workspaces, memberships, the permission matrix generated from the code | ✅ |
-| 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | 🟡 in review |
-| 3c | Member removal, role changes, ownership transfer, workspace deletion — and the first use of the freshness gate outside security-events | ⚪ next |
+| 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | ✅ |
+| 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | 🟡 in review |
+| 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and the workspace audit-events endpoint | ⚪ next |
 | 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
@@ -128,6 +132,11 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - `GET /api/v1/workspaces` — only the caller's own memberships
 - `GET /api/v1/workspaces/{id}` — a non-member gets a **404 that is byte-identical** to a nonexistent workspace, because the membership predicate is in the query's `WHERE` clause
 - `POST /api/v1/workspaces/{id}/members` — the role to be granted is checked against a **second** table (`ASSIGNABLE_ROLES`), so an admin legitimately calling this endpoint still cannot grant `admin` or `owner`
+- `PATCH /api/v1/workspaces/{id}/members/{user_id}` — a **third** table (`MANAGEABLE_ROLES`) answers "whose membership may this role act on?", because "may I grant `owner`?" and "may I act on an owner?" are different questions and neither implies the other. An admin may act on members only, which also means an admin may not demote a peer admin — without that cell, one admin could demote every other and be the only administrator left
+- `DELETE /api/v1/workspaces/{id}/members/{user_id}` — an owner may remove anybody, an admin may remove members, and **any** member may remove themselves (leaving is its own action, or an admin could never leave a workspace). A removed member loses access on their **next request** with a token that is still perfectly valid: nothing is revoked, because the membership row's absence *is* the revocation. Their notes are deliberately **kept** ([accepted risk R10](docs/THREAT_MODEL.md))
+- `DELETE /api/v1/workspaces/{id}` — `owner` only, and the body must carry the workspace's exact name. Three independent controls on the one irreversible flow in this product, and a caller who satisfies two of them is still refused
+- **A workspace always has at least one owner**, enforced where a Python check cannot be: two owners demoting each other at the same instant each see two owners and conclude somebody will be left. A row lock on the owner memberships makes the second request wait, re-read, and refuse — proved over 20 consecutive runs rather than argued
+- **A recent password is required** to grant or revoke `owner`, to remove an owner, or to delete a workspace — reusing the step-up gate from 2c-4, not a second mechanism. Not required for member↔admin changes or for removing a plain member: those are undone with one more request by an owner who still holds the workspace, and that line's cost is [written down](docs/THREAT_MODEL.md) rather than glossed over
 - `POST /api/v1/notes`, `GET /api/v1/notes?workspace_id=…`, `GET|PATCH|DELETE /api/v1/notes/{id}` — object-level authorization per row: a private note is invisible to everyone but its author (workspace owners and admins included, **existence included**), editing is author-only at both visibilities, and deletion is the author or a moderator for workspace-visible notes only
 - Roles are **workspace-scoped**: `admin` in workspace A has no privileges in workspace B (D1)
 
@@ -138,8 +147,10 @@ Full detail, including every definition-of-done checkbox, is in [docs/ROADMAP.md
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: the destructive workspace actions (3c), request-body ceilings and security headers
-(Phase 4), the security test suite (Phase 5) and the CLI (Phase 6).
+Not built yet: the platform-admin surface and the workspace audit-events endpoint (3c-2),
+request-body ceilings and security headers (Phase 4), the security test suite (Phase 5) and the
+CLI (Phase 6). There is deliberately **no transfer-of-ownership endpoint**: ownership moves by
+promoting a successor and then stepping down, so `owner` is granted in exactly one place.
 
 ### Security design, in one place each
 
@@ -306,6 +317,16 @@ There is also **no tamper-evidence**: no second copy, no off-host shipping, no h
 actor who does hold the owner's credential leaves no trace of the edit. Full statement in
 [THREAT_MODEL](docs/THREAT_MODEL.md) under "What remains of T2.10".
 
+**A compromised application process can now delete a tenant.** Until this phase the runtime
+role held `SELECT` and `INSERT` only on the membership tables, so the README could say a
+compromised process cannot promote anybody, evict anybody or delete a workspace. That is no longer
+true: the three new endpoints need `UPDATE` and `DELETE` on `workspace_memberships` and `DELETE`
+on `workspaces`, and `ON DELETE CASCADE` needs no privilege on the child tables, so that one grant
+is in effect the right to destroy every note in a tenant. The application's own authorization
+checks are now the only thing in the way. What the role still cannot do: touch an audit row beyond
+inserting one, alter a schema, delete a user, or **rename** a workspace - that last absence is
+load-bearing, because the name is what the deletion confirmation compares against.
+
 **A workspace owner cannot see, moderate or even discover a member's private note.** That is the
 design, not a gap (and it has no consent or break-glass path): a privacy control with an
 administrative exception is not a privacy control, and because roles are grantable, "owners may
@@ -319,6 +340,24 @@ and recorded in [THREAT_MODEL](docs/THREAT_MODEL.md) under T1.6.
 the split is runtime-versus-migration, not per-database. Both hold fixtures and fake users on a
 port published to `127.0.0.1` only, and making it per-database would stop the test suite running
 as the role production uses — which is the property the phase was moved earlier to get.
+
+**Removing somebody from a workspace makes their private notes unreachable by anybody** -
+accepted risk **R10**. Removal takes away access and destroys no content, which is deliberate:
+removal is reversible and content destruction is not, and if a removal deleted the member's notes
+then evicting somebody would be a way to destroy the team's shared material in one request that
+reads as routine administration. The cost is that while the member is out, their *private* notes
+are readable by no one at all - not the owner, not an admin, not the author, who no longer has a
+membership. Nothing is deleted and nobody gains access; re-adding them restores everything
+exactly. Full write-up in [THREAT_MODEL](docs/THREAT_MODEL.md) under R10.
+
+**Deleting a workspace is irreversible, and the only thing standing between a stray request and a
+destroyed tenant is a typed name.** The cascade takes every membership and every note; there is no
+undo and no soft delete. `confirm_name` makes the request impossible to send *by accident* and is
+explicitly **not** a credential - every member of the workspace knows the name - so what stops an
+attacker is `owner`-only authorization plus the step-up password gate, and what stops a mistake is
+the confirmation. A thief with a live stolen token can still evict every plain member and demote
+every admin without ever proving they know the password; that line was drawn deliberately at
+`owner` and is tested rather than assumed.
 
 **No global request-body ceiling yet.** Field bounds are enforced in three places, but a large
 body aimed at `POST /notes` is read and parsed before any of them apply. Phase 4b, and the honest
@@ -354,6 +393,11 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   unregistered address, so a workspace admin can test whether an email has an account here. The
   alternative is an invitation flow with out-of-band delivery, which this project does not have.
 
+- **R10** - removing a member keeps their notes, so their private notes become reachable by
+  nobody until somebody re-adds them. Deleting them instead would make eviction a
+  content-destruction tool; handing them to the owner would mean every private note is one
+  removal away from being readable by whoever can issue the removal.
+
 Also true, and smaller:
 
 - There is **no push channel** — no email, no device notification — so a user learns about a
@@ -363,6 +407,10 @@ Also true, and smaller:
 - No breached-password check (ASVS 6.2.4/6.2.12). Open gap, not scheduled.
 - Ordinary note edits are **not** audited by decision, so there is no record of what a note used
   to say — only of visibility changes and deletions.
+- A workspace deletion writes **one** audit event, not one `member_removed` per evicted member,
+  so a member who asks why they lost access finds a count rather than a row about themselves.
+- Nothing rate-limits the destructive actions specifically; they are bounded only by the general
+  per-caller write limit.
 - No load or denial-of-service testing, by project rule. The CLI will never gain brute-force,
   spraying, DoS, evasion, persistence or exfiltration features.
 
