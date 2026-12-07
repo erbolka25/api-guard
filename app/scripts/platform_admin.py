@@ -251,11 +251,19 @@ def main(
         return EXIT_FAILED
 
     engine = None
-    if session_factory is None:
-        engine = _owner_engine(settings)
-        session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-
     try:
+        # Building the engine is INSIDE the try, and the placement is a fix rather than a style
+        # choice. It was outside, and the first run of
+        # `test_a_missing_migration_url_is_refused_by_name` showed what that meant: an unset
+        # `MIGRATION_DATABASE_URL` raised `InsecureConfigurationError` straight out of `main()`
+        # as a traceback, which contradicts this module's own rule that a management command
+        # reports and does not raise - and a traceback from a command that talks to a database
+        # is exactly the output most likely to carry a connection string.
+        if session_factory is None:
+            engine = _owner_engine(settings)
+            session_factory = sessionmaker(
+                bind=engine, autoflush=False, expire_on_commit=False
+            )
         with session_factory() as session:
             outcome, user_id = _apply(session, args.action, email)
     except Exception as exc:  # noqa: BLE001 - a management command reports, it does not raise
