@@ -558,6 +558,28 @@ BOLA_COVERAGE: dict[tuple[str, str], tuple[str, str]] = {
         "tests.integration.test_workspaces",
         "test_a_cross_tenant_add_attempt_writes_no_membership",
     ),
+    # Phase 3c-1. All three point into `test_membership_actions.py`, where the destructive
+    # actions are tested, rather than being re-tested here - the same arrangement the two
+    # workspace entries above already use, and for the same reason: a second set of cross-tenant
+    # tests for one route would be a second thing to keep in step. The names are verified to
+    # exist by the test below, so this cannot rot into a list of tests somebody renamed.
+    #
+    # These three are the first id-bearing routes in the project with **two** path ids, and the
+    # cross-tenant test for each asserts both directions: A's owner may not touch a member of B,
+    # and B's owner may not touch a member of A. One direction passing is how a scoping bug that
+    # happens to be correct one way round survives.
+    ("PATCH", "/api/v1/workspaces/{workspace_id}/members/{user_id}"): (
+        "tests.integration.test_membership_actions",
+        "test_a_cross_tenant_role_change_is_404_and_changes_no_row",
+    ),
+    ("DELETE", "/api/v1/workspaces/{workspace_id}/members/{user_id}"): (
+        "tests.integration.test_membership_actions",
+        "test_a_cross_tenant_removal_is_404_and_removes_no_row",
+    ),
+    ("DELETE", "/api/v1/workspaces/{workspace_id}"): (
+        "tests.integration.test_membership_actions",
+        "test_a_cross_tenant_deletion_is_404_and_deletes_nothing",
+    ),
 }
 
 
@@ -1051,6 +1073,59 @@ def _invoke_note_delete(client: TestClient, scenario: NoteScenario) -> None:
     assert response.status_code == 204, response.text
 
 
+def _invoke_member_role_change(client: TestClient, scenario: NoteScenario) -> None:
+    """A real role change, so the audit row is really written.
+
+    `member -> admin`, deliberately the change that does **not** involve `owner`: it needs no
+    freshness, so this invocation measures the audit write and nothing else. A promotion to
+    `owner` would also pass (every actor here logged in moments ago) and would make a failure
+    ambiguous between "no audit row" and "the freshness gate refused".
+    """
+    response = client.patch(
+        f"/api/v1/workspaces/{scenario.tenants.a.workspace_id}/members/"
+        f"{scenario.tenants.a.member.user_id}",
+        json={"role": Role.ADMIN.value},
+        headers=scenario.tenants.a.owner.headers,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _invoke_member_removal(client: TestClient, scenario: NoteScenario) -> None:
+    """A fresh member, added and then removed, so this invocation is repeatable.
+
+    Removing `scenario.other_member` would work once and break every later use of the fixture in
+    the same test; a newcomer leaves the scenario as it was found.
+    """
+    newcomer = make_actor(client, f"audit-{uuid.uuid4().hex[:10]}@example.com")
+    added = client.post(
+        f"/api/v1/workspaces/{scenario.tenants.a.workspace_id}/members",
+        json={"email": newcomer.email, "role": Role.MEMBER.value},
+        headers=scenario.tenants.a.owner.headers,
+    )
+    assert added.status_code == 201, added.text
+    response = client.delete(
+        f"/api/v1/workspaces/{scenario.tenants.a.workspace_id}/members/{newcomer.user_id}",
+        headers=scenario.tenants.a.owner.headers,
+    )
+    assert response.status_code == 204, response.text
+
+
+def _invoke_workspace_deletion(client: TestClient, scenario: NoteScenario) -> None:
+    """Delete tenant **B**, not A, so the notes and members of A survive for other assertions.
+
+    B is a fully populated workspace with three members and no notes, which is the state this
+    event's metadata is about: the row records how many memberships and notes the cascade
+    destroyed, and a workspace with nothing in it would make a zeroed count look correct.
+    """
+    response = client.request(
+        "DELETE",
+        f"/api/v1/workspaces/{scenario.tenants.b.workspace_id}",
+        json={"confirm_name": scenario.tenants.b.name},
+        headers=scenario.tenants.b.owner.headers,
+    )
+    assert response.status_code == 204, response.text
+
+
 AUDITED_INVOCATIONS: dict[tuple[str, str], Callable[[TestClient, NoteScenario], None]] = {
     ("POST", "/api/v1/auth/register"): _invoke_register,
     ("POST", "/api/v1/auth/login"): _invoke_login,
@@ -1059,6 +1134,14 @@ AUDITED_INVOCATIONS: dict[tuple[str, str], Callable[[TestClient, NoteScenario], 
     ("POST", "/api/v1/workspaces/{workspace_id}/members"): _invoke_member_add,
     ("PATCH", "/api/v1/notes/{note_id}"): _invoke_note_patch,
     ("DELETE", "/api/v1/notes/{note_id}"): _invoke_note_delete,
+    # Phase 3c-1. All three destructive actions are audited and **none is exempt** - the volume
+    # argument that bought the two exemptions above has nothing to weigh here, because nobody
+    # changes a colleague's role all day. The reasoning is in `audit_service`.
+    ("PATCH", "/api/v1/workspaces/{workspace_id}/members/{user_id}"): (
+        _invoke_member_role_change
+    ),
+    ("DELETE", "/api/v1/workspaces/{workspace_id}/members/{user_id}"): _invoke_member_removal,
+    ("DELETE", "/api/v1/workspaces/{workspace_id}"): _invoke_workspace_deletion,
 }
 
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
