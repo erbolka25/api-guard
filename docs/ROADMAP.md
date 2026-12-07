@@ -756,13 +756,16 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
       correctly answers 200.
 
 **Not done, and recorded rather than left implicit:**
-- [ ] **Owner invariants are not enforced.** An owner may grant `owner`; nothing enforces
-      "exactly one owner"; there is no transfer endpoint. **3c.** Declared in
-      `docs/SECURITY_ARCHITECTURE.md` §7, with a test asserting it stays declared.
-- [ ] **The `auth_time` freshness gate is not wired in.** The phase-wide DoD requires the first
-      *destructive* action to reuse the 2c-4 gate; adding a member is additive, so 3a has nothing
-      to hang it on. **3c must reuse `require_fresh_authentication`, not build a second
-      mechanism.**
+- [x] ~~**Owner invariants are not enforced.** An owner may grant `owner`; nothing enforces
+      "exactly one owner"; there is no transfer endpoint.~~ **Enforced in 3c-1 — but the
+      invariant named here was the wrong one.** "Exactly one owner" is not enforceable without
+      making ownership untransferable; what is enforced is **at least one**. There is still no
+      transfer endpoint, by decision. Correction recorded in `docs/DEVELOPMENT_LOG.md` 2026-12-07
+      (D12).
+- [x] ~~**The `auth_time` freshness gate is not wired in.**~~ **Wired in by 3c-1**, reusing
+      `require_fresh_authentication` and not building a second mechanism — though as a callable
+      invoked by the service rather than a route dependency, because the decision depends on
+      which roles the request touches.
 - [ ] **Audit coverage is not yet an inventory test.** The phase-wide DoD asks for a test that
       enumerates every state-changing route and requires it to be audited or explicitly exempt.
       3a's two state-changing routes are both audited, by hand-written tests. The *inventory*
