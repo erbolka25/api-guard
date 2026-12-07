@@ -63,12 +63,28 @@ short-circuit is threat **T5.5**, and the way not to have it is not to write it.
 | `member:add` | ✅ | ✅ | ❌ |
 | `note:create` | ✅ | ✅ | ✅ |
 | `note:list` | ✅ | ✅ | ✅ |
+| `member:role_change` | ✅ | ✅ | ❌ |
+| `member:remove` | ✅ | ✅ | ❌ |
+| `member:leave` | ✅ | ✅ | ✅ |
+| `workspace:delete` | ✅ | ❌ | ❌ |
 
 ### 2.2 Role assignment: who may grant which role
 
 Read as *"a caller holding the row's role may grant the column's role"*.
 
 | Actor's role | may grant `owner` | may grant `admin` | may grant `member` |
+|---|:---:|:---:|:---:|
+| `owner` | ✅ | ✅ | ✅ |
+| `admin` | ❌ | ❌ | ✅ |
+| `member` | ❌ | ❌ | ❌ |
+
+### 2.3 Member management: whose membership may be acted on
+
+Read as *"a caller holding the row's role may change or remove a member who currently holds the column's role"*.
+
+This table is about **somebody else's** membership. Leaving is `member:leave` in §2.1 and is not filtered through here, so the empty `admin` / `admin` cell does not trap an admin in a workspace they would rather leave.
+
+| Actor's role | may act on `owner` | may act on `admin` | may act on `member` |
 |---|:---:|:---:|:---:|
 | `owner` | ✅ | ✅ | ✅ |
 | `admin` | ❌ | ❌ | ✅ |
@@ -89,7 +105,7 @@ policy nobody can verify against behaviour — and
 That control did its job when 3b landed: adding two actions produced sixteen failing tests naming
 the missing expectations, probes and document rows, before any note endpoint was tested at all.
 
-### 2.3 Notes: the object-level policy (Phase 3b)
+### 2.4 Notes: the object-level policy (Phase 3b)
 
 §2.1 answers *"may a caller holding this role do this kind of thing in this workspace?"*. That
 question is **not sufficient for a note**, and the gap between the two is exactly where OWASP
@@ -267,7 +283,7 @@ Written down because a security document that lists only what works is a marketi
   process.
 - **Workspace rename and deletion.** No endpoints. Deletion is the action whose grant should be
   the most deliberately reviewed when it arrives, because of the audit-trail interaction in §8.
-- **Note-level authorization** is **done** (Phase 3b, §2.3) — kept in this list as a pointer
+- **Note-level authorization** is **done** (Phase 3b, §2.4) — kept in this list as a pointer
   rather than deleted, because "where did note authorization go?" is a question somebody will ask
   of this section. What it did *not* close is below.
 - **Note-level authorization has no per-note sharing.** A note is private or workspace-wide;
@@ -276,7 +292,7 @@ Written down because a security document that lists only what works is a marketi
   answer "who can see this?". If it is ever wanted it should **replace** `visibility`, not join
   it.
 - **No permission flags on a note response** (`can_edit`, `can_delete`). A client must infer its
-  rights from §2.3 or discover them from a 403. Deliberate: a per-row rendering of the policy
+  rights from §2.4 or discover them from a 403. Deliberate: a per-row rendering of the policy
   would be a second implementation of it, free to disagree with `NOTE_PERMISSIONS` the day
   somebody computes it with one conjunct missing. A later phase could add it **generated from the
   same table**.
@@ -285,7 +301,7 @@ Written down because a security document that lists only what works is a marketi
   of *what* a note used to say — only of visibility changes and deletions. A note that was
   defamatory and then edited cannot be reconstructed from this system.
 - **A workspace-visible note cannot be corrected by anybody but its author**, even by the owner,
-  even for a typo (§2.3). The moderation path is deletion. Accepted, and the reasoning is that an
+  even for a typo (§2.4). The moderation path is deletion. Accepted, and the reasoning is that an
   editable-by-admin note makes attribution unreliable.
 - **Freshness (`auth_time`) on destructive actions.** The roadmap requires the first destructive
   action to reuse the 2c-4 step-up gate. Phase 3a has no destructive action — adding a member is
@@ -371,7 +387,7 @@ is that users write to it constantly.
 - **`by_moderator`** — derived (`not is_author`) and stored anyway, because a stored flag is
   queryable in one predicate while an inference has to be re-derived, and re-derived wrongly.
 - **`visibility` at the moment of deletion** — the field that makes the decision *checkable*. The
-  policy permits a moderator delete only for a workspace-visible note (§2.3) and the note is gone
+  policy permits a moderator delete only for a workspace-visible note (§2.4) and the note is gone
   afterwards, so without this a `by_moderator=True` row would be indistinguishable from the one
   case the policy forbids.
 

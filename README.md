@@ -20,7 +20,7 @@ wrong the day after it is written.
   `test_the_named_cross_tenant_tests_actually_exist` in
   [`tests/integration/test_notes.py`](tests/integration/test_notes.py). The policy itself is a
   table keyed on `(action, visibility)`, generated into
-  [SECURITY_ARCHITECTURE §2.3](docs/SECURITY_ARCHITECTURE.md#23-notes-the-object-level-policy-phase-3b)
+  [SECURITY_ARCHITECTURE §2.4](docs/SECURITY_ARCHITECTURE.md#24-notes-the-object-level-policy-phase-3b)
   and checked back against the code cell-by-cell.
 - **Refresh-token rotation with reuse detection, and access tokens bound to the session family.**
   Refresh tokens are opaque random strings stored only as a SHA-256 hash; rotation is single-use
@@ -312,7 +312,7 @@ administrative exception is not a privacy control, and because roles are grantab
 read private notes" would make *becoming an owner* the way to read them. The cost is real and
 accepted — an organisation with a legal duty to inspect everything in its workspaces cannot meet
 it with this design. Argued in
-[SECURITY_ARCHITECTURE §2.3](docs/SECURITY_ARCHITECTURE.md#23-notes-the-object-level-policy-phase-3b)
+[SECURITY_ARCHITECTURE §2.4](docs/SECURITY_ARCHITECTURE.md#24-notes-the-object-level-policy-phase-3b)
 and recorded in [THREAT_MODEL](docs/THREAT_MODEL.md) under T1.6.
 
 **One runtime role reaches both the development and the test database** (accepted risk **R8**):

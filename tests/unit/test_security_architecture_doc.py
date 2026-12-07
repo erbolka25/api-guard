@@ -29,6 +29,7 @@ from app.core.permissions import (
     authorize,
     authorize_note,
     may_assign,
+    may_manage,
 )
 from app.scripts.render_permissions import (
     ALLOW,
@@ -142,8 +143,8 @@ def _parse_grid(region: str, heading: str) -> dict[tuple[str, str], bool]:
     trust it either, and a dependency that silently normalised a broken table would hide exactly
     that.
 
-    Labels are un-backticked and the "may grant " prefix in the second table's headers is
-    stripped, so both grids reduce to the same shape.
+    Labels are un-backticked and the "may grant " / "may act on " prefixes in the second and
+    third tables' headers are stripped, so all three grids reduce to the same shape.
     """
     section = region.split(heading, 1)
     assert len(section) == 2, f"{DOCUMENT} has no section headed {heading!r}"
@@ -158,7 +159,9 @@ def _parse_grid(region: str, heading: str) -> dict[tuple[str, str], bool]:
         return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
     def label(raw: str) -> str:
-        return raw.replace("may grant", "").replace("`", "").strip()
+        return (
+            raw.replace("may grant", "").replace("may act on", "").replace("`", "").strip()
+        )
 
     header = [label(cell) for cell in cells(rows[0])][1:]
     grid: dict[tuple[str, str], bool] = {}
@@ -213,6 +216,50 @@ def test_the_role_assignment_table_matches_the_code(generated_region: str) -> No
     )
 
 
+def test_the_member_management_table_matches_the_code(generated_region: str) -> None:
+    """Every cell of §2.3, against `may_manage` (Phase 3c-1).
+
+    The third table, and the one whose cells a reader is most likely to assume rather than check:
+    "an admin manages members" sounds like it covers admins too. The three `❌` cells on the
+    `admin` row are the eviction-and-demotion half of this phase's escalation control, so a
+    document that showed `admin` / `owner` as `✅` would be telling a reviewer that an admin can
+    evict an owner - and the other way round would tell them the system refuses something it
+    permits, which is how a reviewer approves a change that reopens the hole.
+    """
+    grid = _parse_grid(generated_region, "### 2.3")
+    expected = {
+        (actor.value, target.value): may_manage(actor, target)
+        for actor in Role
+        for target in Role
+    }
+    assert grid == expected, (
+        "docs/SECURITY_ARCHITECTURE.md §2.3 disagrees with app/core/permissions.py. "
+        "Regenerate: python -m app.scripts.render_permissions --write"
+    )
+
+
+def test_the_three_workspace_tables_are_distinguishable_in_the_document(
+    generated_region: str,
+) -> None:
+    """§2.2 and §2.3 have identical cells today, and must still be two readable tables.
+
+    `ASSIGNABLE_ROLES` and `MANAGEABLE_ROLES` happen to hold the same nine booleans: owner → all,
+    admin → member only, member → nothing. That coincidence is the reason this test exists. A
+    reader who notices it may reasonably conclude the two tables are one table rendered twice,
+    and "simplify" them into one - at which point "an admin may not act on an admin" and "an
+    admin may not grant admin" become one rule, and the next policy change moves both.
+
+    They are different questions with different keys (§3 of the document explains the first pair;
+    the permission module explains all three), and the headings and column prefixes are what let
+    a reader see that. So this asserts the two tables are *present and differently labelled*,
+    rather than asserting their cells differ - which they do not, and may never.
+    """
+    assert "### 2.2 Role assignment" in generated_region
+    assert "### 2.3 Member management" in generated_region
+    assert "may grant `owner`" in generated_region
+    assert "may act on `owner`" in generated_region
+
+
 def test_the_document_is_byte_identical_to_what_the_renderer_produces(
     generated_region: str,
 ) -> None:
@@ -249,7 +296,7 @@ def test_the_renderer_is_not_vacuous() -> None:
 
 
 def test_the_note_table_matches_the_code(note_region: str) -> None:
-    """Every cell of §2.3, parsed from the document, against `authorize_note`.
+    """Every cell of §2.4, parsed from the document, against `authorize_note`.
 
     The expectation is computed the same way the renderer computes it - ``is_author=True`` with
     the weakest role for the author column, ``is_author=False`` for the role columns - because
@@ -270,7 +317,7 @@ def test_the_note_table_matches_the_code(note_region: str) -> None:
                 )
 
     assert grid == expected, (
-        "§2.3 of the document disagrees with NOTE_PERMISSIONS. Regenerate it: "
+        "§2.4 of the document disagrees with NOTE_PERMISSIONS. Regenerate it: "
         "python -m app.scripts.render_permissions --write"
     )
 
