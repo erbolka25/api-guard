@@ -159,6 +159,19 @@ holding a live token learns whether the account they stole is a platform adminis
   which is now `permission denied for table users` — the control working. It **moved** to the
   committed module with a pointer left in `test_login.py`: the same move the three deleted-subject
   tests made on 2026-12-02, and for the same rule, *escalate the setup step, not the test*.
+- **A test of mine passed locally and failed in CI, and it was asserting a fact about the
+  machine.** `test_a_missing_migration_url_is_refused_by_name` substituted a `Settings` built by
+  `make_settings()`, whose `_env_file=None` disables the **file** and not the **environment**.
+  Here `MIGRATION_DATABASE_URL` lives in `.env`, so it was absent and the test measured what it
+  claimed; in CI it is an exported environment variable, so pydantic-settings picked it up, the
+  engine built, and the command got as far as `FAILED (no account with that email address: ...)`.
+  Fixed by passing `migration_database_url=None` **explicitly** - an init keyword beats both
+  sources - plus a setup assertion that it really is `None`. A test about a missing variable
+  should name the missing variable in its own code rather than hope for its absence. Reproduced
+  locally by exporting the variable before running the module, which is the only honest way to
+  confirm a CI-only failure is understood:
+  `MIGRATION_DATABASE_URL=... pytest tests/integration/test_platform_admin_script.py` ->
+  `13 passed`.
 - **`test_no_generated_table_claims_a_platform_admin_bypass` was over-broad**, and a correction
   rather than a weakening (D12). It scanned every table row in the **whole** security document for
   the word "platform", so the new §10 table *describing* the four controls on the admin surface

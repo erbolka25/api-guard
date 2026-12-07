@@ -431,8 +431,17 @@ def test_a_missing_migration_url_is_refused_by_name(
     reads `.env` as well as the environment: a test that only unset the variable would still find
     it in the file, and one that disabled the file would leave `Settings` unable to build at all
     (its first run did exactly that, and failed on a missing `DATABASE_URL`). `make_settings()`
-    supplies a valid configuration with **no** migration URL, which is precisely the state being
-    tested.
+    supplies a valid configuration, and `migration_database_url=None` is passed **explicitly** -
+    which is the second thing this test got wrong, and the more interesting one.
+
+    **It passed locally and failed in CI**, because `make_settings()` builds `Settings` with
+    `_env_file=None`, and that disables the **file** and not the **environment**. Here the
+    variable lives in `.env`, so it was absent and the test measured what it claimed to; in CI it
+    is an exported environment variable, so pydantic-settings picked it up, the engine built, and
+    the command got far enough to report "no account with that email address". The test was
+    asserting a *state of the machine it ran on*. An init keyword beats both sources, so passing
+    `None` explicitly states the condition under test instead of hoping for it - and a test about
+    a missing variable should say which variable is missing in its own code.
 
     **This test found a real bug.** `_owner_engine` was called outside `main()`'s `try`, so this
     raised `InsecureConfigurationError` as a traceback instead of returning 1 - contradicting the
@@ -441,9 +450,12 @@ def test_a_missing_migration_url_is_refused_by_name(
     """
     from tests.conftest import make_settings
 
-    monkeypatch.setattr(
-        "app.scripts.platform_admin.get_settings", lambda: make_settings()
+    settings = make_settings(migration_database_url=None)
+    assert settings.migration_database_url is None, (
+        "setup: this test is about a MISSING migration URL, and an inherited one would make it "
+        "measure the machine it runs on instead"
     )
+    monkeypatch.setattr("app.scripts.platform_admin.get_settings", lambda: settings)
 
     code = main(["grant", "--email", TARGET_EMAIL, "--yes"], prompt=_refuses)
 
