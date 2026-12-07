@@ -224,6 +224,25 @@ class Settings(BaseSettings):
     note_write_rate_limit_per_user: int = Field(default=120, ge=1, le=10_000)
     note_write_rate_limit_per_user_window_seconds: int = Field(default=3_600, ge=1, le=86_400)
 
+    # The admin audit read, per platform administrator, Phase 3c-2. The only limit in this file
+    # on a GET, and the two numbers are chosen against different things from the two above.
+    #
+    # 60/hour with a page cap of 50 is a ceiling of 3 000 audit rows an hour per administrator.
+    # That is deliberately enough for the legitimate job - working through an incident, following
+    # one tenant's timeline, paging back through a morning - and deliberately not enough to
+    # export the trail of a busy deployment without it taking visible hours and leaving 60
+    # `admin_audit_read` rows per hour behind, which is itself the signal somebody should see.
+    #
+    # It also bounds the write the read performs. Every successful call appends an
+    # `admin_audit_read` row to an append-only table, so this number is simultaneously "how many
+    # audit rows one administrator may read per hour" and "how many they may *write*". Without
+    # it, the endpoint whose purpose is accountability would be the cheapest way to inflate the
+    # table nobody can clean up (accepted risk R6).
+    admin_audit_read_rate_limit_per_user: int = Field(default=60, ge=1, le=10_000)
+    admin_audit_read_rate_limit_per_user_window_seconds: int = Field(
+        default=3_600, ge=1, le=86_400
+    )
+
     # --- Argon2id cost parameters -------------------------------------------------------
     # Tunable per deployment, because the right value is a property of the *machine* and not
     # of the code: the ceiling is (RAM available to the app) / (concurrent logins being
@@ -298,6 +317,10 @@ class Settings(BaseSettings):
             note_write_user=Rule(
                 limit=self.note_write_rate_limit_per_user,
                 window_seconds=self.note_write_rate_limit_per_user_window_seconds,
+            ),
+            admin_audit_read_user=Rule(
+                limit=self.admin_audit_read_rate_limit_per_user,
+                window_seconds=self.admin_audit_read_rate_limit_per_user_window_seconds,
             ),
         )
 

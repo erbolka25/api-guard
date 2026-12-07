@@ -409,3 +409,14 @@ class RateLimitPolicy:
     # three of them. Splitting them would be right if the three operations had different costs or
     # different abuse stories; they do not. What they share is the table they write to.
     note_write_user: Rule
+    # Phase 3c-2. Per platform administrator, on a **read** - the only read in this policy.
+    #
+    # Two things are being bounded and neither is the usual one. First, the endpoint is the one
+    # place in the API that returns rows belonging to everybody, so an unbounded reader could
+    # page the entire audit trail of every tenant as fast as the database will serve it; the
+    # limit turns "export everything" into something that takes visible, loggable hours. Second -
+    # and this is the one that is easy to miss - every successful read **writes** an
+    # `admin_audit_read` row into an append-only table, so without a limit the audit endpoint
+    # would be a write amplifier on the audit log, which is precisely the DoS shape
+    # `audit_service` refuses for `rate_limited`. The limit is what makes auditing a read safe.
+    admin_audit_read_user: Rule

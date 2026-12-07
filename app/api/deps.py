@@ -413,3 +413,115 @@ def get_freshness_gate(
 
 
 FreshnessGate = Annotated[Callable[[], None], Depends(get_freshness_gate)]
+
+
+# --------------------------------------------------------------------- platform administration
+
+
+#: The body served to a caller who is not a platform administrator. **Byte-identical to the one
+#: Starlette serves for a path that does not exist**, which is the whole of the decision: with
+#: `app/core/errors.py` wrapping both into ``{"detail": ..., "request_id": ...}``, a non-admin
+#: cannot tell `GET /api/v1/admin/audit-events` from `GET /api/v1/there-is-no-such-thing`.
+#:
+#: Starlette raises ``HTTPException(404)`` for an unmatched route and the detail defaults to the
+#: reason phrase, so the string below is not a choice of wording - it is a match, and
+#: ``test_a_non_admin_cannot_tell_the_admin_surface_from_a_typo`` compares the two responses with
+#: ``X-Request-ID`` pinned so the one field designed to differ is held constant.
+NOT_FOUND_DETAIL = "Not Found"
+
+
+def _admin_surface_not_found() -> HTTPException:
+    """404 for a caller who is not a platform administrator. **403 was considered and rejected.**
+
+    This is the one status decision in the phase, so the argument is written out here rather than
+    in a commit message.
+
+    **The case for 403**, which is this project's usual answer for "you are authenticated and
+    still may not": it is honest, it tells a correct client not to retry, and the admin surface
+    is hardly a secret - this repository is public, the endpoint is in the README and in
+    `docs/SECURITY_ARCHITECTURE.md`, so a 404 conceals nothing from anybody who reads either. By
+    that argument a 404 here is security by obscurity, which this project refuses elsewhere.
+
+    **The case for 404, which wins.** The project's existing rule is not "403 for authorisation
+    failures"; it is narrower and the distinction is exactly what applies here. A workspace
+    member who lacks a role gets **403**, because they already know the workspace exists - they
+    are in it. A non-member gets **404**, because telling them "403" would confirm the existence
+    of a workspace they were never shown. Platform administration is the second case, not the
+    first: a non-admin has no relationship with the admin surface at all, so a 403 would be the
+    first thing to tell them that a platform-admin tier exists in **this** deployment and that
+    some account somewhere holds it.
+
+    What that buys, stated at its real size rather than inflated:
+
+    - It is **not** secrecy about the design. The design is published, and that is deliberate.
+    - It is that the surface is not *advertised to a caller who probed it*. An authenticated
+      attacker walking paths with a stolen member token learns nothing from the attempt, and an
+      automated scan cannot distinguish the route from the thousands of paths that do not exist.
+      In production ``/docs``, ``/redoc`` and ``/openapi.json`` are all off (see
+      ``create_app``), so the schema does not hand them the path either - which is what makes the
+      404 worth anything at all. In development the schema does publish it, and that is correct:
+      development is where you want the map.
+    - It costs a correct client nothing, because there is no correct client. A non-admin's UI has
+      no reason to call this, and the one caller who should - a platform administrator - gets a
+      200 or an RFC 9470 challenge, never this.
+
+    **The disclosure this ordering leaves, named because it is real.** The admin check runs
+    *before* the freshness check (3c-1's rule: never ask somebody for their password and then
+    refuse them anyway - that trains them to type it on request). So a stale caller who is an
+    admin gets 401 while a stale caller who is not gets 404, which means a thief holding a live
+    access token can learn whether the account they stole is a platform administrator. It is
+    accepted: they already hold the account, any caller who *can* re-authenticate learns the same
+    thing from the next response, and the alternative ordering trades this for teaching
+    administrators to re-enter their password on demand.
+    """
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=NOT_FOUND_DETAIL)
+
+
+def require_platform_admin(caller: CurrentCaller) -> AuthenticatedCaller:
+    """Authenticate the caller and require ``is_platform_admin``. **Read from the database.**
+
+    Decision **D2**, and the guard every route under ``/api/v1/admin`` depends on. There is
+    exactly one of these, for the reason there is exactly one ``get_current_caller``: a second
+    admin check written "its own way" is how one route ends up with a weaker one, and a route
+    that forgets this dependency is visibly missing a parameter rather than quietly serving
+    everybody. ``test_every_admin_route_depends_on_the_platform_admin_guard`` checks that
+    mechanically, with a deliberately unguarded route proving the test is not vacuous.
+
+    **The flag comes from the live ``users`` row, never from the token**, and that is not an
+    implementation detail. ``get_current_caller`` resolves the subject through
+    ``get_active_user`` on *every* request, so ``caller.user.is_platform_admin`` is a value read
+    from the database microseconds ago - the same property ``is_active`` relies on. Had it been a
+    claim in the access token instead, revoking somebody's platform-admin privilege would take
+    effect "within fifteen minutes", which is the bug the ``fid`` claim was added to fix for
+    sessions and would be far worse here: the whole point of a revocation is that it is
+    immediate. ``test_a_revoked_platform_admin_is_refused_on_their_next_request`` proves it by
+    revoking through the script and reusing the same still-valid token.
+
+    **No workspace privilege comes with this.** The flag guards ``/api/v1/admin/*`` and nothing
+    else; it appears nowhere in ``app/core/permissions.py``, and there is no "platform admins may
+    do anything" short-circuit in :func:`~app.core.permissions.authorize` (threat **T5.5**). A
+    platform administrator reading the audit trail still cannot read a note, a workspace or a
+    membership they are not a member of - the way to not have that escalation is to not write it.
+
+    Deliberately **not** combined with freshness in one dependency, even though every admin route
+    today needs both. They are two questions - *are you allowed here?* and *did you prove you
+    know the password recently?* - with two different statuses and two different remedies, and
+    folding them together would make the ordering between them invisible at the call site. The
+    route declares both, in that order, and the order is the 3c-1 rule.
+    """
+    if not caller.user.is_platform_admin:
+        # Logged at WARNING, and this is the one place in the project where a *refused read* is
+        # worth a loud line: an authenticated caller probing the admin surface is either a
+        # confused client or somebody walking the API with a stolen token, and the second is
+        # exactly the pattern that should be findable. The response tells them nothing (see
+        # `_admin_surface_not_found`); the log tells us everything, which is decision D6's shape
+        # applied to authorization rather than to authentication.
+        logger.warning(
+            "admin_surface_refused",
+            extra={"user_id": str(caller.user.id), "reason": "not_platform_admin"},
+        )
+        raise _admin_surface_not_found()
+    return caller
+
+
+PlatformAdmin = Annotated[AuthenticatedCaller, Depends(require_platform_admin)]
