@@ -32,6 +32,7 @@ from collections.abc import Callable
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.pagination import (
     Cursor,
@@ -648,6 +649,38 @@ def _refuse_if_last_owner(
         raise LastOwnerError
 
 
+def _refuse_if_the_row_vanished(exc: StaleDataError, workspace_id: uuid.UUID) -> None:
+    """Turn "the membership I was about to write is gone" into the 404 it is.
+
+    SQLAlchemy raises `StaleDataError` when a flush's UPDATE or DELETE matches zero rows - which,
+    for a membership, means somebody else removed that membership between this request reading it
+    and this request writing it. The window is real and it is narrow, and it is not closed by the
+    owner lock: that lock is only taken when the *target* is an owner, because a lock on an
+    operation that cannot break the invariant is contention bought for nothing.
+
+    **Found by a test, not reasoned about in advance.** The concurrency suite raced "Alice demotes
+    Bob" against "Bob leaves" and got `StaleDataError` out of the loser, which over HTTP is a 500
+    - an unhandled exception, a stack trace in the logs, and a response that tells the caller
+    nothing true. The right answer is the one the caller would have got a millisecond later: that
+    user is not a member of this workspace. So it becomes `MemberNotFoundError`, which is the same
+    404 as every other "no such membership", and the same 404 as a user id that never existed.
+
+    Note what is **not** done here: a retry. A role change whose target just left is not an
+    operation to complete on the caller's behalf - the target of the change is gone, and silently
+    re-applying a role to a membership that has since been recreated by somebody else would be a
+    worse outcome than an honest 404.
+
+    It is logged at WARNING with the workspace, because a burst of these is a signal: either two
+    administrators are working on the same workspace at the same moment, or something is retrying
+    a removal in a loop.
+    """
+    logger.warning(
+        "membership_vanished_under_write",
+        extra={"workspace_id": str(workspace_id), "error": type(exc).__name__},
+    )
+    raise MemberNotFoundError from exc
+
+
 def _require_freshness_if_needed(
     gate: Callable[[], None], action: Action, *roles_touched: Role
 ) -> None:
@@ -784,7 +817,14 @@ def change_member_role(
     # Flushed before the audit write so the UPDATE is issued inside this transaction and a
     # constraint violation surfaces here rather than from inside the audit path, where it would
     # look like an audit failure. The same ordering `add_member` and `update_note` use.
-    db.flush()
+    #
+    # The flush is also where a concurrent removal of this very membership surfaces: the UPDATE
+    # matches zero rows and SQLAlchemy raises. See `_refuse_if_the_row_vanished`.
+    try:
+        db.flush()
+    except StaleDataError as exc:
+        db.rollback()
+        _refuse_if_the_row_vanished(exc, workspace_id)
     record_event(
         db,
         AuditEventType.MEMBER_ROLE_CHANGED,
@@ -909,7 +949,13 @@ def remove_member(
         workspace_id=workspace_id,
     )
     db.delete(membership)
-    db.commit()
+    # Same window as the role change above, reached from the other side: two callers removing the
+    # same membership at the same moment. One of them deletes nothing, and is told so.
+    try:
+        db.commit()
+    except StaleDataError as exc:
+        db.rollback()
+        _refuse_if_the_row_vanished(exc, workspace_id)
 
     logger.log(
         # WARNING when one user removes another, INFO when somebody leaves. An eviction is a
