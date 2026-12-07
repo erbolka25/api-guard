@@ -163,16 +163,19 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T4.5** The limiter's own keyspace is attacker-controlled (a source address, an email in a request body), so an uncapped table makes the control that prevents resource exhaustion the cheapest way to exhaust memory. *(Addressed: the entry count is capped, expired entries are swept and the rest evicted LRU. See R4 for what eviction costs.)* → A7
 
 ### API5:2023 — Broken Function Level Authorization (BFLA)
-- **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. *(Partly addressed in 3a: a `member` is refused `member:add` by the matrix, asserted over HTTP for every role x action pair. The two endpoints named here do not exist yet - 3c - and the runtime role holds no UPDATE or DELETE on `workspace_memberships`, so member removal is not reachable even by a compromised process.)* → A3, A5
-- **T5.2** An `admin` calls owner-only functions: `POST /workspaces/{ws}/transfer-ownership`, `DELETE /workspaces/{ws}`, or promotes someone to `owner`. *(The promotion half is **addressed in Phase 3a**: `ASSIGNABLE_ROLES` is a second table consulted after the permission matrix, so an admin who legitimately passes the `member:add` check is still refused for `admin` and `owner`. The point worth keeping: this attack arrives through an endpoint the admin IS allowed to call, so no check on the endpoint could catch it. Transfer-of-ownership and workspace deletion do not exist yet - 3c.)* → A3
-- **T5.3** An `admin` demotes or removes the `owner`. → A3
+- **T5.1** A `member` calls admin-only functions: `DELETE /workspaces/{ws}/members/{id}`, `GET /workspaces/{ws}/audit-events`. *(**Addressed for the removal endpoint in 3c-1**, which now exists: a `member` is refused `member:remove` by the matrix, asserted over HTTP for every role x action pair, and the refusal leaves the row in place - a 403 and a write are different claims and the test asserts both. The audit-events endpoint is still 3c-2. **What changed against this threat's favour:** the 3a note here said member removal was “not reachable even by a compromised process” because the runtime role held no UPDATE or DELETE on `workspace_memberships`. It holds both now - the endpoint cannot work without them - so that second line of defence is gone and the application's own check is the only one. Named rather than quietly dropped.)* → A3, A5
+- **T5.2** An `admin` calls owner-only functions: `DELETE /workspaces/{ws}`, or promotes someone to `owner`. *(**Addressed in 3c-1**, and it took three tables rather than one. `PERMISSIONS` says an admin may change roles at all; `MANAGEABLE_ROLES` says whose membership they may act on (members only); `ASSIGNABLE_ROLES` says which role they may grant (`member` only). Checks 3 and 4 are both needed and neither implies the other: an admin demoting an admin passes the assignment check and must fail the management check, and an admin promoting a member to admin passes the management check and must fail the assignment check. The point worth keeping: this attack arrives through an endpoint the admin IS allowed to call, so no check on the endpoint could catch it. `workspace:delete` is `owner` alone, and an admin sending the **correct** `confirm_name` is still refused - the confirmation is a deliberation control, not an authorization factor. There is deliberately no transfer-ownership endpoint: the flow is promote-then-step-down, so `owner` is granted in exactly one place.)* → A3
+- **T5.3** An `admin` demotes or removes the `owner`. *(**Addressed in 3c-1.** Refused by `MANAGEABLE_ROLES`, which gives the admin row `{member}` and nothing else - so an admin may not act on an owner **or on a peer admin**. The peer cell is the one a reader should look at twice: without it, one admin could demote every other admin and be the only administrator left, which is the quiet version of this same takeover. The refusal is **403, not 409**, even when the owner they aimed at is the last one, so the status cannot be used to count the workspace's owners.)* → A3
 - **T5.4** A non-platform-admin (including a workspace `owner`) calls `/api/v1/admin/*`. Also: a workspace role check gets reused for `/admin/*` by mistake, so a workspace owner passes as a platform admin. → A3, A6
 - **T5.5** A platform admin reaches tenant notes through ordinary `/api/v1/workspaces/*` routes because the service layer short-circuits on `is_platform_admin`. → A1
 
 ### API6:2023 — Unrestricted Access to Sensitive Business Flows
 - **T6.1** Automated mass signup to create many workspaces/accounts (spam, enumeration staging). *(Bounded in 2c-2: 5 registrations per hour per source address.)* → A6, A7
 - **T6.2** Invite-flow abuse: spamming invites to arbitrary emails. → A6, A7
-- *Lower relevance for a notes app.* There is no purchase or reservation flow to abuse.
+- **T6.3** **Workspace deletion is this product's one irreversible flow.** One request destroys a tenant: the cascade takes every membership and every note with it, there is no undo and no soft delete, and the only survivor is the audit trail. The ways it gets sent without deliberation are the threat - a mis-wired client, a double-clicked button, a retried script, a request forged from another origin, or a stolen token used by somebody who never has to prove they know the password. *(Addressed in 3c-1 with three independent controls, and the independence is the design: `owner`-only authorization, a **step-up freshness gate** so a live stolen token is not enough, and a **typed confirmation** of the workspace's exact name so the request cannot be sent by accident. Each is tested on its own, and a caller who satisfies two of the three is still refused.)* → A3, A6
+- **T6.4** **Mass eviction.** An owner or admin with a live token can remove every member of a workspace, one request each, bounded only by the general write limiter. *(Partly addressed: every removal is audited with the target, the role they held and whether they left voluntarily, and removal destroys no content (R10) so the damage is undone by re-adding. **Not addressed:** nothing rate-limits destructive actions specifically, and a thief with a live token needs no freshness to evict a plain member or demote an admin - that line is drawn at `owner` deliberately, and the cost is stated in §4 of SECURITY_ARCHITECTURE.md and tested as `test_a_stale_caller_may_still_remove_a_plain_member`.)* → A3, A6
+- **T6.5** **Zero-owner workspace.** Not an abuse of a flow so much as a way to brick a tenant: two owners demoting each other at the same instant, each seeing the other and concluding somebody will be left. The result is a workspace nobody can administer and nobody can delete. *(Addressed in 3c-1 by a row lock on the owner memberships, because a Python check cannot see the conflict it exists to prevent - the other transaction's write is invisible until it commits. Demonstrated over 20 consecutive runs, and the blocking path proved separately with a `lock_timeout`.)* → A3, A6
+- *Otherwise lower relevance for a notes app.* There is no purchase or reservation flow to abuse.
 
 ### API7:2023 — Server-Side Request Forgery (SSRF)
 - **Current design: no feature fetches user-supplied URLs**, so there is no SSRF surface in the MVP.
@@ -1031,6 +1034,67 @@ threat this closes; this entry is the standing decision behind it.
 
 **Revisit when** there is a real multi-organisation deployment with a compliance requirement that
 names inspection. Until then the design does not change, and the cost is accepted.
+
+---
+
+### R10 - A removed member's notes are kept, and their private ones become unreachable (ACCEPTED, Phase 3c-1)
+
+**The risk.** `DELETE /api/v1/workspaces/{id}/members/{user_id}` takes away a member's access and
+**destroys none of their content**. Their notes stay in the workspace exactly as they were. For a
+note with `visibility=workspace` that is plainly right - it is the team's working material and the
+author leaving does not make it theirs to take. For a note with `visibility=private` the
+consequence is sharper, and it is the risk being accepted here:
+
+> While the member is out, their private notes are readable by **nobody**. The author has no
+> membership, so every request of theirs is a 404; and no other role may read another member's
+> private note, so the owner and the admins get a 404 too. The rows exist, are counted, and are
+> backed up. No API caller can reach them.
+
+**Why removal does not delete them.** Two reasons, and the second is the one that settles it.
+
+1. *Removal is reversible; content destruction is not.* One request re-adds somebody, and
+   everything they wrote is reachable again because nothing was deleted. A control whose misfire
+   is unrecoverable needs a much better justification than one whose misfire is a re-invitation,
+   and "we evicted the wrong person" is a mistake that really happens.
+2. *Deleting on removal would make eviction a content-destruction tool.* Any admin could destroy a
+   departing colleague's workspace-visible notes - the team's shared material - with a single
+   request that reads as routine administration in every log and every review. An access-control
+   action must not carry a content-deletion side effect, because the two get reviewed by different
+   people for different reasons.
+
+**Why the private notes are not handed to the owner instead.** That was the obvious third option
+and it is refused for the reason recorded in the 2026-12-04 decision above: `visibility=private`
+means private, and a rule that unlocked a note "once its author leaves" would mean every private
+note in the product is one removal away from being readable by whoever can issue the removal. The
+owner holding that power is precisely why they must not also hold that key.
+
+**What this is not.** It is not data loss - nothing is deleted - and it is not a disclosure -
+nobody gains access to anything. It is an *availability* cost, borne by the removed member and by
+anybody who hoped to find their notes, and the honest description is "temporarily unreachable",
+where "temporarily" is however long it takes somebody to re-add them.
+
+**Mitigations in place.**
+
+- The state is fully recoverable by one request, and the recovery is tested
+  (`test_re_adding_the_member_restores_access_to_their_own_notes`).
+- The removal is audited as `member_removed`, carrying the target, `by_self` and the role they
+  held - so "who lost access to this workspace, and when" is answerable after the row is gone.
+- Nothing silently reclassifies anything. A re-added member finds their private notes still
+  private; no code path changes a note's visibility as a side effect of membership.
+- A **workspace** deletion is the opposite case and really does destroy the notes, by cascade.
+  That is not this risk - it is the irreversible flow T6.3 guards with three controls - but the
+  two are worth reading together: leaving a tenant keeps your notes, deleting the tenant does not.
+
+**The cost if this is wrong.** A workspace that evicts somebody and never re-adds them accumulates
+rows no endpoint will ever return. They are invisible to the product and they count against
+storage. There is no sweeper and no retention policy for them - the same gap R6 records for
+`audit_events`, listed again rather than assumed covered, because these rows are *user content*
+and deciding what to do with user content is a different decision from deciding what to do with
+logs.
+
+**Revisit when** either (a) a workspace wants a "departed members" view for an administrator, at
+which point this becomes a product feature rather than a quiet state, or (b) a retention policy
+exists at all, at which point unreachable notes are one of the things it has to name.
 
 ---
 
