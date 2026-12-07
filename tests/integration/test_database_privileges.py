@@ -186,25 +186,42 @@ EXPECTED_COLUMN_GRANTS: dict[tuple[str, str], set[str]] = {
     ("users", "UPDATE"): {"password_hash", "is_active", "updated_at"},
 }
 
-#: Columns of `users` the runtime role may **never** write, with the reason each is withheld.
-#: Parametrised into a behavioural test below - the statement is really run and really refused -
-#: because a catalog assertion and a refused statement are two different claims, and only the
-#: second one is what an attacker meets.
-UNWRITABLE_USER_COLUMNS: dict[str, str] = {
+#: Writes to `users` the runtime role may **never** make: the statement, and the reason the
+#: privilege is withheld. Parametrised into a behavioural test below - each statement is really
+#: run and really refused - because a catalog assertion and a refused statement are two different
+#: claims, and only the second one is what an attacker meets.
+#:
+#: The statements are **literals**, like `ERASE_THE_AUDIT_TRAIL` above, rather than built from a
+#: column name at test time. Partly because Ruff's `S608` is enabled and f-string SQL is banned
+#: in this project whatever its source; mostly because a literal is what a reviewer can read and
+#: compare against the migration's column lists without running anything.
+#:
+#: No `WHERE` clause on any of them, deliberately: each must be refused before it can match a
+#: row, so a refusal cannot be mistaken for "there happened to be nothing to update".
+#: `permission denied` is raised at planning time, and the transaction is rolled back regardless.
+UNWRITABLE_USER_COLUMNS: dict[str, tuple[str, str]] = {
     # The phase's reason for existing (decision D2 / threat T3.4).
     "is_platform_admin": (
+        "UPDATE users SET is_platform_admin = true",
         "decision D2: platform-admin privilege is granted only by a local operator command "
-        "running as the schema owner, never by anything the API's credential can do"
+        "running as the schema owner, never by anything the API's credential can do",
     ),
     # Not asked for by the brief and withheld on the same principle: there is no change-address
     # endpoint, and the address is what login resolves, so an UPDATE privilege on it would be
     # account takeover for anybody holding the application credential.
     "email": (
+        "UPDATE users SET email = 'nobody@example.com'",
         "there is no change-address endpoint, and the address is what login resolves - so this "
-        "privilege would be account takeover for anybody holding the credential"
+        "privilege would be account takeover for anybody holding the credential",
     ),
-    "created_at": "an account's creation time is a recorded fact; nothing rewrites one",
-    "id": "an identity is immutable; nothing in the system re-keys a user row",
+    "created_at": (
+        "UPDATE users SET created_at = now()",
+        "an account's creation time is a recorded fact; nothing rewrites one",
+    ),
+    "id": (
+        "UPDATE users SET id = gen_random_uuid()",
+        "an identity is immutable; nothing in the system re-keys a user row",
+    ),
 }
 
 
@@ -389,12 +406,12 @@ def test_the_runtime_role_holds_exactly_the_expected_column_grants(
 
 
 @pytest.mark.parametrize(
-    ("column", "reason"),
-    sorted(UNWRITABLE_USER_COLUMNS.items()),
+    ("statement", "reason"),
+    [UNWRITABLE_USER_COLUMNS[column] for column in sorted(UNWRITABLE_USER_COLUMNS)],
     ids=sorted(UNWRITABLE_USER_COLUMNS),
 )
 def test_the_runtime_role_cannot_update(
-    db_session: Session, column: str, reason: str
+    db_session: Session, statement: str, reason: str
 ) -> None:
     """**The permanent test for decision D2, and the one an attacker would meet.**
 
@@ -417,22 +434,17 @@ def test_the_runtime_role_cannot_update(
     correct. The same shape as migration 0005's append-only trigger standing behind the absence
     of a DELETE grant on `audit_events`.
 
-    No `WHERE` clause, deliberately. The statement must be refused before it can match a row, so
-    the refusal cannot be mistaken for "there happened to be nothing to update". The transaction
-    is rolled back either way, and `permission denied` is raised at planning time.
+    The message is asserted and not only the exception type, for the reason group 1 states: a
+    statement that failed because of a typo, a missing column or a type mismatch would also
+    "raise something", and a privilege test that passes for the wrong reason reports a control
+    that is not there. Each value in the statement is a literal of the column's own type, so the
+    only thing left to refuse it is the privilege.
     """
     with pytest.raises(DBAPIError) as raised:
-        # The value is a literal of the right type per column, so a failure can only be the
-        # privilege: a type error would be a different message and this assertion would catch it.
-        literal = {
-            "is_platform_admin": "true",
-            "email": "'nobody@example.com'",
-            "created_at": "now()",
-            "id": "gen_random_uuid()",
-        }[column]
-        db_session.execute(text(f"UPDATE users SET {column} = {literal}"))  # noqa: S608
+        db_session.execute(text(statement))
     assert "permission denied for table users" in str(raised.value), (
-        f"UPDATE users SET {column} must be refused by privilege ({reason}): {raised.value}"
+        f"{statement!r} must be refused by privilege ({reason}), not by something else: "
+        f"{raised.value}"
     )
     db_session.rollback()
 
