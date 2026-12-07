@@ -111,13 +111,34 @@ class AuditEventType:
     MEMBER_ROLE_CHANGED = "member_role_changed"
     MEMBER_REMOVED = "member_removed"
     WORKSPACE_DELETED = "workspace_deleted"
+    # Phase 3c-2. Platform administration (decision D2), and the first events in this project
+    # whose actor is **not a user of the API at all**.
+    #
+    # Both are written by `app/scripts/platform_admin.py`, which runs locally with the schema
+    # owner's credential, so `actor_user_id` is NULL - there is no authenticated caller to
+    # attribute them to, and inventing one would be worse than leaving it empty. The person
+    # promoted is in `resource_id` and in the metadata; the person who did the promoting is
+    # whoever had the operator credential, which the database cannot know and this row therefore
+    # does not claim.
+    PLATFORM_ADMIN_GRANTED = "platform_admin_granted"
+    PLATFORM_ADMIN_REVOKED = "platform_admin_revoked"
+    # Phase 3c-2, and the odd one out in this vocabulary: **it records a READ.**
+    #
+    # Every other event here records a change to state. This one is written when a platform
+    # administrator reads the audit trail through `GET /api/v1/admin/audit-events`, and the
+    # reasoning for the exception is in `app/services/audit_service.py` under
+    # `AdminAuditReadMetadata`. In one line: the admin endpoint's whole purpose is to read
+    # everybody's events across every tenant, so the only thing that keeps its reader
+    # accountable is that the reading is itself an event somebody else can read.
+    ADMIN_AUDIT_READ = "admin_audit_read"
 
 
 #: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
 #: this tuple and the constraint lines up - ``0004_audit_events.py`` for the first five,
 #: ``0009_workspaces_and_memberships.py`` for the two workspace events, ``0010_notes.py``
-#: for the two note events, and ``0011_destructive_membership_actions.py`` for the three
-#: destructive ones; each drops and re-adds the constraint with the full list.
+#: for the two note events, ``0011_destructive_membership_actions.py`` for the three
+#: destructive ones, and ``0012_platform_admin_column_grants.py`` for the three platform-admin
+#: ones; each drops and re-adds the constraint with the full list.
 #: The constraint is re-created rather than widened because PostgreSQL has no
 #: ``ALTER ... CHECK``; that is the cost of a CHECK over an ENUM, and it is the cheaper cost.
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
@@ -133,6 +154,9 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.MEMBER_ROLE_CHANGED,
     AuditEventType.MEMBER_REMOVED,
     AuditEventType.WORKSPACE_DELETED,
+    AuditEventType.PLATFORM_ADMIN_GRANTED,
+    AuditEventType.PLATFORM_ADMIN_REVOKED,
+    AuditEventType.ADMIN_AUDIT_READ,
 )
 
 EVENT_TYPE_MAX_LENGTH = 50
@@ -285,6 +309,26 @@ class AuditEvent(Base):
 Index(
     "ix_audit_events_actor_time",
     AuditEvent.actor_user_id,
+    AuditEvent.event_time.desc(),
+    AuditEvent.id.desc(),
+)
+
+# Phase 3c-2, migration 0012. The admin endpoint's index, and it is a *second* index rather than
+# a reuse of the one above for a reason that is about the query and not about tidiness.
+#
+# `ix_audit_events_actor_time` leads with `actor_user_id`, so it can only be seeked into by a
+# query that constrains that column. `GET /api/v1/admin/audit-events` deliberately does not: it
+# is the cross-tenant, cross-actor view, so its `WHERE` names no actor and its ordering is
+# `(event_time DESC, id DESC)` alone. Against the actor-leading index that is a full scan plus a
+# sort, and the cost would grow with the table on the one endpoint whose whole job is to stay
+# readable as the table grows - which is also the endpoint an attacker would most like to be
+# expensive.
+#
+# The cost of a second index is honest and small: one more structure to maintain on every INSERT
+# into an append-only table. It is accepted because the alternative is a keyset page that stops
+# being a keyset page.
+Index(
+    "ix_audit_events_time",
     AuditEvent.event_time.desc(),
     AuditEvent.id.desc(),
 )
