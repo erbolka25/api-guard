@@ -1209,69 +1209,207 @@ scope is what it is rather than what was first written.
       This phase changed the blast radius of an injection with **write** access, not of a
       read-only one.
 
-## Phase 4 — Security controls ⚪
+## Phase 4 — Security controls 🟡
 
 **Deliverable:** Request size limits, security headers, security-relevant HTTP hardening, and
-the two items below, carried forward from the 2c-2 report as the owner's decisions
-(2026-12-01). Rate limiting on the auth routes, the generic error handler, log redaction and
-append-only audit events have **already landed** (2c-2 and 2c-3); what remains here is listed
-explicitly so the phase is not a vague "security controls" bucket.
+the two items carried forward from the 2c-2 report as the owner's decisions (2026-12-01). Rate
+limiting on the auth routes, the generic error handler, log redaction and append-only audit
+events have **already landed** (2c-2 and 2c-3); what remains here is listed explicitly so the
+phase is not a vague "security controls" bucket.
 
 **4c (least-privilege database roles) is no longer here.** The owner moved it to **Phase 2e**,
 before Phase 3, on 2026-12-01 - it is the enforcing half of 2c-3's audit trail, and Phase 3 is
-where that trail starts carrying authorization decisions. 4a and 4b are unchanged.
+where that trail starts carrying authorization decisions.
 
-### 4a — Bounded semaphore around Argon2 hashing (API4, T4.3)
+**Renumbering, 2026-12-08 (owner's call).** 4a and 4b were originally "the Argon2 semaphore" and
+"request body limits" as two sub-phases. They were merged into **one** sub-phase, 4a, together
+with database timeouts and the pagination inventory, and the headers/CORS/TrustedHost work that
+had no number of its own became **4b**. The reason is that the three merged items are one
+subject - *what may one request, and the set of requests in flight at one instant, cost this
+process* - and they share one `Settings` block and one error module, so splitting them would have
+split hunks rather than logical changes. The original 4a and 4b DoD items are all below, none
+dropped; what follows the renumbering is recorded rather than quietly reorganised, because the
+old numbers appear in the 2c-2 and 3b reports and in `docs/THREAT_MODEL.md`.
 
-**The gap this closes.** The rate limiter bounds requests *per key per window*. It does not
-bound **simultaneous** work. Ten permitted logins arriving in the same millisecond from ten
-different source addresses are ten separate per-IP buckets, each perfectly happy, and each one
-allocates `ARGON2_MEMORY_KIB` for real — ~190 MiB at once with the current parameters, and
-~1 GiB at fifty. The limiter cannot see that as one event, because from its point of view it is
-not one event. This is the largest remaining hole in T4.3 and it is **not** a rate-limiting
-problem.
+### 4a — Resource-consumption controls ✅ Done (2026-12-08)
+
+**Deliverable:** `app/core/body_limit.py`, a bounded semaphore in `app/core/security.py`,
+`statement_timeout`/`lock_timeout` on the runtime engine, two 503 handlers in
+`app/core/errors.py`, five new `Settings` values, and a pagination inventory test. Closes the
+T4.2 gap 3b named and the concurrency gap the 2c-2 report named.
+
+**The gaps this closes.** The rate limiter bounds requests **per key per window**. It does not
+bound the cost of *one* request, and it cannot see ten permitted logins arriving in the same
+millisecond from ten different source addresses as one event - which it is, because each one
+really allocates `ARGON2_MEMORY_KIB`: ~190 MiB at ten, ~950 MiB at fifty, and past the machine's
+memory the failure mode is the OOM killer, which takes the whole process. Neither of those is a
+rate-limiting problem and no rate limit solves either.
+
+**DoD — the request-body ceiling (was 4b):**
+- [x] A ceiling enforced **before the body is buffered**, not after: `MAX_REQUEST_BODY_BYTES`
+      (128 KiB default, bounded 1 KiB–10 MiB) in pure ASGI middleware. The body is read **in the
+      middleware** and replayed, so the route function and every dependency - token decode,
+      database session, user lookup, membership check - **never run**. With a wrapped `receive`
+      the refusal lands only after all of that has been paid for; `calls == 0` on a recording
+      endpoint is the assertion
+- [x] `Content-Length` is not trusted on its own. Two checks: the declared size, refused without
+      reading a byte, and the bytes counted as they arrive. Tested on a *generator* body, so
+      httpx really sends `Transfer-Encoding: chunked` and the no-header condition is **produced
+      rather than simulated**, and on a `Content-Length: 10` followed by 2 KB
+- [x] The arithmetic is written down and **re-derived by a test** from `NOTE_CONTENT_MAX_LENGTH`:
+      20 000 content characters × up to 6 bytes when `\uXXXX`-escaped + a 200-character title +
+      the envelope ≈ 121 000 bytes → 128 KiB. Raising the schema bound is now a red test. What it
+      deliberately does not cover: 20 000 *astral* characters escaped as surrogate pairs (12
+      bytes each), which gets a 413
+- [x] The 413 carries the same `{detail, request_id}` shape and `X-Request-ID` as every other
+      error, asserted field by field, and echoes neither the body nor the limit
+- [x] The inclusive boundary tested **at** the limit on both paths, not near it: an off-by-one
+      would 413 the largest legitimate note, the one body the number was sized for
+- [x] **Starlette 1.10's `RequestBodyLimitMiddleware` / FastAPI 0.165's `max_body_size=` were
+      tried first and rejected on measured behaviour**, recorded in the module docstring rather
+      than as a preference: for an oversized `Content-Length`,
+      `RequestBodyLimitResponder.send_with_limit` discards the application's response and
+      substitutes a plain-text 413 with no `request_id` and no `X-Request-ID`. Defensible for a
+      framework; not compatible with "every error has the same shape"
+- [x] A decision, recorded with its reasoning, on whether the per-IP limit moves into middleware
+      so 422s are counted: **no** — accepted risk **R12**, with the three reasons and the revisit
+      condition in `docs/THREAT_MODEL.md`. The short version: the body is now size-bounded so the
+      unmetered path costs one bounded parse, moving the check would cost the visible call-site
+      ordering that protects the *expensive* path, and counting malformed bodies against the
+      shared per-IP login bucket would let junk requests lock an office out of signing in
+- [x] Noted in the README that production should enforce the same bound at the reverse proxy
+
+**DoD — the concurrent-hashing cap (was 4a):**
+- [x] A cap on **concurrent in-flight password hashes**, applied in one place - the module the
+      hasher lives in - configurable with a validated bound
+      (`MAX_CONCURRENT_PASSWORD_HASHES`, 1–256)
+- [x] Requests beyond the cap **wait**, up to `PASSWORD_HASH_WAIT_TIMEOUT_MS` (250 ms ≈ 10
+      verify-times), and are then refused. **Never an unbounded queue:** two bounds, the timeout
+      and the ASGI threadpool, since a request can only be waiting if it already occupies one of
+      its threads
+- [x] The refusal status decided deliberately: **503, not 429**. 429 says the *caller* sent too
+      many, which is false here and tells an honest client to back off while somebody else
+      saturates the hasher; 503 says the *server* has no capacity, which is exactly true. They
+      are also the two signals an operator must tell apart in an incident - "this caller is
+      throttled" versus "the server is busy" - and one status for both would blur them. The
+      residual (a 503 *is* distinguishable from a 429) is accepted risk **R13**
+- [x] **The interaction with the login timing equaliser analysed before it was built, and the
+      analysis changed the design.** A naive cap on the real verify only would mean that under
+      saturation an unknown address answers fast with a 401 while a real one waits and 503s - the
+      account-existence oracle rebuilt out of the mitigation for an account-existence oracle, and
+      sharper than the original, because the signal is hundreds of milliseconds and the attacker
+      can create the condition themselves. So the slot is taken **inside `hash_password` and
+      `verify_password`**: the dummy verify is capped by construction, not by a caller
+      remembering, and a route added in Phase 7 inherits the cap without knowing it exists
+- [x] The cap derived from `ARGON2_MEMORY_KIB` and an explicit budget, arithmetic written down:
+      8 × 19 456 KiB = **152 MiB** worst case. A test asserts the **product**, because the cap
+      alone bounds nothing — raising the memory cost without lowering the cap is how a "stronger"
+      parameter becomes a self-inflicted denial of service
+- [x] The cap proved under real threads, synchronised on a `Barrier`/`Event` with **no sleeps**:
+      `peak_in_flight == N`, the N+1th refused, a waiter *served* rather than refused, a slot
+      released even when the hasher raises, and a reconfiguration that does not strand an
+      in-flight hash
+- [x] A queued request is indistinguishable from a non-queued one *by its response*: both the
+      unknown-email and the known-email path take the slot, and
+      `test_the_unknown_email_path_is_capped_too` spies the dummy verify, so it fails if that
+      placement is ever lost
+- [x] The rate-limit check still runs **before** the semaphore, asserted on the **spy** rather
+      than on the status code: a 429 could be produced by a route that acquired a slot, hashed,
+      and then noticed the limit
+
+**DoD — database timeouts:**
+- [x] `statement_timeout` (5 s) and `lock_timeout` (2 s) on the runtime role's connections, with
+      the mechanism chosen explicitly: **connect options on the engine**, not `ALTER ROLE`. The
+      reasoning is D10's about table grants - a setting living only inside the database is
+      invisible in review and absent from a fresh volume - and the cost is named rather than
+      hidden: a connection made as `apiguard_app` by anything that is not this engine has no
+      timeout. Recorded as hardening **H4**, not scheduled
+- [x] `lock_timeout` configured **below** `statement_timeout`, which is the control and not a
+      coincidence: reversed, a request blocked on 3c-1's `SELECT ... FOR UPDATE` would hit the
+      statement limit first and be logged as a slow query. Asserted by contending a
+      really-committed row and requiring **55P03 and not 57014**
+- [x] The values read back **from PostgreSQL** (`SHOW statement_timeout`), for the tiny test
+      values *and* the shipped 5 s / 2 s. A test reading `connect_args` would prove we built a
+      string, not that libpq sent it or the backend accepted it
+- [x] A timed-out statement or lock wait → a clean **503**, never a raw 500 and never a leaked
+      SQL message. Matched on **SQLSTATE** rather than on a psycopg class, because the code is
+      part of the PostgreSQL protocol while the class belongs to a pin we will one day bump. The
+      body is asserted to contain none of `select`, `users`, `statement`, `timeout`, `psycopg`,
+      `sqlstate`, `57014`
+- [x] Any **other** `DBAPIError` is still a 500 with its traceback logged. A handler generous
+      enough to 503 everything would hide a missing migration, a real bug and an outage behind a
+      status that invites the client to retry forever
+
+**DoD — the pagination inventory:**
+- [x] Every list endpoint's `limit` has a declared maximum ≤ 50, enumerated from `app.openapi()`
+      with **two nets** (returns a collection, or declares a `limit`), so a new endpoint has to
+      evade both to go uncapped. Each cap asserted against its own service's `MAX_LIMIT` rather
+      than a literal 50, and the set of endpoints asserted as an **equality** so a route
+      disappearing is also a failure
+
+**DoD — non-vacuity, as tests rather than as a probe somebody ran once:**
+- [x] Remove the middleware → the 413 tests fail (`test_the_control_is_not_vacuous` sends the
+      same two bodies to an app with no middleware and asserts they are **served**)
+- [x] A cap larger than the load refuses nothing (`test_the_cap_is_not_vacuous`,
+      `test_the_503_is_not_vacuous`), so the refusals are caused by the cap being reached and not
+      by concurrency as such
+- [x] A connection without the connect options reports `0` for both settings - which in
+      PostgreSQL means **no limit** - so no test here is passing because of a cluster-wide setting
+- [x] With `lock_timeout` absent the waiter is cancelled as a slow **statement** (57014) instead,
+      with `statement_timeout` as the test-level guard that stops the probe hanging CI
+- [x] The inventory's checker, pointed at three deliberately broken endpoints (no maximum, a
+      maximum above the ceiling, no `limit` at all), reports all three
+- [x] `ruff check .` clean, `alembic check` clean (no migration in this phase), the full suite
+      green. Real output in the Phase 4a report and in `docs/DEVELOPMENT_LOG.md`
+
+**Accepted and recorded, not closed:**
+- [ ] **R12** — a malformed body is still not counted by the limiter. Decided keep, with the
+      reasoning and the revisit condition written down
+- [ ] **R13** — the hashing cap is global, so sustained saturation can 503 an honest login. The
+      trade is deliberate: unbounded *memory* becomes bounded *availability*, which is the better
+      failure mode, and it is not a closed gap
+- [ ] **H4** — the database timeouts cover one engine, not the role
+- [ ] **A reverse-proxy body limit is a deployment requirement**, stated in the README. Nothing
+      in this repository can enforce it
+- [x] **No per-route streaming exemption** - the report's open question, answered by the owner on
+      2026-12-08 as decision **D16**: no endpoint streams a body, and an exemption mechanism with
+      no user is attack surface. Recorded in the README's limitations and in
+      `docs/THREAT_MODEL.md` T4.2; revisit only with a real streaming endpoint
+
+### 4b — Security headers, CORS, TrustedHost, and the deactivation script ⚪
+
+**Deliverable:** security response headers, the CORS configuration reviewed rather than assumed,
+`TrustedHostMiddleware`, and `app/scripts/deactivate_user.py`.
 
 **DoD:**
-- A cap on **concurrent in-flight password verifications**, applied in one place (the same place
-  the hasher lives), configurable with a validated bound
-- Requests beyond the cap **wait**, up to a ceiling, and then are refused — the refusal status
-  is a decision to make deliberately: 503 says "come back", 429 reuses the limiter's shape, and
-  the wrong choice tells an attacker how to distinguish "throttled" from "busy"
-- The interaction with the **login timing equaliser** is analysed before it is built. Queueing
-  changes response time, and the unknown-email path and the real path must still be
-  indistinguishable *while queued* — a naive semaphore acquired only on the real path would
-  reintroduce the timing oracle D4 exists to close
-- The cap is derived from `ARGON2_MEMORY_KIB` and an explicit memory budget, not picked by
-  feel, and the arithmetic is written down
-- A test proves the cap holds under real threads, and a test proves a queued request still
-  cannot be distinguished from a non-queued one by its response
-
-### 4b — Request body size limits and the unlimited 422 path (API4, T4.2)
-
-**The gap this closes.** Two related holes. First, there is no global request-body ceiling: the
-per-field `max_length` bounds in the schemas protect the fields that exist, and a 50 MB body
-aimed at a route that parses JSON is read before any of them apply. Second — recorded in the
-2c-2 report — **a malformed body is rejected by validation before the handler runs, so it never
-reaches the rate limiter.** Those requests hash nothing and write nothing, so the resource
-argument is weak, but it is an unmetered path that an attacker can generate at will.
-
-**DoD:**
-- A body-size ceiling enforced **before** the body is buffered, not after (a limit checked after
-  reading 50 MB has already paid for it), with a test sending an oversized body
-- A decision, recorded with its reasoning, on whether the per-IP limit moves into middleware so
-  that 422s are counted. The trade-off is explicit: middleware counts every request, and it
-  costs the *visible call-site ordering* that was the whole reason 2c-2 put the check at the top
-  of each handler rather than in a dependency
-- `Content-Length` is not trusted on its own (it can lie, and a chunked request has none)
-- The 413/422 body carries the same minimal error shape as everything else
+- [ ] Security headers on every response, each one justified for an **API** rather than copied
+      from a web-app checklist: a `Content-Security-Policy` matters for `/docs` and almost
+      nowhere else, and `X-Frame-Options` on a JSON endpoint is cargo cult
+- [ ] `TrustedHostMiddleware` with an explicit allow-list, and the Host-header question answered:
+      this API generates no absolute URLs, so the attack is not password-reset poisoning - name
+      what it actually is here before adding the middleware
+- [ ] CORS reviewed: `allow_credentials` is **not** set today and must not become set without a
+      decision, because tokens travel in a body and a header rather than in a cookie
+- [ ] **`python -m app.scripts.deactivate_user activate|deactivate --email <address>`**
+      (decision **D13**), the same shape as `platform_admin.py`: the schema owner's credential, a
+      retyped confirmation, an audit event with a `NULL` actor
+- [ ] **The runtime role's column-level `UPDATE (is_active)` grant on `users` goes away** in the
+      same migration, so deactivation stops being something the application's own credential can
+      do. The six test arrangements that flip `is_active` through the application's connection
+      move to the owner's engine at the same time (the escalate-the-setup rule in
+      `tests/integration/conftest.py`)
+- [ ] Each control has at least one test that fails if the control is removed
+- [ ] Forced 500 shows no traceback in the response body
+- [ ] Login test logs contain no password or token substrings
 
 ### Carried over from the original Phase 4 scope
 
 **DoD:**
-- Request size limits and security headers (the remaining items from the original deliverable)
-- Each control has at least one test that fails if the control is removed
-- Forced 500 shows no traceback in the response body
-- Login test logs contain no password or token substrings
+- [x] Request size limits ✅ 4a
+- [ ] Security headers → 4b
+- [ ] Each control has at least one test that fails if the control is removed (4a ✅; 4b open)
+- [ ] Forced 500 shows no traceback in the response body → 4b
+- [ ] Login test logs contain no password or token substrings → 4b
 
 ## Phase 5 — Security test suite ⚪
 
@@ -1321,3 +1459,32 @@ argument is weak, but it is an unmetered path that an attacker can generate at w
 - A new developer can clone the repo, run the lab, and run all tests by following the README alone
 - Each security decision is explained with the threat it addresses and its trade-off
 - Known limitations and residual risks are stated plainly
+
+## Phase 9 — Extensions, not scheduled ⚪
+
+Features the owner has looked at, wanted, and deliberately put **after** the MVP. They are listed
+as a phase rather than in the hardening section of `docs/THREAT_MODEL.md` because each is a new
+*surface* with its own authorization decisions — not a change to an existing control.
+
+### A tenant audit-events endpoint (decision D14, 2026-12-08)
+
+Today a workspace owner cannot read their own tenant's audit trail; only a platform administrator
+can, through the cross-tenant `/api/v1/admin/audit-events`. That is a real gap in the product: the
+person accountable for a workspace cannot see who was added to it, by whom, or when.
+
+**Why it is not "the admin page with a `workspace_id` predicate added."** It needs its own
+decision about which event types and which metadata fields a *workspace* role may see, and the
+decision is not obvious in either direction. A `login_failed` row names an account and says why
+the login failed — "wrong password" is a fact about a colleague's behaviour, not about the
+workspace. A `member_added` row names an email address that may belong to somebody who never
+joined. `admin_audit_read` rows record a platform administrator's activity and have no business in
+a tenant's view at all. Bolting a predicate onto the cross-tenant page is how that decision gets
+made by accident, by whoever is in a hurry.
+
+**It also needs a second permission matrix row** (`audit:read`, workspace-scoped) and a second
+answer to the question 3c-2 answered for the platform admin: is the read itself audited? For a
+cross-tenant read the answer was yes, because it discloses other people's data to somebody with no
+relationship to it. Within a tenant the argument is weaker and the volume is higher (R6).
+
+**Revisit** when the product has a user who has asked for it, which is the condition under which
+the event-type question has a real answer rather than a guessed one.

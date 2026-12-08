@@ -17,12 +17,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
+from app.core.body_limit import RequestBodySizeLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
 from app.core.rate_limit import InMemoryRateLimiter
-from app.core.security import configure_password_hashing
+from app.core.security import configure_hashing_concurrency, configure_password_hashing
 from app.db.privileges import verify_connection_privileges
 from app.db.session import build_engine, build_session_factory
 
@@ -36,6 +37,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # time this runs the parameters are known-valid. Hashing cost is process-wide (see the
     # note in app/core/security.py), so it is installed once here rather than per request.
     configure_password_hashing(settings.argon2_params)
+    # The capacity ceiling on that hashing (phase 4a / API4). Process-wide for the same reason
+    # the parameters are: the thing being bounded is this machine's memory and its cores, which
+    # belong to the process and not to a request or a tenant. The arithmetic behind the default
+    # - 8 x 19 456 KiB = 152 MiB resident, worst case - is in `Settings`, next to the number.
+    configure_hashing_concurrency(
+        settings.max_concurrent_password_hashes,
+        settings.password_hash_wait_timeout_ms / 1000,
+    )
 
     engine = build_engine(settings)  # lazy: no connection is opened yet
 
@@ -81,6 +90,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = build_session_factory(engine)
 
     # Middleware added LAST runs FIRST (outermost). Request id must wrap everything.
+    #
+    # The resulting order, outermost first, and each position is a decision:
+    #
+    #   RequestIdMiddleware     -> every response, 413 included, carries X-Request-ID
+    #   CORSMiddleware          -> a browser can read the 413 instead of seeing an opaque
+    #                              network error with no status
+    #   RequestBodySizeLimit    -> refuses before the router, so the body is never buffered and
+    #                              the route function is never entered
+    #
+    # The body limit is added FIRST and is therefore INNERMOST of the three, which is the only
+    # position that gets all of the above. Outside the request-id middleware it would answer
+    # without the header this API promises on every error; outside CORS it would be unreadable
+    # to the browser clients `CORS_ORIGINS` exists for.
+    app.add_middleware(
+        RequestBodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes
+    )
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,

@@ -4,7 +4,337 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-07 (latest) — Phase 3c-2: the platform administrator, and D2 moved from a schema to the database
+## 2026-12-08 (latest) — Phase 4a closed out: the full suite run to completion, CI on PR #5, and two owner decisions
+
+The previous session hit a usage limit with the verification unfinished. This entry is that
+verification and nothing else: no application or test code changed, and `git diff -- app tests`
+was empty before any of it (the 4a non-vacuity probes were all reverted).
+
+### The full suite, run to completion
+
+The earlier session's **1012 passed** run is superseded and does not count as evidence for 4a:
+it was taken before the last two commits (`1e7042f` and `ee84dac`) were on the branch, so it did
+not include the three over-HTTP ceiling tests. The real number for `ee84dac`:
+
+```
+.venv\Scripts\python.exe -m pytest -q
+1032 passed in 672.33s (0:11:12)
+[exited with code 0]
+```
+
+No failures, no skips, no errors, no `xfail`. Eleven minutes is the expected cost of decision
+**D3** — the Argon2 floor applies in the test suite too, so every login test pays a real ~24 ms
+verify, and 4a's concurrency tests add deliberate waiting on top.
+
+Both databases were confirmed at `0012 (head)` first, as `apiguard_owner`, because a suite that
+runs against a stale schema fails in ways that look like code faults.
+
+**One environment note, recorded because it cost time and will again:** Docker Desktop was not
+running, and `docker compose up -d` failed with
+`failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine`. The install
+here is **per-user**, at `%LOCALAPPDATA%\Programs\DockerDesktop\Docker Desktop.exe`, not under
+`C:\Program Files\Docker` — so the obvious path check reports "not installed" when it is. Start
+it and wait for `docker info` to answer and for the container's health to read `healthy` before
+running anything; the suite's failures otherwise are connection errors wearing a test's name.
+
+### CI on PR #5 — all three jobs, on the commit that is actually HEAD
+
+```
+gh pr checks 5
+audit (pip-audit, both locks)      pass   31s
+secrets (gitleaks, full history)   pass    7s
+test (py3.13 + postgres 18)        pass   3m24s
+
+run 47982377827: conclusion success, event pull_request,
+headSha ee84daccd5390b91f5aae08b11f58a1868598eb0  == local HEAD
+```
+
+The SHA is checked rather than assumed, because "the checks are green" is a claim about a
+*commit* and a green run on an earlier push says nothing about the one that would be merged.
+`mergeStateStatus: CLEAN`, `mergeable: MERGEABLE`. **Nothing failed, so nothing was fixed** —
+this session pushed no code.
+
+### Two decisions from the owner, answering the 4a report's open questions
+
+**One commit for three controls: accepted this time, not again** — now a rule in `CLAUDE.md`'s
+workflow section. 4a shipped the body ceiling, the hashing cap and the database timeouts in a
+single `feat(api4)` commit (`61fbf79`), on the argument recorded in `docs/ROADMAP.md` that the
+three are one subject and splitting them would split hunks rather than logical changes. The
+owner's ruling: that argument is good enough for merging them into one *sub-phase* and not for
+merging them into one *commit*. A commit holding three controls cannot be reverted, reviewed or
+bisected down to one of them, which is most of what a small commit buys; and sharing a `Settings`
+block is a fact about one module, not about the change. Going forward the settings a control needs
+land **with the first control that needs them**, and the next control adds only its own. The
+phase merge stands; only the single commit was the error.
+
+**No per-route streaming exemption — decision D16.** The report asked whether the body-limit
+middleware should grow a per-route opt-out for a future upload endpoint. No. No endpoint streams a
+body today, and **an exemption mechanism with no user is attack surface**: it would be a
+documented, tested way to switch the ceiling off, reachable by any future change that finds the
+limit inconvenient, and it would need tests for a path nothing exercises. The cost is accepted and
+named instead — a streaming endpoint cannot be added without editing this middleware on purpose,
+which is the right amount of friction. Revisit only when such an endpoint actually exists, and
+write the exemption then, for that endpoint, with its own ceiling. Recorded in `CLAUDE.md` (D16),
+the README's limitations, `docs/THREAT_MODEL.md` T4.2 and the 4a DoD.
+
+### What was not run
+
+No `pip-audit` by hand: no dependency, pin or lock changed this session, and CI's `audit` job
+passed on this commit. No migration and no `alembic check` beyond the `current` readback, because
+no model changed. PR #5 is **not merged** — that is the owner's action, and branch protection
+(D8) binds the owner too.
+
+### Next
+
+**Phase 4b**, unchanged: security headers, the CORS and `TrustedHost` review, and
+`app/scripts/deactivate_user.py` with the runtime role's `UPDATE (is_active)` grant removed in the
+same migration (decision **D13**). Not started.
+
+---
+
+## 2026-12-08 — Phase 4a: resource consumption, and the mitigation that nearly rebuilt the oracle it mitigates
+
+Branch `phase-4a`, off `main` with PRs #3 and #4 merged (checked first; the task said stop if
+either was not, and both were). Five commits. **59 new tests**, no migration.
+
+**What landed:** `app/core/body_limit.py`, a bounded semaphore in `app/core/security.py`,
+`statement_timeout`/`lock_timeout` on the runtime engine, two 503 handlers in
+`app/core/errors.py`, five new `Settings` values, a `concurrent_api` fixture, and seven test
+modules.
+
+### The one finding that changed the design
+
+The task asked for the cap to include the dummy verify on the unknown-email path, and gave the
+reason. Working through it before writing the code showed the reason is sharper than "response
+time becomes an oracle again" — it is that **the naive cap is a worse oracle than the one the
+dummy verify exists to close.**
+
+`authenticate_user` has two paths. A known address verifies against the stored hash; an unknown
+one verifies against `dummy_password_hash()`, paying the same ~24 ms so timing does not reveal
+whether the account exists (D4). Put the cap around the *real* verify — the obvious place, since
+that is "the expensive one that matters" — and under saturation:
+
+```
+unknown address -> no slot needed   -> fast 401
+known address   -> waits for a slot -> 250 ms later, or 503
+```
+
+Three things make that worse than the original leak. The signal is hundreds of **milliseconds**
+instead of microseconds, so it needs no statistics. The attacker can **create** the condition
+themselves by sending concurrent requests. And they do not have to measure at all: under load,
+*fast 401* means no account and *503* means there is one.
+
+So the slot is taken inside `hash_password` and `verify_password`, not at the call sites. The
+dummy verify is then capped **by construction** rather than by a caller remembering, and a route
+added in Phase 7 that hashes a password inherits the cap without knowing it exists. "There is no
+code path on which the cap can be bypassed" is a different and stronger claim than "every current
+caller acquires it", and the second is what a call-site cap buys.
+
+`test_the_unknown_email_path_is_capped_too` is the test that fails if that placement is ever
+lost, and the probe below confirms it does.
+
+### Starlette already had a body limiter. It was tried, measured, and rejected
+
+Writing a body-size middleware when the pinned framework ships one is usually the wrong
+instinct, so the framework's was tried first. Starlette 1.10 has
+`starlette.middleware.body_limit.RequestBodyLimitMiddleware`; FastAPI 0.165 exposes it as
+`FastAPI(max_body_size=...)` with per-route overrides, and it does both halves — the
+`Content-Length` check and the streamed count. Measured against this project's error-shape rule:
+
+```
+FastAPI(max_body_size=2048), oversized Content-Length:
+  413, Content-Type: text/plain, body `Content Too Large`, NO X-Request-ID
+same app, same limit, oversized chunked body (no Content-Length):
+  413, body {"detail": "Content Too Large", "request_id": "..."}
+```
+
+The two differ because `RequestBodyLimitResponder.send_with_limit` **discards the application's
+response** and substitutes a `PlainTextResponse` whenever the declared length exceeded the limit.
+That is a defensible framework choice — the connection cannot be reused, so there is little point
+finishing a polite response — and it is not one this API can take: the *most common* oversized
+request would get a plain-text body with no `request_id` and no `X-Request-ID`, so the field a
+user can quote and the field that ties a response to a log line would both be missing from an
+error. "Every error has the same shape" either holds everywhere or is not a property.
+
+Setting both was considered and is worse than either: Starlette's responder would override our
+JSON 413 with its plain-text one for exactly the declared-length case, so the project would have
+two limits and the weaker response.
+
+**The second reason is the one that turned out to matter more.** Both the framework's middleware
+and the obvious hand-written version wrap `receive` and abort mid-read. By the time a route calls
+`await request.body()`, FastAPI has already resolved every dependency — for `POST /notes` that is
+an access-token decode, a database session, a user lookup and a membership check. The refusal
+arrives *after* all of it has been paid for. So this middleware reads the body itself, up to the
+limit, and replays it, which means the route function is **never called**:
+`assert recorder.calls == 0`. That is the difference between bounding consumption and reporting
+on it.
+
+The cost, named rather than discovered later: no endpoint can stream a request body. Nothing here
+does — every route parses JSON, which buffers the whole body anyway — and the buffer is bounded by
+the limit, which is the point of having one.
+
+### The arithmetic, written down because a number without one drifts
+
+```
+content   NOTE_CONTENT_MAX_LENGTH is 20 000 CHARACTERS (the schema and the
+          char_length CHECK both count characters, not bytes):
+            ASCII                        20 000 x 1  =  20 000 bytes
+            worst-case raw UTF-8         20 000 x 4  =  80 000 bytes
+            every character \uXXXX-escaped by the client (JSON permits it)
+                                         20 000 x 6  = 120 000 bytes
+title     200 characters x 4                          =     800 bytes
+envelope  keys, braces, quotes, visibility, a UUID    <     200 bytes
+                                                        -------------
+needed                                                    121 000 bytes
+
+MAX_REQUEST_BODY_BYTES = 131 072 (128 KiB)
+```
+
+Not covered, deliberately: 20 000 *astral* characters escaped as surrogate pairs
+(`😀`, 12 bytes each, 240 000 bytes). That body gets a 413. No real client JSON-escapes
+its entire payload, and sizing for the pathological case would double the ceiling for every
+endpoint to accommodate nobody.
+
+`tests/unit/test_resource_limits_config.py` re-derives this from `NOTE_CONTENT_MAX_LENGTH` rather
+than from a copied number, so raising the schema bound is a red test. It also asserts the ceiling
+stays **under 1 MiB**, which is the pair to it: a limit eight times larger than the largest
+legitimate request is a limit nobody can defend, and a number nobody can defend drifts.
+
+The hash cap is asserted as a **product** for the same reason:
+
+```
+MAX_CONCURRENT_PASSWORD_HASHES x ARGON2_MEMORY_KIB
+                           8   x 19 456 KiB = 155 648 KiB = 152 MiB resident, worst case
+```
+
+The cap alone bounds nothing. Raising the Argon2 memory cost without lowering the cap is exactly
+how a parameter that is "stronger" on paper becomes a self-inflicted denial of service — a warning
+that has been in the Argon2 block since Phase 2a with nothing enforcing it. Now something does.
+
+### Connect options or `ALTER ROLE`: D10's argument, one layer down
+
+`ALTER ROLE apiguard_app SET statement_timeout` has a real advantage: it covers **every**
+connection by that role, including a `psql` session somebody opens during an incident. The connect
+options cover one engine.
+
+It lost on D10's reasoning about table grants: **a setting that lives only inside the database is
+invisible in a code review and absent from a fresh volume.** It would have to be applied by
+`02-create-roles.sh` or a migration, so a developer who rebuilds their volume runs different
+timeouts from production until a script is re-run — and nobody finds out until something hangs.
+The connect options are versioned with the code, appear in the diff, are configurable through
+`Settings`, and are asserted by a test that reads the values back **from PostgreSQL** rather than
+from our own `connect_args`:
+
+```
+-c statement_timeout=5000 -c lock_timeout=2000
+```
+
+The cost is recorded as hardening **H4** rather than hidden: a connection made as `apiguard_app`
+by anything that is not this engine has PostgreSQL's default of `0`, which means *no limit*. Today
+nothing else holds that credential (alembic connects as the owner, D7), so the uncovered set is
+empty; the day a worker is added, `ALTER ROLE` becomes the right *additional* layer.
+
+**`lock_timeout` is deliberately below `statement_timeout`, and that ordering is the control.**
+3c-1's `SELECT ... FOR UPDATE` makes the second of two racing requests *wait*, which is the
+mechanism and is correct — but with the values reversed a blocked waiter would hit the statement
+limit first and be logged as a **slow query**. "A query is too slow" and "a lock is held too long"
+have different causes, different fixes and different people to call, and they would become
+indistinguishable in the log precisely when the difference matters. The test asserts **55P03 and
+not 57014**.
+
+### Two things that cost real time
+
+**`create_app()` rebuilds the hasher over any earlier monkeypatch.** The integration tests
+substitute a blocking fake hasher; installed from a fixture — i.e. before the test body builds the
+app — `configure_password_hashing` inside `create_app` throws it away. The symptom is every
+request completing normally while the test waits for arrivals that never come, which describes a
+dozen different bugs. Fixed by making installation an explicit `blocking_hasher.install(monkeypatch)`
+call *after* the build, and by having `wait_for` check `security._hasher is self` and name that
+specific cause when it is not. The ordering is now visible in the test rather than hidden in a
+fixture.
+
+**The shared `db_session` cannot serve a concurrency test.** Two simultaneous requests through one
+`Session` fail with *"This session is provisioning a new connection; concurrent operations are not
+permitted"* — SQLAlchemy correctly refusing, not a bug in the application. The first attempt
+assumed an unknown-email login never touches the database; it does, because the
+`SELECT ... FROM users` that *establishes* the address is unknown runs before the dummy verify.
+Hence the `concurrent_api` fixture: each request gets its own connection, transaction and session,
+each rolled back when the request ends. The isolation property is unchanged; what changed is that
+it is per request rather than per test. `test_last_owner_concurrency.py` is deliberately **not**
+moved onto it — a race between two transactions is invisible unless both really commit, so it has
+to, whereas here the contention is between two in-process semaphore waiters and the database is
+incidental.
+
+### 422s and the rate limiter: decided keep (R12)
+
+The 2c-2 report left this open as gap 5 and the task asked for a keep-or-change decision now that
+the body ceiling exists. **Keep**, for three reasons; the third settles it.
+
+The cost per request is now a known, small constant — that is what changed. Before the ceiling,
+"an unmetered path" meant an unmetered path of *unbounded size*. Now it is one bounded JSON parse:
+no hash, no query, no write, no audit row.
+
+Moving the check into middleware would trade a proven control for an unproven one. It is the
+arrangement 2c-2 rejected on the record: a dependency or a middleware makes the ordering invisible
+at the call site and verifiable only by somebody who already knows FastAPI's internals. That
+ordering being readable is what protects the *expensive* path.
+
+And it would invert the control. A malformed body counted against the login bucket lets a caller
+spend an allowance **without attempting a login** — and the per-IP bucket is shared by everyone
+behind one NAT address, so an attacker sending junk could stop an office from signing in. A denial
+of service built out of the rate limiter, delivered by requests that are not even well-formed.
+
+What belongs there instead is an **edge** control, and it is named in the README as a deployment
+requirement rather than left as a silence: a reverse proxy refuses before a Python process is
+involved at all, which is the only place metering malformed traffic is genuinely cheap.
+
+### Non-vacuity, run by hand and also encoded as tests
+
+Each probe was applied to the real code, the suite run, and the probe reverted
+(`git diff -- app tests` empty afterwards).
+
+```
+PROBE 1  body-limit middleware removed from create_app()
+         -> 2 failed: test_a_fifty_megabyte_note_body_is_refused,
+                      test_an_oversized_body_is_refused_before_authentication
+         (the 11 unit tests still pass: they install the middleware themselves, which is the
+          point of a unit test - their own non-vacuity is test_the_control_is_not_vacuous,
+          which sends the same bodies to an app with no middleware and requires them SERVED)
+
+PROBE 2  verify_password skips the slot when the hash is the dummy one
+         (i.e. a cap applied only to the "real" verify)
+         -> 3 failed, including test_the_unknown_email_path_is_capped_too
+
+PROBE 3  lock_timeout removed from the connect options
+         -> 3 failed; the lock test reports 57014 instead of 55P03 - cancelled as a slow
+            STATEMENT rather than as a lock wait, which is the exact misdiagnosis the ordering
+            exists to prevent. It did not hang: statement_timeout is the test-level guard.
+
+PROBE 4  GET /notes loses the maximum on its `limit`
+         -> test_every_list_endpoint_caps_its_page_size:
+            'GET /api/v1/notes: `limit` has no declared maximum'
+            and test_every_cap_is_the_one_the_service_configured: {'/api/v1/notes': None} != 50
+```
+
+Every one of those is also a test that runs on every CI run, which is the mechanism complaint
+Phase 5 makes about this project's earlier non-vacuity checks: they were the right check performed
+by the wrong mechanism, once, on an afternoon.
+
+### What was not done
+
+No migration (nothing schema-shaped changed), and `alembic check` confirms it on both databases.
+No dependency added or changed, so `pip-audit` was not re-run by hand — CI runs it on every push,
+every PR and weekly.
+
+### Next
+
+**Phase 4b** — security headers, the CORS and `TrustedHost` review, and
+`app/scripts/deactivate_user.py` with the `UPDATE (is_active)` grant removed in the same migration
+(decision D13). Not started.
+
+---
+
+## 2026-12-07 — Phase 3c-2: the platform administrator, and D2 moved from a schema to the database
 
 Branch `phase-3c-2`, branched off `phase-3c-1` rather than `main` — see the note at the end about
 PR #3. Seven commits. **Phase 3 closes with this.**

@@ -1,8 +1,12 @@
 # Threat Model — API Guard Notes API
 
-- **Version:** 0.3 (Phase 2a: added accepted risk R1, registration enumeration)
-- **Date:** 2026-11-30
-- **Status:** Draft. Revisit at the end of Phases 2, 3, 4 and 7.
+- **Version:** 0.4 (Phase 4a: T4.2 closed, T4.3's concurrency half closed, accepted risks R12 and R13, hardening H4)
+- **Date:** 2026-12-08 (first written 2026-11-30)
+- **Status:** Draft. Revisit at the end of Phases 4 and 7.
+- **Note on the version line:** it stood at "0.3 (Phase 2a)" until 2026-12-08 while phases 2b-3c-2
+  were adding sections to this document, so it understated the file's age by six phases. Recorded
+  rather than quietly corrected (decision D12): the *content* added in those phases was dated in
+  place and is accurate; it was this header that was not maintained.
 
 This document describes what we protect, who we protect it from, where the trust boundaries are, and which threats the MVP will address. It is a planning document. It does not show that any control works; the security test suite (Phase 5) has to show that.
 
@@ -179,8 +183,17 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - **T4.1** `GET /notes?limit=1000000` → huge query and response. → A7
   *(**Addressed in Phase 3b**: `limit` is `Query(ge=1, le=50)`, so anything outside that is a 422 from the framework before a query runs, and pagination is keyset rather than `OFFSET` - so page *k* costs what page 1 costs instead of making the database produce and discard *k* x 20 rows. The cursor is capped at 256 characters.)*
 - **T4.2** A note body of 50 MB → memory pressure. → A7
-  *(**Partly addressed in Phase 3b, and the remaining hole is named.** `title` is bounded at 200 characters and `content` at 20 000, in the schema (a 422 before anything is stored), in the column type, and in a `CHECK` constraint using `char_length` - not `octet_length`, because the schema counts characters and a byte-based database check would refuse content the schema accepted the moment somebody writes in Cyrillic. Writes are additionally bounded per caller at 120/hour, which caps one account at roughly 2.4 MB/hour. **What is NOT addressed: there is still no global request-body ceiling.** A 50 MB body aimed at this endpoint is read and parsed before any field bound applies, and is rejected afterwards. That is Phase 4b, and it is the honest limit of this phase's answer to T4.2.)*
-- **T4.3** Unthrottled signup/login/refresh → resource use plus enabling T2.5. Each login costs a real Argon2id verify (~24 ms, a 19 MiB allocation) and pays it even for addresses that do not exist, because of the timing equaliser; each refresh is a database write on an unauthenticated endpoint. *(Addressed in 2c-2, and the ordering is the control: the limit is checked BEFORE the hash, or a refused request would still have paid for it.)* → A7
+  *(**Addressed in Phase 4a.** The field bounds from 3b still stand - `title` at 200 characters and `content` at 20 000, in the schema, in the column type and in a `CHECK` constraint using `char_length` rather than `octet_length`, because the schema counts characters and a byte-based database check would refuse content the schema accepted the moment somebody writes in Cyrillic - and 3b recorded honestly that they were not an answer to this threat: they are enforced by pydantic, which runs **after** the body has been read in full and handed to a JSON parser, so they bounded what was stored and nothing about what was spent.*
+  *4a adds the ceiling that was missing: `MAX_REQUEST_BODY_BYTES`, 128 KiB by default, enforced in ASGI middleware **before the application is entered**. Two checks, and the second is the one that cannot be evaded: an oversized `Content-Length` is refused without reading a byte, and the bytes are then counted as they arrive, so a request with no `Content-Length` at all (`Transfer-Encoding: chunked`, or HTTP/2) and one whose header lies low are both refused on what was actually sent. A limiter that trusted the header would refuse the honest client declaring 50 MB and accept the attacker declaring nothing.*
+  *The middleware reads the body itself and replays it, rather than wrapping `receive` and aborting mid-read, because by the time a route calls `await request.body()` FastAPI has already resolved every dependency - for `POST /notes` that is a token decode, a database session, a user lookup and a membership check. Refusing earlier means **the route function never runs**, which is the difference between bounding consumption and reporting on it. The cost: no endpoint can stream a request body, which nothing here does - and there is **no per-route exemption**, which is decision **D16** rather than an oversight: an opt-out with no user today would be a documented, tested way to switch the ceiling off, so adding a streaming endpoint has to mean changing this middleware on purpose.*
+  *The number is derived, not chosen: 20 000 content characters at up to 6 bytes each when a client `\uXXXX`-escapes them, plus a 200-character title, plus the envelope, is ~121 000 bytes. `tests/unit/test_resource_limits_config.py` re-derives it from `NOTE_CONTENT_MAX_LENGTH`, so raising the schema bound is a failing test rather than a silent mismatch. What it deliberately does not cover: 20 000 *astral* characters escaped as surrogate pairs, 12 bytes each - that body gets a 413, and no real client sends it.*
+  *The writes-per-caller limit from 3b (120/hour, ~2.4 MB/hour per account) is unchanged and is the other half: this ceiling bounds one request, that one bounds one account.*
+  *Still open, and stated in the README rather than implied: **this is one process's ceiling, not an edge control.** A reverse proxy should enforce the same bound in front, because nginx or an ALB refuses before a Python process is involved at all.)*
+- **T4.3** Unthrottled signup/login/refresh → resource use plus enabling T2.5. Each login costs a real Argon2id verify (~24 ms, a 19 MiB allocation) and pays it even for addresses that do not exist, because of the timing equaliser; each refresh is a database write on an unauthenticated endpoint. → A7
+  *(**Addressed in 2c-2 for request rate, and in 4a for the two things a rate limit cannot bound.** 2c-2's ordering is still the control - the limit is checked BEFORE the hash, or a refused request would have paid for it in full - and 2c-2's own report named what it did not do.*
+  ***Concurrency.** A rate limit bounds requests *per key per window*. Ten permitted logins arriving in the same millisecond from ten different source addresses are ten separate per-IP buckets, each perfectly happy, and each one really allocates `ARGON2_MEMORY_KIB`: ~190 MiB at ten, ~950 MiB at fifty, and past the machine's memory the failure mode is the OOM killer, which takes the whole process rather than one request. The limiter cannot see that as one event, because from its point of view it is not one. 4a caps concurrent in-flight hashes at `MAX_CONCURRENT_PASSWORD_HASHES` (8 by default: 8 x 19 456 KiB = **152 MiB** worst case), waits `PASSWORD_HASH_WAIT_TIMEOUT_MS` (250 ms) for a slot, then answers 503 with `Retry-After`. Never an unbounded queue: the timeout is one bound and the ASGI threadpool is the other, since a request can only be waiting if it already occupies one of its threads.*
+  *The cap is taken **inside `hash_password` and `verify_password`**, not at the call sites, and that placement is the whole control rather than a tidiness choice. `authenticate_user` pays a dummy Argon2 verify on the unknown-address path so that response time does not reveal whether an account exists (decision D4). A cap around the *real* verify alone - the obvious place, since that is the one that "matters" - would mean that under saturation an unknown address answers fast with a 401 while a real one waits and then 503s: **an account-existence oracle rebuilt out of the mitigation for an account-existence oracle**, and a far sharper one than the original, because the signal is hundreds of milliseconds instead of microseconds and an attacker can create the condition themselves. Capping the primitive means the dummy verify is capped by construction, and a route added later that hashes a password inherits the cap without knowing it exists.*
+  ***Unbounded waiting in the database.** 4a sets `statement_timeout` (5 s) and `lock_timeout` (2 s) as connect options on the application's engine. `lock_timeout` is the one that matters for 3c-1: its `SELECT ... FOR UPDATE` makes the second of two racing requests *block*, which is the mechanism and is correct, but a waiter with no ceiling waits for as long as the holder is stuck while holding a connection, a worker thread and an open transaction. It is configured **below** `statement_timeout` so a lock wait always loses first and is always reported as itself (SQLSTATE 55P03, not 57014) - "a query is too slow" and "a lock is held too long" have different causes and different fixes, and they would otherwise be indistinguishable in the log precisely when the difference matters. Both become a clean 503, never a raw 500 and never a driver message, which would carry the statement, the table and column names, and for a connection failure the host and the username.)*
 - **T4.4** A rate limiter keyed on a **spoofable** value is no limiter: if `X-Forwarded-For` is believed unconditionally, an attacker increments it per request, lands in a fresh bucket every time, and the control reports healthy while counting nothing. The same header also lets them attribute their traffic to an address of their choosing and throttle a third party. *(Addressed in 2c-2: the header is ignored unless the direct peer is in `TRUSTED_PROXIES`, which is empty by default, and the list is then read right-to-left so the client-supplied prefix is never believed.)* → A7
 - **T4.5** The limiter's own keyspace is attacker-controlled (a source address, an email in a request body), so an uncapped table makes the control that prevents resource exhaustion the cheapest way to exhaust memory. *(Addressed: the entry count is capped, expired entries are swept and the rest evicted LRU. See R4 for what eviction costs.)* → A7
 
@@ -1180,6 +1193,99 @@ second operator; with Phase 7's row-level security the technical half changes to
 policy the application role cannot bypass would make "no workspace predicate" a statement the
 database has to agree with rather than a query the service chose to write.
 
+---
+
+### R12 - A malformed body is still not counted by the rate limiter (ACCEPTED, Phase 4a)
+
+**The risk.** A request whose body fails validation is rejected by FastAPI *before* the route
+function runs, and the rate-limit checks live at the top of each route function (2c-2 put them
+there deliberately, so the ordering "limit before Argon2" is the first thing a reviewer reads
+rather than a property of the framework's dependency resolution). So a caller can send
+`POST /auth/login` with `{"email": 1}` as fast as they like and **nothing counts it**. The 2c-2
+report recorded this as gap 5, and Phase 4a was asked to decide keep-or-change now that the body
+ceiling exists.
+
+**Decision: keep it as it is.** Three reasons, and the third is the one that settles it.
+
+*The cost per request is now a known, small constant.* That is what changed in 4a. Before the
+ceiling, "an unmetered path" meant an unmetered path of **unbounded size** - a 50 MB malformed
+body was read, buffered and parsed before being refused. Now the same request is capped at
+128 KiB and costs one bounded JSON parse: no Argon2 hash, no database query, no write, no audit
+row. The thing that made this gap worth worrying about was the size, and the size is bounded.
+
+*Moving the check into middleware would trade a proven control for an unproven one.* To count
+422s, the per-IP check has to run before validation, which means in middleware. That is exactly
+the arrangement 2c-2 rejected: `app/api/rate_limit.py` records that a dependency (or a
+middleware) makes the ordering invisible at the call site and verifiable only by someone who
+already knows FastAPI's internals, while a call at the top of the handler makes it readable. The
+ordering being readable is what protects the *expensive* path. Giving that up to meter the cheap
+path is the wrong direction.
+
+*It would invert the control.* A malformed body counted against the login bucket means a caller
+can spend a bucket's allowance **without ever attempting a login**. Since the per-IP bucket is
+shared by everyone behind one NAT address, an attacker sending junk could stop an office from
+signing in - a denial of service built out of the rate limiter, delivered by requests that are
+not even well-formed. Fixing that would mean a separate bucket for malformed requests, which is
+a fourth rule, a fourth key namespace and a fourth number to defend, for a path that now costs a
+parse.
+
+**What actually belongs here instead, and why it is not in this repository.** A ceiling on the
+*request rate* of garbage is an **edge** control. A reverse proxy (`limit_req` in nginx, a WAF
+rate rule, an ALB) refuses before a Python process is involved at all, which is the only place
+metering malformed traffic is genuinely cheap - in-process, the measurement costs more than the
+thing measured. The README says so under accepted risk, so the gap is a named deployment
+requirement rather than a silence.
+
+**Revisit when** either (a) a route is added that does expensive work *during* validation - a
+custom validator that hits the database or hashes something, which would make the pre-handler
+path costly again - or (b) this is deployed without a proxy in front, which is the condition
+under which the edge control does not exist and the argument above loses its third leg.
+
+---
+
+### R13 - The hashing cap is global, so one caller's volume can 503 another's login (ACCEPTED, Phase 4a)
+
+**The risk.** `MAX_CONCURRENT_PASSWORD_HASHES` is a **process-wide** ceiling, which is what makes
+it a memory bound at all. The consequence is that the resource is shared: a caller who keeps 8
+hashes in flight makes the 9th request wait 250 ms and then receive a 503, and that 9th request
+may be a legitimate user logging in. The rate limiter cannot prevent this, because the traffic
+can arrive from many source addresses, each inside its own per-IP allowance - which is precisely
+the hole the cap was added to close, seen from the other side.
+
+So the cap converts an *unbounded memory* problem into a *bounded availability* one. That is a
+deliberate trade and strictly the better failure mode: without the cap the same traffic
+allocates until the OOM killer takes the whole process, and every user is logged out of a server
+that is gone, rather than some users receiving a 503 from a server that is still running and
+still serving every endpoint that does not hash. But it is not "closed", and calling it closed
+would be the dishonest version.
+
+**What bounds it.** The per-IP login limit (10 per 5 minutes) and the per-IP registration limit
+(5 per hour) mean saturating the cap from one address is not possible for long; doing it from
+many addresses is, and nothing in this project detects that - see also R4, the limiter's
+per-process state. `PASSWORD_HASH_WAIT_TIMEOUT_MS` is what keeps the degradation graceful rather
+than total: a burst that drains in 24 ms is absorbed and never seen by anybody, so the 503 is
+reserved for sustained saturation.
+
+**Why the 503 is still the right answer** rather than a longer wait: a request waiting holds a
+connection, a worker thread and a database session for the duration, so a long queue converts a
+bounded CPU problem into an unbounded connection problem and the queue becomes the attack. 503
+with `Retry-After` sheds the load and tells an honest client when to come back.
+
+**The residual leak, named.** A 503 is distinguishable from a 429, and deliberately so - they
+mean different things and an operator needs to tell "the server is busy" from "this caller is
+throttled" during an incident. The cost is that a caller can learn the server is saturated. That
+is information about global load, which could be measured from response times anyway, and
+**not** information about any account: the cap sits inside `verify_password`, so the unknown-email
+and known-email paths saturate and refuse identically. That is the property that keeps this from
+being an enumeration oracle, and `test_the_unknown_email_path_is_capped_too` is what would fail
+if it were lost.
+
+**Revisit when** either (a) the deployment runs more than one worker, at which point the cap is
+per worker and the memory budget must be re-derived as `workers x cap x ARGON2_MEMORY_KIB` - the
+same multiplication R4 describes for the limiter, with a much more expensive unit - or (b) login
+latency under normal load is ever measured and found to be queueing, which would mean the cap is
+below the real concurrency and the hardware, not the number, is the thing to change.
+
 ## 9. Recorded hardening, not scheduled
 
 Items the owner has looked at and deliberately deferred. They are here rather than in the roadmap
@@ -1253,3 +1359,37 @@ above treated this as one item. It is two, and they have opposite cost profiles:
 
 So the blast radius of a **read-only** injection is unchanged; what changed is that an injection
 with write access can no longer promote anybody. Revisit the read half with Phase 7.
+
+### H4 - The database timeouts cover one engine, not the role (recorded 2026-12-08, Phase 4a)
+
+**The gap.** `statement_timeout` and `lock_timeout` are set as **connect options on the
+application's engine** (`app/db/session.py::build_engine`). They therefore apply to exactly one
+thing: connections this process opens. A connection made as `apiguard_app` by anything else - a
+`psql` session someone opens with that credential during an incident, a future worker, a second
+service - has PostgreSQL's default of `0`, which means **no limit at all**.
+
+`ALTER ROLE apiguard_app SET statement_timeout = '5s'` would close that, because it attaches the
+setting to the role rather than to a client, so every connection by that role inherits it however
+it was made.
+
+**Why the connect options were chosen anyway.** The same reason decision D10 gives about table
+grants: a setting that lives only inside the database is **invisible in a code review and absent
+from a fresh volume**. `ALTER ROLE` would have to be applied by `02-create-roles.sh` or by a
+migration, so a developer who rebuilds their volume runs different timeouts from production until
+a script is re-run - and nobody finds out until something hangs. The connect options are versioned
+with the code, appear in the diff that introduced them, are configurable per deployment through
+`Settings`, and are asserted by a test that connects and reads the values back **from PostgreSQL**
+rather than from our own configuration.
+
+**Why not both, today.** Nothing but the application holds the `apiguard_app` credential (alembic
+connects as the owner, D7), so the uncovered set is currently empty, and a second mechanism would
+be a second place for the number to live and to disagree. The day a worker or a cron job is added
+the arithmetic changes: `ALTER ROLE` becomes the right *additional* layer, because it is the only
+one that defends against a process that forgot.
+
+**Neither mechanism is a boundary against our own code.** A connection can `SET statement_timeout
+= 0` at any time. These are ceilings on how long the database will wait for a statement this
+application issues - an availability control (T4.3), not an authorization one.
+
+**Revisit when** a second process is given the runtime credential, or when the first real
+deployment happens (alongside D11, which is the same shape of question about the role itself).

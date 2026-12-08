@@ -206,11 +206,14 @@ def app_factory(
     *setting* is what changes the behaviour. Reaching into module state instead would prove
     something weaker.
 
-    ``create_app()`` installs process-wide Argon2 parameters, so this fixture restores them
-    afterwards: otherwise an app built with raised parameters would leave every later test in
-    the session hashing at a cost it did not ask for.
+    ``create_app()`` installs process-wide Argon2 parameters **and** the process-wide hashing
+    capacity cap, so this fixture restores both afterwards: otherwise an app built with raised
+    parameters would leave every later test in the session hashing at a cost it did not ask for,
+    and one built with a cap of 1 would leave them sharing a single hashing slot - which, with
+    the cap's wait ceiling, is a suite that intermittently 503s for reasons no test mentions.
     """
     original_params = security.current_params()
+    original_concurrency = security.current_hashing_concurrency()
 
     def build(**overrides: object) -> FastAPI:
         application = create_app(
@@ -223,6 +226,7 @@ def app_factory(
         yield build
     finally:
         security.configure_password_hashing(original_params)
+        security.configure_hashing_concurrency(*original_concurrency)
 
 
 @pytest.fixture
@@ -378,6 +382,7 @@ def rate_limited(
     arrange for ``request.client.host`` to be a proxy rather than ``testclient``.
     """
     original_params = security.current_params()
+    original_concurrency = security.current_hashing_concurrency()
     stack = ExitStack()
 
     def build(*, peer: str | None = None, **overrides: object) -> LimitedApi:
@@ -411,9 +416,110 @@ def rate_limited(
         yield build
     finally:
         stack.close()
-        # create_app installs process-wide Argon2 parameters; restore them for the same reason
-        # app_factory does, so an app built here cannot change what later tests pay per hash.
+        # create_app installs process-wide Argon2 parameters and the hashing capacity cap;
+        # restore both for the same reason app_factory does, so an app built here cannot change
+        # what later tests pay per hash or how many of them may hash at once.
         security.configure_password_hashing(original_params)
+        security.configure_hashing_concurrency(*original_concurrency)
+
+
+# ---------------------------------------------------- concurrent-request fixtures (4a)
+#
+# Every other integration test in this suite shares ONE `Session` on ONE connection, which is
+# what makes it isolated: the outer transaction is rolled back and the database is unchanged.
+# That arrangement cannot be used by a test whose subject is **concurrency over HTTP**. A
+# `Session` is not thread-safe, and two simultaneous requests through the shared one fail with
+# `This session is provisioning a new connection; concurrent operations are not permitted` -
+# which is SQLAlchemy correctly refusing, not a bug in the application.
+#
+# So this fixture gives **each request its own connection, its own transaction and its own
+# session**, and rolls every one of them back when the request ends. The isolation property is
+# unchanged; what changes is that it is per request rather than per test.
+#
+# Why not simply let those requests commit (the `writes_committed` route). Because they do not
+# need to: the requests in `test_hashing_capacity.py` are logins for addresses that do not exist
+# and registrations refused before any row is built, so there is nothing to commit. Per-request
+# rollback keeps that true by construction instead of by inspection - a test later edited to
+# write something is still rolled back rather than silently leaving rows in a shared database.
+#
+# `test_last_owner_concurrency.py` is the other shape and is deliberately NOT changed to use
+# this: a *race between two transactions* is invisible unless both really commit, so it has to.
+# Here the concurrency is between two in-process semaphore waiters and the database is incidental.
+
+
+@dataclass(frozen=True)
+class ConcurrentApi:
+    """A TestClient whose every request gets its own database session."""
+
+    client: TestClient
+    clock: FakeClock
+    app: FastAPI
+
+
+@pytest.fixture
+def concurrent_api(
+    test_database_url: SecretStr, runtime_engine: Engine
+) -> Iterator[Callable[..., ConcurrentApi]]:
+    """Build an app safe to hit from several threads at once.
+
+    Carries the same rate-limit clock substitution as `rate_limited`, because a test about one
+    resource ceiling usually has to hold the *other* one still - a concurrency test that tripped
+    the per-IP login limit instead would pass while measuring the wrong control.
+
+    ``**overrides`` reaches `Settings`, so these tests prove the **configured** cap is the one
+    enforced rather than asserting against a constant they also wrote.
+    """
+    original_params = security.current_params()
+    original_concurrency = security.current_hashing_concurrency()
+    stack = ExitStack()
+    opened: list[Connection] = []
+
+    def build(**overrides: object) -> ConcurrentApi:
+        settings = make_settings(
+            database_url=test_database_url.get_secret_value(),
+            **{**TEST_LIMITS, **overrides},
+        )
+        # Same reason as in `rate_limited`: create_app() replaces the root logger's handlers,
+        # and this factory runs inside the test body, after `captured_logs` installed its buffer.
+        root = logging.getLogger()
+        previous_handlers, previous_level = root.handlers, root.level
+        application = create_app(settings)
+        root.handlers, root.level = previous_handlers, previous_level
+
+        def per_request_session() -> Iterator[Session]:
+            connection = runtime_engine.connect()
+            opened.append(connection)
+            transaction = connection.begin()
+            session = Session(bind=connection, join_transaction_mode="create_savepoint")
+            try:
+                yield session
+            finally:
+                session.close()
+                if transaction.is_active:
+                    transaction.rollback()
+                connection.close()
+
+        application.dependency_overrides[get_db] = per_request_session
+
+        clock = FakeClock()
+        application.state.rate_limiter = InMemoryRateLimiter(
+            clock=clock, max_entries=settings.rate_limit_max_entries
+        )
+        client = stack.enter_context(TestClient(application))
+        return ConcurrentApi(client=client, clock=clock, app=application)
+
+    try:
+        yield build
+    finally:
+        stack.close()
+        # A request abandoned mid-flight (a thread the test gave up on) would leave its
+        # connection checked out of the pool for the rest of the session. Closing them here
+        # makes that a bounded leak rather than an exhausted pool three test modules later.
+        for connection in opened:
+            if not connection.closed:
+                connection.close()
+        security.configure_password_hashing(original_params)
+        security.configure_hashing_concurrency(*original_concurrency)
 
 
 # ------------------------------------------------------------------ workspace fixtures (3a)

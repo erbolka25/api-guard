@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -161,6 +164,160 @@ _params: Argon2Params = DEFAULT_PARAMS
 _hasher: PasswordHasher = build_password_hasher(_params)
 
 
+# ========================================================= concurrency cap (phase 4a, API4)
+# The gap this closes, named in the 2c-2 report: **nothing bounded concurrent in-flight
+# hashes.** The rate limiter bounds requests *per key per window*. Ten permitted logins
+# arriving in the same millisecond from ten different source addresses are ten separate
+# per-IP buckets, each one perfectly happy - and each one really allocates
+# ARGON2_MEMORY_KIB. ~190 MiB at ten, ~950 MiB at fifty, and the failure mode past the
+# machine's memory is the OOM killer, which takes the whole process rather than one request.
+# The limiter cannot see that as one event, because from its point of view it is not one
+# event. It is not a rate-limiting problem and no rate limit solves it.
+#
+# WHY THE CAP IS ON THE PRIMITIVE AND NOT ON THE CALL SITES
+# ---------------------------------------------------------
+# This is the part that matters, and getting it wrong reopens the timing oracle that D4 and
+# the login equaliser exist to close.
+#
+# `authenticate_user` has two paths. A known address verifies against the stored hash; an
+# unknown address verifies against `dummy_password_hash()`, deliberately paying the same
+# ~24 ms so that response time does not reveal whether the account exists. A cap wrapped
+# around the *real* verify only - the obvious place, since that is "the expensive one that
+# matters" - would mean that under saturation:
+#
+#     unknown address -> no slot needed      -> answers fast, 401
+#     known address   -> waits for a slot    -> answers 250 ms later, or 503
+#
+# which is an **account-existence oracle rebuilt out of the mitigation for an account-existence
+# oracle**, and a sharper one than the original: the signal is now hundreds of milliseconds
+# instead of microseconds, and an attacker can *create* the condition that produces it by
+# sending concurrent requests themselves. They would not even need to measure carefully - under
+# load, "fast 401" means no account and "503" means there is one.
+#
+# So the slot is acquired inside `hash_password` and `verify_password`. Every hash this process
+# performs goes through one of those two functions, so the dummy verify is capped by
+# construction rather than by a caller remembering - and a route added in Phase 7 that hashes a
+# password inherits the cap without knowing it exists. There is no code path on which the cap
+# can be bypassed, which is a different and stronger claim than "every current caller acquires
+# it".
+#
+# WHY A `threading` SEMAPHORE AND NOT AN ASYNCIO ONE
+# --------------------------------------------------
+# Every route in this application is a `def`, not an `async def`, so FastAPI runs each one in
+# anyio's worker threadpool. The contention is therefore between OS threads, and an
+# `asyncio.Semaphore` - which is not thread-safe and whose waiters live on one event loop -
+# would not see it. The threadpool's own size (anyio's default limiter, 40 threads) is also the
+# second bound on the waiting set: a request can only be waiting here if it already occupies
+# one of those threads, so the queue cannot grow past the threadpool no matter how many
+# connections arrive. The timeout below is the first bound. **There is never an unbounded
+# queue** - that is what the two bounds together mean.
+#
+# WHY BOUNDED
+# -----------
+# `BoundedSemaphore`, not `Semaphore`: a `release()` without a matching `acquire()` silently
+# raises the ceiling on a plain semaphore, and the bug would present as the cap quietly
+# ceasing to hold under exactly the load it exists for. The bounded variant raises
+# `ValueError` on the extra release instead, so a mismatched `try/finally` is a loud failure.
+
+#: Defaults, used before `configure_hashing_concurrency` runs. They exist so that importing
+#: this module and hashing a password works - a management script, a unit test - without an
+#: application having been built. `create_app()` replaces them with the configured values.
+DEFAULT_MAX_CONCURRENT_HASHES = 8
+DEFAULT_HASH_WAIT_TIMEOUT_SECONDS = 0.25
+
+
+class HashingCapacityExceeded(Exception):
+    """Every hashing slot is occupied and this caller waited its ceiling out.
+
+    A domain exception, like `InvalidCredentialsError`: `app/core/security.py` imports no web
+    framework, and the translation to 503 lives in `app/core/errors.py` as a registered handler
+    so that **every** caller answers identically. See that handler for why the status is 503 and
+    not 429.
+
+    ``waited_ms`` is the configured ceiling, not a measurement, and it is carried for the log
+    only: it is the one number that distinguishes "the cap refused instantly because the
+    timeout is zero" from "the cap refused after waiting", which is the first thing to check
+    when a deployment starts answering 503.
+    """
+
+    def __init__(self, waited_ms: int) -> None:
+        super().__init__("No password-hashing capacity available.")
+        self.waited_ms = waited_ms
+
+
+_max_concurrent_hashes: int = DEFAULT_MAX_CONCURRENT_HASHES
+_hash_wait_timeout_seconds: float = DEFAULT_HASH_WAIT_TIMEOUT_SECONDS
+_hash_slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
+    DEFAULT_MAX_CONCURRENT_HASHES
+)
+
+
+def configure_hashing_concurrency(max_concurrent: int, wait_timeout_seconds: float) -> None:
+    """Install the capacity ceiling for this process. Called once from ``create_app()``.
+
+    Separate from `configure_password_hashing` even though both are called from the same two
+    lines of `create_app`, because they answer different questions and are tuned against
+    different things. The Argon2 parameters are a **cryptographic strength** decision with a
+    floor the application refuses to start below; this is a **capacity** decision with no floor
+    at all, because there is no such thing as a cap that is too strong. Merging them into one
+    `configure(...)` would put a value with a security floor and a value without one behind one
+    name, and the first person to relax the signature for the capacity half would relax it for
+    both.
+
+    Like `configure_password_hashing`, this deliberately does **not** validate: `Settings` has
+    already refused to build outside the bounds, and re-checking here would invite a caller to
+    handle the error and carry on with no cap.
+
+    A **new** semaphore rather than an adjustment of the existing one. A semaphore's count
+    cannot be lowered safely while permits are held - the arithmetic would have to be deferred
+    until the holders returned, and a `BoundedSemaphore` would then raise on their release.
+    Replacing the object means any hash already in flight finishes against the old one and
+    releases to it, which is correct: it was admitted under the old ceiling. Nothing new can
+    acquire the old object, because nothing reads it again.
+    """
+    global _max_concurrent_hashes, _hash_wait_timeout_seconds, _hash_slots
+    _max_concurrent_hashes = max_concurrent
+    _hash_wait_timeout_seconds = wait_timeout_seconds
+    _hash_slots = threading.BoundedSemaphore(max_concurrent)
+
+
+def current_hashing_concurrency() -> tuple[int, float]:
+    """The cap and the wait ceiling in force, as ``(max_concurrent, timeout_seconds)``.
+
+    Observable rather than inferred, for the same reason `current_params()` is: a test that
+    asserted the cap by counting threads would be asserting the behaviour of its own harness,
+    and the fixture that restores this after a test has to be able to read it first.
+    """
+    return _max_concurrent_hashes, _hash_wait_timeout_seconds
+
+
+@contextmanager
+def hashing_slot() -> Iterator[None]:
+    """Hold one of the ``max_concurrent`` hashing slots, or raise ``HashingCapacityExceeded``.
+
+    Public rather than private because it is the seam a future caller needs: anything that
+    performs Argon2 work outside these two functions - a management script that re-hashes in
+    bulk, a Phase 7 key-derivation step - must take a slot, and a private helper would be
+    copied instead of called.
+
+    ``acquire(timeout=0)`` is a legal configuration and means "refuse rather than wait". It is
+    not the default, because refusing on the first instant of contention would 503 an honest
+    burst of nine simultaneous logins that the queue drains in 24 ms.
+    """
+    timeout = _hash_wait_timeout_seconds
+    # Captured before the acquire: `configure_hashing_concurrency` may replace the object
+    # between the acquire and the release, and releasing a permit to a *different* semaphore
+    # than the one it was taken from would raise `ValueError` on a BoundedSemaphore - turning a
+    # reconfiguration into a 500 for whichever requests were in flight.
+    slots = _hash_slots
+    if not slots.acquire(timeout=timeout if timeout > 0 else None, blocking=timeout > 0):
+        raise HashingCapacityExceeded(waited_ms=round(timeout * 1000))
+    try:
+        yield
+    finally:
+        slots.release()
+
+
 def configure_password_hashing(params: Argon2Params) -> None:
     """Install validated parameters for this process. Called once from ``create_app()``.
 
@@ -189,8 +346,13 @@ def hash_password(password: str) -> str:
     Callers must enforce a maximum length *before* calling this (see ``UserCreate``): Argon2
     has no cheap input limit of its own, so an unbounded password is an unbounded amount of
     hashing work, which is a denial-of-service lever (T4.2).
+
+    Takes a hashing slot (phase 4a) and may therefore raise ``HashingCapacityExceeded``. The
+    slot is here rather than at the call site so that no caller can hash without one; see the
+    concurrency-cap block above for why that is the whole of the control.
     """
-    return _hasher.hash(password)
+    with hashing_slot():
+        return _hasher.hash(password)
 
 
 def verify_password(password_hash: str, password: str) -> bool:
@@ -210,11 +372,27 @@ def verify_password(password_hash: str, password: str) -> bool:
 
     Note it verifies against the parameters **stored in the hash**, not the current ones: that
     is what keeps old credentials working after a parameter change.
+
+    **It does, however, raise ``HashingCapacityExceeded``** (phase 4a), which looks like a
+    contradiction of "never raises" above and is not. The two failure modes collapsed to False
+    are facts about *this credential* - a wrong password, a corrupt stored hash - and a caller
+    that had to tell them apart would eventually leak which one happened. Capacity is a fact
+    about the *process* and about no credential at all: returning False for it would report a
+    failed authentication that was never attempted, which would write a `login_failed` audit
+    row against an innocent account, charge that account's per-email failure allowance, and
+    tell the caller their password was wrong when the server had simply not looked. The
+    exception is how "we did not check" stays distinguishable from "we checked and it is
+    wrong".
+
+    The slot is taken **around** the try, not inside it: a capacity refusal must not be caught
+    by the `except` clauses below, and placing the acquire inside would put it one edit away
+    from being swallowed into a False.
     """
-    try:
-        return _hasher.verify(password_hash, password)
-    except (VerificationError, InvalidHashError):
-        return False
+    with hashing_slot():
+        try:
+            return _hasher.verify(password_hash, password)
+        except (VerificationError, InvalidHashError):
+            return False
 
 
 def needs_rehash(password_hash: str) -> bool:
@@ -491,6 +669,14 @@ _dummy_password_hash: str = ""
 def _rebuild_dummy_hash() -> None:
     global _dummy_password_hash
     # A random password, so no known-plaintext pair for the real parameters sits in memory.
+    #
+    # `_hasher.hash` directly, NOT `hash_password`, so this does not take a hashing slot. It
+    # runs at import and from `configure_password_hashing`, i.e. at start-up before anything is
+    # listening, where there is no contention to bound and where a slot could only produce a
+    # pointless 250 ms wait or - if a cap of 1 were configured and some other thread held it - a
+    # `HashingCapacityExceeded` out of application start-up. The *use* of this value, the dummy
+    # verify on the unknown-email path, goes through `verify_password` and therefore IS capped,
+    # which is the half that matters: see the concurrency-cap block above for why.
     _dummy_password_hash = _hasher.hash(secrets.token_urlsafe(32))
 
 
