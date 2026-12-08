@@ -94,10 +94,10 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e and **all of Phase 3** are done; **3c-1 and 3c-2 are in
-review**; Phase 4 (security controls) is next. Full detail, including every definition-of-done
-checkbox and everything each phase deliberately did *not* build, is in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+**Work in progress.** Phases 0–2e, **all of Phase 3** and **Phase 4a** are done; 4a is in
+review. Phase 4b (security headers, CORS, `TrustedHost`, and the operator deactivation script) is
+next. Full detail, including every definition-of-done checkbox and everything each phase
+deliberately did *not* build, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
 |---|---|---|
@@ -113,9 +113,11 @@ checkbox and everything each phase deliberately did *not* build, is in
 | 2e | Least-privilege database roles: a runtime role that owns nothing, a migration role that owns the schema, and a start-up check | ✅ |
 | 3a | Workspaces, memberships, the permission matrix generated from the code | ✅ |
 | 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | ✅ |
-| 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | 🟡 in review |
-| 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | 🟡 in review |
-| 4–8 | Remaining security controls, security test suite, the CLI, review, documentation | ⚪ next |
+| 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | ✅ |
+| 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | ✅ |
+| 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | 🟡 in review |
+| 4b | Security headers, CORS, `TrustedHost`, and the operator deactivation script | ⚪ next |
+| 5–8 | Security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
 
@@ -173,6 +175,36 @@ checkbox and everything each phase deliberately did *not* build, is in
   is deliberately `NULL`: an operator at a terminal is not an authenticated caller, and inventing
   an id would be a false attribution in a table that can never be corrected
 
+**Resource limits (Phase 4a)**
+
+- **A global request-body ceiling of 128 KiB**, enforced in ASGI middleware **before the
+  application is entered** — so an oversized body costs no token decode, no database session and
+  no membership check, and the route function is never called. Two checks, and the second is the
+  one that cannot be evaded: an oversized `Content-Length` is refused without reading a byte, and
+  the bytes are then counted as they arrive, so a request with **no** `Content-Length`
+  (`Transfer-Encoding: chunked`, or HTTP/2) and one whose header *lies low* are both refused on
+  what was actually sent. The number is derived from the largest legitimate body rather than
+  chosen, and a test re-derives it from `NOTE_CONTENT_MAX_LENGTH`
+- **A bounded cap on concurrent Argon2 work** — 8 in flight, which is 8 × 19 MiB = **152 MiB**
+  resident worst case. This is the gap a rate limit cannot close: ten permitted logins arriving in
+  the same millisecond from ten different addresses are ten separate per-IP buckets, each
+  perfectly happy, and each one really allocates. Past the cap a request waits 250 ms and then
+  gets a **503 with `Retry-After`** — never an unbounded queue. The slot is taken **inside** the
+  hashing functions, not at the call sites, because a cap on the real verify alone would let an
+  unknown address answer fast while a real one queued: the account-existence oracle rebuilt out of
+  the mitigation for one
+- **`statement_timeout` (5 s) and `lock_timeout` (2 s)** on the application's connections, with
+  `lock_timeout` deliberately the lower of the two so a request blocked on the owner-invariant row
+  lock is always reported as a *lock wait* (SQLSTATE 55P03) and never as a slow query. Both become
+  a clean 503 — never a raw 500, and never a driver message, which would carry the statement, the
+  table and column names, and for a connection failure the host and the username
+- **Every list endpoint's page cap is enumerated, not asserted one by one**: a test reads the
+  app's own OpenAPI schema and holds every GET that returns a collection to a declared maximum of
+  50, so a list endpoint added without one is a red test
+- Production should **also** enforce the body ceiling at the reverse proxy. The middleware bounds
+  one process; an edge limit refuses before a Python process is involved at all, which is the only
+  place metering malformed traffic is cheap
+
 **Platform**
 
 - `GET /api/v1/health` and the readiness probe
@@ -180,8 +212,8 @@ checkbox and everything each phase deliberately did *not* build, is in
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: request-body ceilings, an Argon2 concurrency cap and security headers (Phase 4),
-the security test suite (Phase 5) and the CLI (Phase 6). Two things are deliberately **not** built
+Not built yet: security headers, the CORS and `TrustedHost` review and the operator deactivation
+script (Phase 4b), the security test suite (Phase 5) and the CLI (Phase 6). Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
 per-workspace audit-events endpoint** — returning audit rows to a *workspace* role needs its own
@@ -415,9 +447,37 @@ the confirmation. A thief with a live stolen token can still evict every plain m
 every admin without ever proving they know the password; that line was drawn deliberately at
 `owner` and is tested rather than assumed.
 
-**No global request-body ceiling yet.** Field bounds are enforced in three places, but a large
-body aimed at `POST /notes` is read and parsed before any of them apply. Phase 4b, and the honest
-limit of Phase 3b's answer to T4.2.
+**The request-body ceiling and the hashing cap bound one process, not a deployment.** Phase 4a
+closed the gap this paragraph used to describe - a 50 MB body aimed at `POST /notes` is now a 413
+before the route function runs - and what replaces it is narrower but real.
+
+*Production should also enforce the body limit at the reverse proxy.* The middleware refuses
+before the application is entered, which is as early as a Python process can refuse, and that is
+still after the bytes have crossed the network and been accepted by the server. nginx's
+`client_max_body_size`, or the equivalent on an ALB, refuses before any of that. Nothing in this
+repository can enforce it, so it is a deployment requirement stated here rather than a control
+claimed.
+
+*The hashing cap is global, so sustained saturation can 503 an honest login* (accepted risk
+**R13**). The cap converts an unbounded *memory* problem into a bounded *availability* one, which
+is the better failure mode - without it the same traffic allocates until the OOM killer takes the
+whole process - but some users receiving a 503 is not nobody receiving one. The per-IP login limit
+means one address cannot saturate it for long; many addresses can, and nothing here detects that.
+
+*A malformed body is still not counted by the rate limiter* (accepted risk **R12**). Validation
+rejects it before the route function runs, and the limit checks live at the top of the route
+function on purpose, so that "the limit is checked before the Argon2 verify" is readable rather
+than a property of the framework's resolution order. Decided keep rather than carried forward
+silently: the body is now size-bounded so that path costs one bounded JSON parse with no hash, no
+query and no write, and counting malformed bodies against the shared per-IP login bucket would let
+junk requests stop an office from signing in.
+
+*The database timeouts cover one engine, not the role* (hardening item **H4**). A connection made
+as `apiguard_app` by anything that is not the application - a `psql` session during an incident,
+a future worker - has PostgreSQL's default of `0`, which means *no limit*. `ALTER ROLE` would close
+that and was deliberately not used: a setting living only inside the database is invisible in a
+code review and absent from a fresh volume, which is the same argument decision D10 makes about
+table grants.
 
 Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MODEL.md#8-known-residual-risks-accepted-for-mvp)):
 
@@ -465,6 +525,21 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   to whom but never which operator did it; what identifies them is who holds the owner credential
   and the shell history of the machine.
 
+- **R12** - a malformed request body is rejected by validation before the route function runs, so
+  it is never counted by the rate limiter. Decided **keep** in Phase 4a: the body ceiling makes
+  that path cost one bounded parse, moving the check into middleware would cost the visible
+  call-site ordering that protects the expensive path, and counting junk against the shared per-IP
+  login bucket would let malformed requests lock an office out of signing in. A request-rate
+  ceiling on garbage belongs at the reverse proxy.
+
+- **R13** - the concurrent-hashing cap is **process-wide**, which is what makes it a memory bound
+  and also what makes it shared: sustained saturation from many addresses can give an honest login
+  a 503. Unbounded memory becomes bounded availability, which is the better failure mode and not a
+  closed gap. The 503 is distinguishable from a 429 on purpose - an operator needs to tell "the
+  server is busy" from "this caller is throttled" - and it leaks nothing about any account,
+  because the cap sits inside `verify_password` so the unknown-email and known-email paths
+  saturate identically.
+
 Also true, and smaller:
 
 - There is **no push channel** — no email, no device notification — so a user learns about a
@@ -478,18 +553,29 @@ Also true, and smaller:
   so a member who asks why they lost access finds a count rather than a row about themselves.
 - Nothing rate-limits the destructive actions specifically; they are bounded only by the general
   per-caller write limit.
+- The body ceiling means **no endpoint can stream a request body**. Nothing here does - every
+  route parses JSON, which buffers the whole body anyway - but a file-upload endpoint would have
+  to be exempted deliberately, and that exemption should be hard to write.
 - The application's database role holds `UPDATE (is_active)` on `users` **for six test
   arrangements, not for application code** — no endpoint and no service writes that column today.
   It is named here rather than left as a comment, because a grant wider than the code needs is
-  exactly the kind of thing that stops being noticed. The follow-up is in
-  [ROADMAP](docs/ROADMAP.md) under 3c-2.
+  exactly the kind of thing that stops being noticed. **It now has a deadline rather than a
+  follow-up:** decision **D13** puts deactivation in an operator script in Phase 4b, and the grant
+  goes away in the same migration, with the six arrangements moving to the owner's engine.
 - `SELECT` on `users` is still **table-level**, so the runtime role can read `password_hash` for
   every user. Phase 3c-2 narrowed the *write* privileges on that table, not the read ones: the
   blast radius of a **read-only** injection is unchanged (hardening item H3).
 - A workspace owner **cannot see their own tenant's audit trail**. The only audit endpoint is the
-  cross-tenant administrator one; a per-workspace view is deliberately not built, because deciding
-  which event types and which metadata fields a member may see is its own decision and not a
-  predicate added to this page.
+  cross-tenant administrator one. Deliberately not built, and now dated: decision **D14** makes it
+  a Phase 9 extension rather than MVP scope, because deciding which event types and which metadata
+  fields a *workspace* role may see is its own decision - a `login_failed` row names an account and
+  says why, a `member_added` row names an address that may never have joined - and bolting a
+  predicate onto the cross-tenant page is how that decision gets made by accident.
+- There is **no mandatory `reason` parameter** on the admin audit read, and decision **D15**
+  settles that it is not coming: a self-reported free-text field is unverifiable, would read as
+  accountability while adding none, and invites a reader to believe the trail now records *why*.
+  Revisit only if a second human ever reviews the trail, which is when a stated reason becomes
+  checkable.
 - No load or denial-of-service testing, by project rule. The CLI will never gain brute-force,
   spraying, DoS, evasion, persistence or exfiltration features.
 
