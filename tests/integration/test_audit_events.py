@@ -14,12 +14,14 @@ the database's history rather than about the code.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -68,6 +70,57 @@ def user_by_email(db: Session, email: str) -> User:
 
 
 # ------------------------------------------------------------------ the allow-list
+
+
+def test_the_audit_event_types_match_the_model(connection: Connection) -> None:
+    """The database's CHECK constraint and ``AUDIT_EVENT_TYPES`` must list exactly the same set.
+
+    **This test is named in the docstrings of migrations 0009-0013, which have claimed since
+    Phase 3c-2 that it "keeps them in step". It did not exist until Phase 4b** - the claim was
+    written before the test was, and nothing caught that because nothing checks a docstring.
+    Written now rather than the claims deleted, because the claims are the right ones: a
+    migration may not import application code, so the list of event types genuinely exists twice
+    by necessity, and the only thing that can hold two necessary copies together is an assertion.
+
+    What it catches that the two tests below do not: a migration that widened the model's tuple
+    and forgot the constraint - in which case `record_event` happily builds a row that the
+    database then refuses, so the *first* use of the new event type is a 500 in whatever code
+    path shipped it. Or the reverse, a constraint widened without the model, which leaves an
+    event type the database accepts and no call site can name.
+
+    The constraint's expression is read back from ``pg_constraint`` and the quoted literals are
+    extracted from it, so this compares what PostgreSQL is **enforcing** rather than what the
+    latest migration file says. A hand-altered constraint on a developer's database is as much a
+    finding as a missing migration, and it is the one a reader would never think to check.
+
+    The literals are matched as ``'name'::`` and not as ``'name'::text``, because PostgreSQL
+    normalises the migration's ``event_type IN (...)`` into
+    ``(event_type)::text = ANY (ARRAY['user_registered'::character varying, ...])`` - the
+    *column* is cast to text and each literal to ``character varying``. Measured, not assumed:
+    the first version of this test looked for ``::text`` on the literals, matched nothing, and
+    reported every event type as missing from the database. A regex that finds nothing is the
+    failure mode a test like this has, which is why the assertion below prints both differences
+    rather than a bare inequality.
+    """
+    expression = connection.scalar(
+        text("""
+            SELECT pg_get_constraintdef(c.oid)
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'public'
+              AND t.relname = 'audit_events'
+              AND c.conname = 'ck_audit_events_event_type_allowed'
+        """)
+    )
+    assert expression, "the event-type CHECK constraint is missing from audit_events"
+
+    enforced = set(re.findall(r"'([a-z_]+)'::", expression))
+    assert enforced == set(AUDIT_EVENT_TYPES), (
+        "the database's CHECK constraint and app/models/audit.py disagree about the event types. "
+        f"only in the database: {sorted(enforced - set(AUDIT_EVENT_TYPES))}; "
+        f"only in the model: {sorted(set(AUDIT_EVENT_TYPES) - enforced)}"
+    )
 
 
 def test_every_allowed_event_type_has_a_metadata_schema() -> None:

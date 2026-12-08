@@ -395,25 +395,13 @@ def test_an_expired_refresh_token_is_401_and_is_revoked_on_the_way_out(
     assert refresh_row(db_session, tokens["refresh_token"]).revoked_at is not None
 
 
-def test_a_deactivated_user_cannot_refresh_and_the_family_dies(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """Deactivation has to reach the refresh chain, not just the access token.
-
-    Leaving the rest of the family live would mean a deactivated user's session could be
-    resumed with any other token in it - the same mistake as trusting an access token's claims.
-    """
-    tokens = login_pair(client)
-    family_id = refresh_row(db_session, tokens["refresh_token"]).family_id
-    user.is_active = False
-    db_session.commit()
-
-    response = refresh(client, tokens["refresh_token"])
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == INVALID_REFRESH_DETAIL
-    db_session.expire_all()
-    assert all(row.revoked_at is not None for row in family_rows(db_session, family_id))
+# `test_a_deactivated_user_cannot_refresh_and_the_family_dies` used to be here. Its arrangement
+# wrote `user.is_active = False` through the application's own connection, which migration 0013
+# made impossible (decision D13): the runtime role no longer holds column-level
+# `UPDATE (is_active)` on `users`, so switching an account off is an operator act performed with
+# the schema owner's credential. It is now in tests/integration/test_deactivated_subject.py as a
+# `writes_committed` test, with the arrangement escalated and the request under test still
+# running as `apiguard_app`.
 
 
 # `test_a_deleted_user_cannot_refresh` used to live here, marked `db_owner`. It is now in
@@ -422,48 +410,13 @@ def test_a_deactivated_user_cannot_refresh_and_the_family_dies(
 # request under test runs as `apiguard_app`, which is the role production refreshes with.
 
 
-def test_every_refresh_failure_returns_a_byte_identical_body(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """Why this matters more here than on login.
-
-    "This token was already used" versus "this token never existed" tells an attacker holding a
-    stolen token whether the victim has refreshed since the theft - which is exactly what tells
-    them whether to act now or wait. So the four outcomes are compared byte-for-byte, with a
-    shared X-Request-ID holding constant the one field designed to differ.
-    """
-    shared = {"X-Request-ID": "identical-request-id"}
-
-    unknown = refresh(client, "never-issued-at-all", headers=shared)
-
-    rotated_away = login_pair(client)
-    refresh(client, rotated_away["refresh_token"])
-    reused = refresh(client, rotated_away["refresh_token"], headers=shared)
-
-    expiring = login_pair(client)
-    row = refresh_row(db_session, expiring["refresh_token"])
-    row.expires_at = datetime.now(tz=UTC) - timedelta(seconds=1)
-    db_session.commit()
-    expired = refresh(client, expiring["refresh_token"], headers=shared)
-
-    inactive_session = login_pair(client)
-    user.is_active = False
-    db_session.commit()
-    inactive = refresh(client, inactive_session["refresh_token"], headers=shared)
-
-    responses = {
-        "unknown": unknown,
-        "reused": reused,
-        "expired": expired,
-        "inactive": inactive,
-    }
-    for label, response in responses.items():
-        assert response.status_code == 401, label
-
-    bodies = {label: r.content for label, r in responses.items()}
-    assert len(set(bodies.values())) == 1, f"bodies differ: {bodies}"
-    headers = {label: json.dumps(dict(r.headers), sort_keys=True) for label, r in responses.items()}
-    assert len(set(headers.values())) == 1, headers
+# `test_every_refresh_failure_returns_a_byte_identical_body` moved to
+# tests/integration/test_deactivated_subject.py in Phase 4b, because one of its four cases -
+# `inactive` - needs an arrangement the application's credential may no longer perform (D13). The
+# other three are unchanged there, and the `expired` case deliberately still runs on the runtime
+# engine: `UPDATE on refresh_tokens` is a privilege the application really holds and really uses
+# on every rotation, so escalating that step too would have blurred the distinction the committing
+# modules exist to draw.
 
 
 # =========================================================================== logout

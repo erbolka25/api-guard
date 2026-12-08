@@ -493,6 +493,47 @@ class AdminAuditReadMetadata(_Metadata):
     until: str | None = None
 
 
+class UserStatusChangedMetadata(_Metadata):
+    """Who was switched off or back on, and how many sessions it ended (Phase 4b, D13).
+
+    **One schema for two event types**, the same decision `PlatformAdminChangedMetadata` makes:
+    the fields are one fact - *whose ability to act changed* - and the direction is already the
+    ``event_type``. Two identical classes would be two places to add a field to, and the day
+    somebody added it to one the two events would disagree about their own shape.
+
+    ``actor_user_id`` on these rows is **NULL** and that is the design rather than missing data.
+    The writer is `app/scripts/user_status.py`, a local command run with the schema owner's
+    credential: there is no authenticated API caller, so there is no user id to attribute it to,
+    and inventing one - the target, say - would put a false actor in an append-only table. What
+    identifies the operator is outside the database: who holds ``MIGRATION_DATABASE_URL``, and
+    the shell history or CI log of the machine the command ran on. That limitation is recorded in
+    `docs/SECURITY_ARCHITECTURE.md` rather than papered over.
+
+    ``revoked_session_count`` is on **both** event types, and is 0 for a reactivation rather than
+    absent. Two reasons, and the second is the one that matters:
+
+    - A schema whose fields appear conditionally is a schema every reader has to branch on, and
+      ``extra="forbid"`` plus a shared class is what keeps the pair honest.
+    - **0 on a reactivation is a claim worth making.** Reactivating an account must not restore
+      the sessions the deactivation ended - if it did, switching a compromised account back on
+      would hand the attacker their session back - so the number being zero is the audit trail
+      stating that nothing was revived. An absent field would say nothing at all.
+
+    Named ``revoked_session_count`` and not ``tokens_revoked`` for the reason `LogoutMetadata`
+    gives: the log redaction filter matches any field name containing "token" and would replace
+    the number with ``[REDACTED]``. The over-matching is correct for a filter, so the field is
+    named to live with it rather than the filter narrowed to suit the field.
+
+    No email address, for the reason `MemberAddedMetadata` sets out at length: an id resolves to
+    the live ``users`` row and goes stale correctly when that row is deleted, while an address
+    would be a frozen copy of personal data in a table with no deletion path (accepted risk R6).
+    The command takes an email, resolves it to an id, and records the id.
+    """
+
+    target_user_id: str
+    revoked_session_count: int
+
+
 METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.USER_REGISTERED: NoMetadata,
     AuditEventType.LOGIN_SUCCEEDED: NoMetadata,
@@ -515,6 +556,10 @@ METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.PLATFORM_ADMIN_GRANTED: PlatformAdminChangedMetadata,
     AuditEventType.PLATFORM_ADMIN_REVOKED: PlatformAdminChangedMetadata,
     AuditEventType.ADMIN_AUDIT_READ: AdminAuditReadMetadata,
+    # Phase 4b, D13. One schema for the pair - see the class for why - and the only metadata in
+    # this module written by a command that is not the API.
+    AuditEventType.USER_DEACTIVATED: UserStatusChangedMetadata,
+    AuditEventType.USER_REACTIVATED: UserStatusChangedMetadata,
 }
 
 

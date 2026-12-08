@@ -144,52 +144,14 @@ def test_each_failure_mode_returns_401(
     assert response.json()["detail"] == LOGIN_FAILURE_DETAIL
 
 
-def test_an_inactive_user_cannot_log_in(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    user.is_active = False
-    db_session.commit()
-
-    response = login(client)
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == LOGIN_FAILURE_DETAIL
-
-
-def test_the_three_failure_responses_are_byte_identical(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """The headline API2 assertion: unknown email, wrong password and deactivated account must
-    be indistinguishable on the wire.
-
-    Note the ``X-Request-ID`` header. Our error envelope includes a request id, which differs
-    per request by design - so the three bodies could never be byte-identical unless the three
-    requests shared one. Supplying the same (validated, boring) id is the honest way to compare
-    them: it holds the one field that is *supposed* to differ constant, so any remaining
-    difference is a real leak. Without this the test would have to normalise the bodies, and a
-    normalising test can be made to pass by normalising away the very thing it should catch.
-    """
-    shared = {"X-Request-ID": "identical-request-id"}
-
-    unknown = login(client, email=UNKNOWN_EMAIL, headers=shared)
-    wrong_password = login(client, password=WRONG_PASSWORD, headers=shared)
-
-    user.is_active = False
-    db_session.commit()
-    inactive = login(client, headers=shared)
-
-    responses = {"unknown": unknown, "wrong_password": wrong_password, "inactive": inactive}
-    for label, response in responses.items():
-        assert response.status_code == 401, label
-
-    bodies = {label: response.content for label, response in responses.items()}
-    assert len(set(bodies.values())) == 1, f"bodies differ: {bodies}"
-    # Headers too: a differing Content-Length, or a WWW-Authenticate present on only one path,
-    # would leak exactly as much as a differing body.
-    header_sets = {
-        label: dict(response.headers) for label, response in responses.items()
-    }
-    assert len({json.dumps(h, sort_keys=True) for h in header_sets.values()}) == 1, header_sets
+# `test_an_inactive_user_cannot_log_in` and `test_the_three_failure_responses_are_byte_identical`
+# used to be here. Both arranged `user.is_active = False` through the application's own
+# connection, which migration 0013 made impossible (decision D13): the runtime role no longer
+# holds column-level `UPDATE (is_active)` on `users`, so switching an account off is an operator
+# act performed with the schema owner's credential. They are now in
+# tests/integration/test_deactivated_subject.py as `writes_committed` tests - the arrangement
+# commits through the owner's engine and the request under test still runs as `apiguard_app`.
+# The assertions are unchanged; only who performs the setup is.
 
 
 def test_the_unknown_email_path_still_performs_a_password_verification(
@@ -546,28 +508,12 @@ def test_a_perfectly_signed_token_with_bad_claims_is_refused(
 # ================================================= the database is consulted on every request
 
 
-def test_a_token_stops_working_the_moment_the_user_is_deactivated(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """The whole reason get_active_user() reads the database on every request.
-
-    The token is still perfectly valid - correct signature, unexpired, right issuer, right
-    audience. If the token alone were trusted, deactivating an account would take effect up to
-    15 minutes later, because a self-contained token cannot be un-issued. For an account being
-    locked *because* of abuse, those are the minutes that matter.
-
-    The first assertion is not decoration: without it, a bug that rejected the token for some
-    unrelated reason would make the second assertion pass for the wrong reason.
-    """
-    token = _token_of(client)
-    assert client.get(ME_PATH, headers=auth(token)).status_code == 200
-
-    user.is_active = False
-    db_session.commit()
-
-    response = client.get(ME_PATH, headers=auth(token))
-    assert response.status_code == 401
-    assert response.json()["detail"] == AUTH_FAILURE_DETAIL
+# `test_a_token_stops_working_the_moment_the_user_is_deactivated` used to be here, and moved to
+# tests/integration/test_deactivated_subject.py in Phase 4b for the reason given above: its
+# arrangement writes `is_active`, which the application's credential may no longer do (D13). The
+# control it tests - that `get_active_user` reads the database on every request, so deactivation
+# takes effect on the next request rather than at token expiry - is unchanged and is now asserted
+# against an arrangement performed with the operator's credential, which is the production path.
 
 
 # The deleted-subject tests that used to live here are now in
@@ -680,19 +626,11 @@ def test_a_failed_login_logs_the_real_reason_without_the_credential(
         assert log_events[0]["user_id"] == str(user.id)
 
 
-def test_an_inactive_login_logs_its_own_distinct_reason(
-    app: FastAPI, user: User, db_session: Session, captured_logs: io.StringIO
-) -> None:
-    user.is_active = False
-    db_session.commit()
-
-    with TestClient(app) as client:
-        assert login(client).status_code == 401
-
-    log_events = [e for e in events(captured_logs) if e.get("msg") == "login_failed"]
-    assert len(log_events) == 1
-    assert log_events[0]["reason"] == "inactive_user"
-    assert log_events[0]["user_id"] == str(user.id)
+# `test_an_inactive_login_logs_its_own_distinct_reason` moved to
+# tests/integration/test_deactivated_subject.py with the other five deactivation tests (D13). It
+# asserts the `inactive_user` branch of decision D6 - the response is byte-identical, the log
+# distinguishes every reason - and the five reasons reachable without deactivating an account are
+# still asserted by `test_each_login_failure_logs_its_reason_and_nothing_else` above.
 
 
 def test_a_rejected_token_logs_only_its_error_type(
