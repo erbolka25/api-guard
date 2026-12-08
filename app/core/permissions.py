@@ -18,9 +18,30 @@ at the moment the enum grows - not a discovery during an incident.
 
 The second property is that the matrix is *readable*. A reviewer can answer "what can an admin
 do?" by reading one dict, instead of grepping for role comparisons and hoping the grep was
-exhaustive. `docs/SECURITY_ARCHITECTURE.md` renders the same table for humans, and a test
-asserts the document and this module agree - so the documentation cannot drift into being a
-description of what the code used to do.
+exhaustive.
+
+There are now **three** workspace-level tables, and the count is not drift. Each is keyed
+differently because each answers a different question, and no two of them can be collapsed
+without inventing a cell that means nothing:
+
+===========================  ======================================  ==========================
+Table                        Key                                     Question
+===========================  ======================================  ==========================
+:data:`PERMISSIONS`          *(role, action)*                        may you do this kind of
+                                                                     thing at all?
+:data:`MANAGEABLE_ROLES`     *(actor role, target's current role)*    whose membership may you
+                                                                     act on?
+:data:`ASSIGNABLE_ROLES`     *(actor role, role being granted)*       what level may you create?
+===========================  ======================================  ==========================
+
+An admin passes the first for every destructive membership action and must fail the second for an
+admin or an owner, and the third for anything above ``member``. That is privilege escalation
+arriving through endpoints the admin is *legitimately allowed to call* - which is why one table
+with a cleverer key would not do.
+
+`docs/SECURITY_ARCHITECTURE.md` renders all three tables for humans, and a test asserts the
+document and this module agree - so the documentation cannot drift into being a description of
+what the code used to do.
 
 Why this module knows nothing about HTTP or the database
 --------------------------------------------------------
@@ -106,11 +127,12 @@ class Action(StrEnum):
     names are ``<resource>:<verb>`` so a new resource's actions group together when the enum is
     read top to bottom.
 
-    This enum is small because Phase 3a is small: workspaces and memberships exist, notes do not
-    (3b), and member removal and role changes do not (3c). It is **not** pre-populated with
-    actions for endpoints that do not exist yet, because an action with no call site has a
-    policy nobody can verify against behaviour - the matrix would claim a decision the system
-    cannot honour, which is worse than an empty row.
+    The enum is **not** pre-populated with actions for endpoints that do not exist yet, because
+    an action with no call site has a policy nobody can verify against behaviour - the matrix
+    would claim a decision the system cannot honour, which is worse than an empty row. It has
+    grown once per sub-phase for exactly that reason: two members in 3a (workspaces and
+    memberships), two in 3b (notes), four in 3c-1 (the destructive actions), and nothing ahead
+    of its endpoint.
     """
 
     #: Read a workspace's own record: ``GET /api/v1/workspaces/{id}``.
@@ -144,6 +166,47 @@ class Action(StrEnum):
     #: matrix instead of by reading a route. A row that currently says yes to everybody is still
     #: a decision somebody made; an undeclared gate is not.
     NOTE_LIST = "note:list"
+
+    #: Change somebody else's role: ``PATCH /api/v1/workspaces/{id}/members/{user_id}``.
+    #:
+    #: Phase 3c-1, and this cell answers **only the weakest of the three questions a role change
+    #: has to pass**: may a caller holding this role change anybody's role at all? It says
+    #: nothing about *whose* role (see :data:`MANAGEABLE_ROLES`) and nothing about *which* role
+    #: may be granted (see :data:`ASSIGNABLE_ROLES`). An admin passes this cell and must still
+    #: fail the other two for an admin, an owner, and any promotion above ``member`` - which is
+    #: exactly the privilege-escalation shape API5 is about, arriving through an endpoint the
+    #: admin is legitimately allowed to call.
+    MEMBER_ROLE_CHANGE = "member:role_change"
+
+    #: Remove **somebody else** from a workspace:
+    #: ``DELETE /api/v1/workspaces/{id}/members/{user_id}`` where the target is not the caller.
+    #:
+    #: Split from :attr:`MEMBER_LEAVE` rather than being one action with an ``is_self`` flag,
+    #: and the split is the control. One action would mean the decision "may this caller remove
+    #: this person?" is a cell plus a conditional, and the conditional is where the bug goes:
+    #: ``if is_self or authorize(role, MEMBER_REMOVE)`` reads fine and silently lets a *member*
+    #: remove anybody the day somebody inverts it. Two actions means the self case has its own
+    #: row in the matrix that a reviewer can read, and the generated table in
+    #: `docs/SECURITY_ARCHITECTURE.md` shows both.
+    MEMBER_REMOVE = "member:remove"
+
+    #: Remove **yourself** from a workspace - leaving.
+    #:
+    #: All three roles, and it is declared rather than being treated as "always allowed, no check
+    #: needed", for the same reason :attr:`NOTE_LIST` is declared: an all-yes row is still a
+    #: decision somebody made, and an undeclared gate is not reviewable. It is also not quite
+    #: unconditional - an owner leaving is still subject to the last-owner invariant, which is a
+    #: *state* rule and not a permission, and the two are kept apart deliberately (a 409, not a
+    #: 403).
+    MEMBER_LEAVE = "member:leave"
+
+    #: Delete a workspace and everything in it: ``DELETE /api/v1/workspaces/{id}``.
+    #:
+    #: ``owner`` alone. Not admin: this is the only action in the API that destroys other
+    #: people's content - every membership and every note in the tenant go with it, through the
+    #: ``ON DELETE CASCADE`` on both tables - and it is irreversible. An admin exists to run a
+    #: workspace day to day, which does not include ending it.
+    WORKSPACE_DELETE = "workspace:delete"
 
 
 #: **The matrix.** action -> the roles permitted to perform it.
@@ -180,7 +243,120 @@ PERMISSIONS: dict[Action, frozenset[Role]] = {
     # question still receives only the rows the object-level policy admits, so an all-yes row
     # here is not a wide gate; it is a gate in front of a narrower one.
     Action.NOTE_LIST: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
+    # Changing somebody's role. `owner` and `admin` may ask; `member` may not. An admin is here
+    # for the same reason they are on MEMBER_ADD - running the workspace day to day is the job an
+    # admin exists to do without the owner being a bottleneck - and the escalation that comes
+    # with it is NOT handled by this cell. It is handled by MANAGEABLE_ROLES (an admin may not
+    # touch an admin or an owner) and ASSIGNABLE_ROLES (an admin may not grant anything above
+    # `member`). Three tables, three questions; this one is the coarsest.
+    Action.MEMBER_ROLE_CHANGE: frozenset({Role.OWNER, Role.ADMIN}),
+    # Removing somebody else. Same two roles, same division of labour: this cell says an admin
+    # may evict *somebody*, and MANAGEABLE_ROLES says it may only be a member.
+    Action.MEMBER_REMOVE: frozenset({Role.OWNER, Role.ADMIN}),
+    # Leaving. Every role, including `owner`.
+    #
+    # An owner is included deliberately, and it is the cell most likely to look like a mistake.
+    # The alternative - an owner may not leave - would make a workspace a thing you cannot get
+    # out of, and the way out would be to delete it, which destroys everybody else's content to
+    # solve one person's problem. What stops the last owner walking away from a workspace that
+    # still has members is the last-owner invariant (a 409 and a state rule), not a missing
+    # permission: the owner's route out is to promote a successor first. Keeping those two
+    # mechanisms apart is what lets "I want to leave" and "this workspace would have no owner"
+    # be two different answers to the caller.
+    Action.MEMBER_LEAVE: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
+    # Deleting a workspace. The owner alone - see the Action's own comment for why not an admin.
+    Action.WORKSPACE_DELETE: frozenset({Role.OWNER}),
 }
+
+
+#: **Which roles' memberships an actor may act on.** actor's role -> the target roles they may
+#: touch.
+#:
+#: The **third** table, and the reason there are three rather than two is that Phase 3c-1 added a
+#: question the first two cannot express. :data:`PERMISSIONS` is keyed by *(role, action)* and
+#: :data:`ASSIGNABLE_ROLES` by *(actor role, role being granted)*. Neither can say *"an admin may
+#: not touch another admin"*, because that is a fact about the **target's current role**, which
+#: appears in neither key.
+#:
+#: Without it, the obvious implementation is a conditional in the service::
+#:
+#:     if actor_role is Role.ADMIN and target_role is not Role.MEMBER:
+#:         raise Forbidden
+#:
+#: That line is correct today and it is the shape this project keeps refusing. It lives in one
+#: service function, so the *second* function that needs the same rule - role change and removal
+#: are two endpoints - either repeats it or forgets it, and the one that forgets is the one where
+#: an admin can evict an owner. Written as a table it is one lookup used by both, every cell is
+#: visible to a reviewer, and the generated table in `docs/SECURITY_ARCHITECTURE.md` shows it
+#: next to the other two.
+#:
+#: **This table is about somebody else's membership, never the caller's own.** Leaving is
+#: :attr:`Action.MEMBER_LEAVE` and is not filtered through here, which is why an `admin` row that
+#: excludes `admin` does not trap an admin in a workspace.
+#:
+#: Every :class:`Role` MUST appear as a key, asserted by
+#: ``test_every_role_has_a_declared_management_policy`` - so a fourth role cannot default to
+#: "may touch nothing" (safe but silent) or to a ``KeyError`` inside a request.
+MANAGEABLE_ROLES: dict[Role, frozenset[Role]] = {
+    # The owner may act on anybody, themselves included. "Themselves included" is load-bearing
+    # rather than permissive: the ownership-transfer flow is *promote a successor, then demote or
+    # remove yourself*, and the second half is the owner acting on an owner. There is no separate
+    # transfer endpoint, so if this cell excluded `owner` there would be no way to hand a
+    # workspace over at all.
+    Role.OWNER: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
+    # An admin may act on members and on nobody else. Not on an owner (that is a takeover by
+    # eviction), and **not on another admin** - which also means not on themselves, so an admin
+    # cannot self-demote to `member`. That last consequence is intended and the cost is small:
+    # an admin who wants out leaves, which is MEMBER_LEAVE and permitted to every role.
+    #
+    # Excluding `admin` rather than only `owner` is the deliberate half. If an admin could act on
+    # an admin, two admins could remove each other, and - worse - one admin could demote every
+    # other admin and then be the only administrator the owner has left to rely on. A peer is
+    # not somebody you get to overrule.
+    Role.ADMIN: frozenset({Role.MEMBER}),
+    # A member may act on nobody. Written out rather than omitted: an absent key and an empty
+    # value are the same at runtime and completely different to a reader.
+    Role.MEMBER: frozenset(),
+}
+
+
+#: **Which actions require a recent password verification** (RFC 9470 step-up, the 2c-4 gate).
+#:
+#: Phase 3c-1 is the first phase with a destructive action, and the phase-wide DoD requires that
+#: action to reuse ``require_fresh_authentication`` rather than grow a second mechanism. What
+#: belongs *here* is only the policy - **which** actions - because the mechanism (read
+#: ``auth_time`` off the family row, compare against the configured window, answer the RFC 9470
+#: challenge) must have exactly one implementation, and it is in `app/api/deps.py`.
+#:
+#: Why these and not every write. Freshness is not free: every requirement is a password prompt
+#: for an honest user in the middle of their work, and a control that fires constantly is a
+#: control users route around (they stay logged in to a shell session, they keep a tab open, they
+#: pick a shorter password). So it is spent where the damage is **irreversible or total**, and
+#: withheld where the action can be undone by one more request:
+#:
+#: - :attr:`Action.WORKSPACE_DELETE` - unconditional. Every membership and every note in the
+#:   tenant are destroyed and nothing in the API brings them back.
+#: - anything that **grants or revokes `owner`** - see :data:`FRESHNESS_REQUIRED_ROLES`. Granting
+#:   it hands over total control of the tenant, including the ability to delete it; revoking it
+#:   takes a workspace away from the person whose it is. Both are reachable by a thief holding a
+#:   live access token, and both are exactly the move such a thief would make.
+#:
+#: Deliberately **not** required: removing a member, leaving, and any change within
+#: ``member``/``admin``. An evicted member is re-added with one request and their notes were
+#: never touched (3c-1's retention decision), so the action is recoverable; a demoted admin is
+#: re-promoted the same way. The honest statement of the cost: **a thief with a live token can
+#: evict every plain member of a workspace and demote every admin without ever proving they know
+#: the password.** That is accepted, because it is recoverable by an owner who still holds the
+#: workspace - and the owner is what freshness protects.
+FRESHNESS_REQUIRED_ACTIONS: frozenset[Action] = frozenset({Action.WORKSPACE_DELETE})
+
+#: Roles whose **granting or revocation** requires freshness, whatever the action doing it.
+#:
+#: Keyed on the role rather than on the action, because the requirement follows the privilege and
+#: not the endpoint: promoting to `owner`, demoting from `owner` and removing an `owner` are three
+#: different operations and one risk. A per-action table would have to name all three and would
+#: silently miss the fourth the day somebody adds it.
+FRESHNESS_REQUIRED_ROLES: frozenset[Role] = frozenset({Role.OWNER})
 
 
 #: **The role-assignment rules.** actor's role -> the roles that actor may grant to someone else.
@@ -204,9 +380,14 @@ PERMISSIONS: dict[Action, frozenset[Role]] = {
 ASSIGNABLE_ROLES: dict[Role, frozenset[Role]] = {
     # The owner may grant any role, including `owner`. Note what this does NOT say: it does not
     # say the workspace may have two owners, nor that the original owner stops being one.
-    # "Exactly one owner" is a separate invariant, and transfer-of-ownership is a Phase 3c
-    # endpoint; until it exists, the permission is declared here and the invariant that
-    # constrains it is recorded in docs/ROADMAP.md as not yet enforced.
+    #
+    # Phase 3a left a note here saying the invariant constraining this was unenforced. 3c-1
+    # enforces it, and the invariant turned out to be a DIFFERENT one from the one 3a wrote
+    # down: not "exactly one owner" but **at least one owner**. A workspace with two owners is
+    # legitimate and necessary - it is the intermediate state of every ownership transfer, since
+    # there is no transfer endpoint and the flow is "promote a successor, then step down". What
+    # may never happen is a workspace with none, which is enforced as a locked state check (a
+    # 409), not as a permission. The correction is recorded in docs/DEVELOPMENT_LOG.md.
     Role.OWNER: frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER}),
     # An admin may grant `member` and nothing else. Not `admin` (a peer they did not have to
     # convince anybody about), not `owner` (a takeover).
@@ -274,6 +455,79 @@ def may_assign(actor_role: Role, target_role: Role) -> bool:
             f"role {actor_role!r} has no entry in ASSIGNABLE_ROLES; every Role must declare one"
         )
     return target_role in assignable
+
+
+def may_manage(actor_role: Role, target_role: Role) -> bool:
+    """May a caller holding ``actor_role`` act on a membership whose role is ``target_role``?
+
+    The third of three checks a destructive membership action must pass, and the one that needs
+    the target's **current** role rather than the role being requested. A caller must pass all
+    of:
+
+    1. :func:`authorize` for ``MEMBER_ROLE_CHANGE`` or ``MEMBER_REMOVE`` - may they do this kind
+       of thing at all?
+    2. **this** - is the person they are pointing at somebody they may touch?
+    3. :func:`may_assign` for the new role, on a role change only - may they create a membership
+       at that level?
+
+    An admin passes (1) for both actions and fails (2) for an admin or an owner, which is the
+    eviction-and-demotion half of privilege escalation: the endpoint is one the admin is
+    *allowed* to call, so no check on the endpoint can catch it. An admin promoting a member
+    passes (1) and (2) and fails (3) for ``admin`` and ``owner``, which is the promotion half.
+    Three questions, three tables, and no single-table version of this is expressible - the keys
+    are different.
+
+    ``target_role`` is read off the membership row the service just loaded for **this**
+    workspace, never from the request. A caller-supplied "current role" would be an unverified
+    claim deciding an authorization question, which is the same class of mistake as trusting
+    ``sub`` without checking a signature.
+
+    Same deny-by-default shape and the same reason for raising on an undeclared role as
+    :func:`may_assign`: a role missing from the table is a bug, and a bug that silently grants
+    nothing is a bug nobody finds.
+    """
+    manageable = MANAGEABLE_ROLES.get(actor_role)
+    if manageable is None:
+        raise UndeclaredActionError(
+            f"role {actor_role!r} has no entry in MANAGEABLE_ROLES; every Role must declare one"
+        )
+    return target_role in manageable
+
+
+def requires_fresh_authentication(action: Action, *roles_touched: Role) -> bool:
+    """Does this action, aimed at these roles, require a recent password verification?
+
+    A pure function over the two declared sets, so "which actions need freshness?" is answerable
+    from one place and testable exhaustively over ``Action`` x ``Role`` x ``Role`` without a
+    database, an application or a clock.
+
+    ``roles_touched`` is varargs because the three call sites supply different numbers of roles
+    and all of them are "roles this request would grant or take away":
+
+    - a role change supplies **two** - the role being left and the role being taken - so a
+      promotion *to* owner and a demotion *from* owner are both caught by the same rule, with
+      no call site having to remember that it is two cases.
+    - a removal supplies **one**, the role the target holds right now.
+    - a workspace deletion supplies **none**: it is in
+      :data:`FRESHNESS_REQUIRED_ACTIONS` unconditionally, because what it destroys does not
+      depend on anybody's role.
+
+    This function decides **whether**, never **how**. The comparison of ``auth_time`` against the
+    window, and the RFC 9470 401 challenge, are ``require_fresh_authentication`` in
+    `app/api/deps.py` - the 2c-4 mechanism, reused rather than reimplemented. Two definitions of
+    "recently authenticated" would be free to drift, and the one nobody is thinking about is the
+    one that would quietly start treating token rotation as a re-authentication.
+    """
+    if action not in PERMISSIONS:
+        # The same reasoning as `authorize`: an action with no declared policy is a programming
+        # error, and answering "no freshness needed" for one would be a gate that opens when its
+        # input is missing.
+        raise UndeclaredActionError(
+            f"action {action!r} has no entry in PERMISSIONS; every Action must declare a policy"
+        )
+    if action in FRESHNESS_REQUIRED_ACTIONS:
+        return True
+    return any(role in FRESHNESS_REQUIRED_ROLES for role in roles_touched)
 
 
 # ===========================================================================================

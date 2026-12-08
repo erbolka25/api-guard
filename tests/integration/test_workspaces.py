@@ -259,11 +259,106 @@ def _probe_note_list(client: TestClient, tenant: Tenant, actor: Actor):
     )
 
 
+def _probe_member_role_change(client: TestClient, tenant: Tenant, actor: Actor):
+    """Phase 3c-1. A **member -> member** change, which is a no-op change on purpose.
+
+    The probe has to isolate the *coarsest* of the three checks a role change passes - "may this
+    role change anybody's role at all?" - and every other choice of target or new role would
+    confound it with one of the other two:
+
+    - a *member -> admin* change would be refused for an admin caller by `may_assign`, so the
+      cell would read as denied for a reason the matrix does not describe;
+    - anything aimed at the admin or the owner would be refused by `may_manage`;
+    - anything involving `owner` would also trip the freshness gate.
+
+    Re-setting a member's existing role touches none of those: it passes `may_manage` (a member
+    is manageable by both permitted roles) and `may_assign` (both may grant `member`), so what
+    remains is exactly the `PERMISSIONS` cell. It writes no audit row either, which keeps this
+    probe from polluting the audit-count assertions in the same fixture.
+    """
+    return client.patch(
+        f"{WORKSPACES_PATH}/{tenant.workspace_id}/members/{tenant.member.user_id}",
+        json={"role": Role.MEMBER.value},
+        headers=actor.headers,
+    )
+
+
+def _probe_member_remove(client: TestClient, tenant: Tenant, actor: Actor):
+    """A fresh member, added and then removed, so a permitted caller gets a clean 204.
+
+    The newcomer is added as a `member` by the tenant's owner rather than reusing
+    `tenant.member`: the target's role decides `may_manage`, and `member` is the one role both
+    permitted callers may act on - so again the only thing this probe measures is the
+    `PERMISSIONS` cell. A fresh user per call also keeps the probe repeatable, the way
+    `_probe_member_add` does.
+    """
+    newcomer = make_actor(client, f"probe-{uuid.uuid4().hex[:12]}@example.com")
+    added = add_member(
+        client, tenant.owner, tenant.workspace_id, email=newcomer.email, role=Role.MEMBER
+    )
+    assert added.status_code == 201, added.text
+    return client.delete(
+        f"{WORKSPACES_PATH}/{tenant.workspace_id}/members/{newcomer.user_id}",
+        headers=actor.headers,
+    )
+
+
+def _probe_member_leave(client: TestClient, tenant: Tenant, actor: Actor):
+    """The caller removes **themselves**. A second owner is promoted first, for every caller.
+
+    Promoting a spare owner unconditionally - even when the caller is the admin or the member, who
+    do not need one - is what keeps this probe a measurement of one thing. The owner leaving a
+    workspace where they are the only owner is refused by the **last-owner invariant** with a
+    409, which is a state rule and not a permission; a probe that hit it would report
+    `member:leave` as denied for `owner` and the matrix would be read as saying owners may not
+    leave. Doing it for all three callers means the probe has no branch in it, so it cannot be
+    the branch that is wrong.
+
+    The spare owner is promoted by the tenant's own owner, who logged in moments ago inside this
+    test, so the freshness gate on a promotion to `owner` is satisfied by a genuinely recent
+    password verification rather than by anything the harness arranges.
+    """
+    spare = make_actor(client, f"spare-owner-{uuid.uuid4().hex[:10]}@example.com")
+    added = add_member(
+        client, tenant.owner, tenant.workspace_id, email=spare.email, role=Role.OWNER
+    )
+    assert added.status_code == 201, added.text
+    return client.delete(
+        f"{WORKSPACES_PATH}/{tenant.workspace_id}/members/{actor.user_id}",
+        headers=actor.headers,
+    )
+
+
+def _probe_workspace_delete(client: TestClient, tenant: Tenant, actor: Actor):
+    """Delete the whole workspace, confirming it by name.
+
+    The name is read off the fixture (`Tenant.name`, carried for exactly this reason) and not
+    rebuilt from the prefix. A probe that sent the wrong name would get a 409 for every caller
+    including the owner, so the permitted cell would read as denied - which is the failure mode
+    the `confirm_name` control is most likely to cause in a test harness, and it is what happened
+    the first time this probe ran, with `f"Workspace {tenant.name.upper()}"` producing
+    "Workspace WORKSPACE ALPHA".
+
+    Freshness is unconditional here and is satisfied the same way: every actor in the fixture
+    logged in during this test.
+    """
+    return client.request(
+        "DELETE",
+        f"{WORKSPACES_PATH}/{tenant.workspace_id}",
+        json={"confirm_name": tenant.name},
+        headers=actor.headers,
+    )
+
+
 ACTION_PROBES = {
     Action.WORKSPACE_READ: (_probe_workspace_read, 200),
     Action.MEMBER_ADD: (_probe_member_add, 201),
     Action.NOTE_CREATE: (_probe_note_create, 201),
     Action.NOTE_LIST: (_probe_note_list, 200),
+    Action.MEMBER_ROLE_CHANGE: (_probe_member_role_change, 200),
+    Action.MEMBER_REMOVE: (_probe_member_remove, 204),
+    Action.MEMBER_LEAVE: (_probe_member_leave, 204),
+    Action.WORKSPACE_DELETE: (_probe_workspace_delete, 204),
 }
 
 
@@ -1104,21 +1199,47 @@ def test_every_audit_workspace_id_refers_to_a_real_workspace(
     this asserts the property the FK would have given: every workspace_id written by the
     application resolves to a workspace that exists.
 
-    **It is honest about being vacuous for deleted workspaces**, and that is the point rather
-    than a weakness: an audit row whose workspace is gone is exactly what the design exists to
-    preserve. Inside this test's transaction no workspace has been deleted, so every row must
-    resolve.
+    **CORRECTED IN PHASE 3c-1 (2026-12-07).** This test used to scan the *whole table* and its
+    docstring said: *"Inside this test's transaction no workspace has been deleted, so every row
+    must resolve."* That reasoning was wrong in a way nothing could reveal until this phase: the
+    scan covered rows **committed by earlier sessions**, not only this transaction's, and it was
+    true only because nothing in the system had ever been able to delete a committed workspace.
+    3c-1 added `DELETE /api/v1/workspaces/{id}`, and from that moment an orphaned
+    `workspace_id` is the **designed** outcome of an ordinary, authorised action - so the
+    whole-table version of this test would go red for every real deletion and for every
+    `writes_committed` test that performs one. (It went red first for a privilege probe that left
+    one such row behind; see `docs/DEVELOPMENT_LOG.md` 2026-12-07.)
+
+    So the scan is now **scoped to the rows this test's own fixture wrote**, by actor. That is a
+    narrower claim, stated plainly: *every workspace_id the application writes names a workspace
+    that exists at the time of writing.* It is still the property the foreign key would have
+    given, and it is still non-vacuous - `two_tenants` produces `workspace_created` and
+    `member_added` rows for six actors, and the assertion below fails if there are none.
+
+    The complementary half - that an audit row **survives** the workspace it names - is the point
+    of the no-FK decision and is asserted directly in
+    `test_membership_actions.py::test_a_deletion_leaves_the_audit_trail_behind`.
     """
     db_session.expire_all()
-    orphans = list(
+    fixture_actors = [
+        actor.user_id
+        for tenant in (two_tenants.a, two_tenants.b)
+        for actor in tenant.actors
+    ]
+    rows = list(
         db_session.scalars(
-            select(AuditEvent.workspace_id)
-            .where(
+            select(AuditEvent.workspace_id).where(
+                AuditEvent.actor_user_id.in_(fixture_actors),
                 AuditEvent.workspace_id.isnot(None),
-                ~AuditEvent.workspace_id.in_(select(Workspace.id)),
             )
         )
     )
+    assert rows, (
+        "the fixture wrote no workspace-scoped audit events, so this test would pass "
+        "vacuously - the enumeration is broken rather than the property holding"
+    )
+    live = set(db_session.scalars(select(Workspace.id)))
+    orphans = sorted({str(workspace_id) for workspace_id in rows if workspace_id not in live})
     assert orphans == [], f"audit rows name workspaces that do not exist: {orphans}"
 
 

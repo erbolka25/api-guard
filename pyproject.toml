@@ -1,5 +1,12 @@
 [build-system]
-requires = ["setuptools>=75"]
+# >=77 and not >=75, because that is the first release implementing PEP 639 - the
+# `license = "MIT"` / `license-files` pair below. A FLOOR on a build-time requirement, not a
+# pin: nothing in requirements.lock changes, pip resolves it inside the isolated build
+# environment, and setuptools is not installed in .venv at all. The older
+# `license = {text = "MIT"}` form would have avoided the bump and is deprecated by the same
+# PEP, with a removal date - so taking it would mean writing a line whose replacement is
+# already known.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +14,15 @@ name = "api-guard"
 version = "0.1.0"
 description = "Defensive API security learning platform: secure FastAPI reference API + bounded localhost-only security checks."
 readme = "README.md"
+# SPDX expression (PEP 639), with the file itself listed rather than only named. Two reasons
+# this is worth a line in the build metadata rather than being left to the LICENSE file alone:
+# the repository is public (D8), so "may I use this?" is a question a reader has now; and a
+# package whose metadata claims no licence is, by default, all rights reserved - which is the
+# opposite of what the MIT text in LICENSE says. The classifier form
+# (`License :: OSI Approved :: MIT License`) is deliberately NOT used: PEP 639 deprecates it,
+# and two declarations of one fact are two things that can disagree.
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 # Exact pins: reproducible builds, and a dependency only changes when we choose to change it
 # (reviewable supply-chain surface). Bump deliberately, then run the full test suite.

@@ -63,12 +63,28 @@ short-circuit is threat **T5.5**, and the way not to have it is not to write it.
 | `member:add` | ✅ | ✅ | ❌ |
 | `note:create` | ✅ | ✅ | ✅ |
 | `note:list` | ✅ | ✅ | ✅ |
+| `member:role_change` | ✅ | ✅ | ❌ |
+| `member:remove` | ✅ | ✅ | ❌ |
+| `member:leave` | ✅ | ✅ | ✅ |
+| `workspace:delete` | ✅ | ❌ | ❌ |
 
 ### 2.2 Role assignment: who may grant which role
 
 Read as *"a caller holding the row's role may grant the column's role"*.
 
 | Actor's role | may grant `owner` | may grant `admin` | may grant `member` |
+|---|:---:|:---:|:---:|
+| `owner` | ✅ | ✅ | ✅ |
+| `admin` | ❌ | ❌ | ✅ |
+| `member` | ❌ | ❌ | ❌ |
+
+### 2.3 Member management: whose membership may be acted on
+
+Read as *"a caller holding the row's role may change or remove a member who currently holds the column's role"*.
+
+This table is about **somebody else's** membership. Leaving is `member:leave` in §2.1 and is not filtered through here, so the empty `admin` / `admin` cell does not trap an admin in a workspace they would rather leave.
+
+| Actor's role | may act on `owner` | may act on `admin` | may act on `member` |
 |---|:---:|:---:|:---:|
 | `owner` | ✅ | ✅ | ✅ |
 | `admin` | ❌ | ❌ | ✅ |
@@ -89,7 +105,7 @@ policy nobody can verify against behaviour — and
 That control did its job when 3b landed: adding two actions produced sixteen failing tests naming
 the missing expectations, probes and document rows, before any note endpoint was tested at all.
 
-### 2.3 Notes: the object-level policy (Phase 3b)
+### 2.4 Notes: the object-level policy (Phase 3b)
 
 §2.1 answers *"may a caller holding this role do this kind of thing in this workspace?"*. That
 question is **not sufficient for a note**, and the gap between the two is exactly where OWASP
@@ -178,6 +194,10 @@ the rule the decisions came from".
 | Workspace exists, caller is not a member | **404** | nothing — byte-identical to the row above |
 | Caller **is** a member, role lacks the action | **403** | that their role is insufficient — which they could already infer |
 | Caller is a member, may add, may not grant *that role* | **403** | same; the two 403s are indistinguishable |
+| Target `user_id` is not a member of this workspace | **404** | nothing — byte-identical to a user id that belongs to nobody |
+| Caller may act, but the workspace's **state** forbids it (last owner) | **409** | that this workspace has one owner — and only a caller who may already demote them learns it |
+| `confirm_name` does not match | **409** | nothing; the refusal echoes neither the real name nor the submitted one |
+| Authenticated, authorised, password proof too old | **401** + RFC 9470 challenge | that a recent password is required — which a client must be told, or it refreshes forever |
 
 **A non-member must get 404.** If they got 403, the status code would be an *existence oracle*: an
 attacker with any valid account could send workspace ids and sort the answers into "real
@@ -198,6 +218,19 @@ A 404 there would be a lie that breaks clients and sends users to support with t
 question.
 
 In one line: **404 protects existence; 403 is correct once the caller is already known to know.**
+
+**403 before 409, and 403 before 401.** Phase 3c-1 added two statuses that can co-occur with a
+403, and both are ordered behind it deliberately:
+
+- An admin aiming at the last owner gets **403, not 409**. A 409 would tell them the workspace has
+  exactly one owner, which is a fact about its governance that an admin is not otherwise told and
+  that anybody planning a takeover would want first. Authorization runs before the state check, so
+  they are refused for what they are and learn nothing about the count.
+- A caller whose role forbids the action gets **403, not the 401 freshness challenge**, even when
+  their password proof is also stale. Asking somebody to re-enter their password and then refusing
+  them anyway trains them to type it on request, which is the behaviour every credential-phishing
+  attack needs. It costs nothing to order correctly: freshness bounds what a token *thief* may do,
+  and a thief who fails authorization has already been stopped.
 
 Tested by `test_a_user_from_another_tenant_gets_404_identical_to_a_nonexistent_workspace`, which
 compares body **and** headers byte-for-byte with a shared `X-Request-ID` holding constant the one
@@ -230,7 +263,12 @@ probe address existence against any workspace id at all.
 | Output allow-lists | `app/schemas/workspace.py` | `test_workspaces.py` §3 |
 | Role vocabulary enforced by the database | `CHECK` in migration `0009` | `test_the_role_check_constraint_matches_the_role_enum` |
 | One membership per user per workspace | `UNIQUE` in migration `0009` | `test_adding_an_existing_member_returns_409...` |
-| Least privilege on the new tables | migration `0009` (`SELECT, INSERT` only) | `test_database_privileges.py` |
+| *(actor role, target's role)* → may act on | `app/core/permissions.py` (`MANAGEABLE_ROLES`) | `tests/unit/test_permissions.py` |
+| *(action, roles touched)* → needs a recent password | `app/core/permissions.py` (`requires_fresh_authentication`) | `tests/unit/test_permissions.py`, `test_membership_actions.py` §4 |
+| Step-up gate itself (`auth_time` from the DB) | `app/api/deps.py` (`require_fresh_authentication`, 2c-4) | `test_auth_freshness.py`, `test_membership_actions.py` §4 |
+| "At least one owner", under concurrency | `workspace_service._lock_owner_memberships` (`SELECT … FOR UPDATE`) | `test_last_owner_concurrency.py` |
+| Deliberate confirmation on an irreversible flow | `app/schemas/workspace.py` (`WorkspaceDeleteConfirmation`) | `test_membership_actions.py` §6 |
+| Least privilege on the membership tables | migrations `0008`, `0011` | `test_database_privileges.py` |
 
 **Routes contain no authorization decisions and never query `workspaces` or
 `workspace_memberships`** — asserted by `test_routes_do_not_query_workspace_tables_directly`,
@@ -240,19 +278,78 @@ prevented by there being nothing in the route to omit, not by care.
 The cost, stated: a reader of a route file cannot see what the rules *are*, only that there are
 some. Read this document and the matrix, then read the test that says no route bypasses it.
 
+3c-1 widened that cost in one specific way worth naming. The freshness gate is handed to the
+service as a **callable** rather than declared as a route dependency, because the decision depends
+on which roles the request touches and the route does not know them. So a reader of
+`workspaces.py` cannot see that deleting a workspace requires a recent password either — the
+requirement is in `app/core/permissions.py`, the wiring is in `app/api/deps.py`, and the
+enforcement is in the service. The alternative (`Depends(require_fresh_authentication)` on the
+route) would be visible in the signature and would run *before* authorization, which is the
+ordering §4 explains must not happen.
+
+### 5.1 The confirmation on workspace deletion, and what it is not
+
+`DELETE /workspaces/{id}` requires a body: `{"confirm_name": "<the workspace's exact name>"}`.
+
+**What it is for (OWASP API6, sensitive business flows).** A `DELETE` with an empty body is one
+request away from being sent by a mis-wired client, a double-clicked button, a retried script or a
+request forged from another origin, and the result is unrecoverable — the cascade takes every
+membership and every note with it. Requiring the caller to reproduce the name of the thing makes
+the request impossible to send *by accident* while leaving it entirely possible to send on purpose.
+
+**What it is not: a second credential.** Every member of the workspace knows the name. It is not
+authentication, not authorization and not a secret, and it is listed here rather than in the
+authorization table for that reason. The controls that stop an *attacker* are `owner`-only
+authorization and the freshness gate; this one stops a mistake. Treating it as a factor is the
+misreading this paragraph exists to prevent — which is why a non-owner sending the **correct** name
+still gets 403, and a stranger sending the correct name still gets 404, both asserted as tests.
+
+Two details: whitespace around the value is trimmed (a name copied out of a UI brings a trailing
+space often enough that refusing it would teach users the control is broken rather than careful),
+and case is **not** folded (that is where "delete the workspace called Production" starts matching
+"production"). A mismatch is **409**, not 422: the body was well-formed and was processed, and what
+failed was a comparison against the resource's current state. A missing, blank or wrong-typed field
+is a shape error and really is 422.
+
 ---
 
-## 6. Defence in depth on the new tables
+## 6. Defence in depth on the membership tables
 
-The application's database role (`apiguard_app`, decision D7) holds **`SELECT` and `INSERT` only**
-on both new tables — no `UPDATE`, no `DELETE`. That is not a reflection of the schema; it is
-derived from what the code actually does, and in Phase 3a the code changes no roles and removes no
-members because those endpoints are 3c.
+The application's database role (`apiguard_app`, decision D7) is granted from what the code
+actually does, table by table, and each grant is added by the migration that needs it (D10). The
+two tables of this area now stand at:
 
-The consequence is worth stating plainly: **a fully compromised application process cannot
-promote anybody, evict anybody or delete a tenant**, because the credential it holds is not
-permitted to. When 3c lands, widening those grants is a reviewed line in a migration and a visible
-diff in `test_database_privileges.py`.
+| Table | `apiguard_app` holds | Added by | Because |
+|---|---|---|---|
+| `workspaces` | `SELECT`, `INSERT`, `DELETE` | 0008, 0011 | create, read, and `DELETE /workspaces/{id}`. **No `UPDATE`** — there is no rename endpoint |
+| `workspace_memberships` | `SELECT`, `INSERT`, `UPDATE`, `DELETE` | 0008, 0011 | add, read, change a role, remove a member — and `SELECT … FOR UPDATE`, which needs `UPDATE` |
+
+Phase 3a could say that *a fully compromised application process cannot promote anybody, evict
+anybody or delete a tenant, because the credential it holds is not permitted to*. **That sentence
+is no longer true, and this is where it stopped being true.** 3c-1 gave the runtime role `UPDATE`
+and `DELETE` on memberships and `DELETE` on workspaces, because the endpoints it added cannot work
+without them. The honest replacement:
+
+- A compromised process **can** now rewrite any membership and delete any workspace. What it
+  cannot do is anything the schema still withholds: it cannot `UPDATE` or `DELETE` an audit row
+  (the append-only trigger, enforced rather than advisory because the grant is `INSERT` + `SELECT`
+  only), it cannot alter a schema, and it cannot delete a user.
+- `workspaces` deliberately has **no `UPDATE`**, and that absence is load-bearing twice over: the
+  obvious reason is that no endpoint renames a workspace, and the second is that `workspaces.name`
+  is the value `confirm_name` compares against (§5). A role that could rewrite the name could
+  defeat the deletion confirmation by renaming the target to whatever it had already typed. It is
+  also why the last-owner lock is taken on the **membership** rows and not on the workspace row:
+  locking the workspace would have required exactly this grant, for a lock and nothing else.
+- One privilege fact is worth knowing because it is counter-intuitive and was established by
+  experiment rather than assumed (migration 0011): **`ON DELETE CASCADE` needs no privilege on the
+  child table.** PostgreSQL runs referential actions as internal triggers that do not re-check the
+  caller's rights, so `DELETE ON workspaces` is in effect the right to destroy every membership
+  and every note that depends on a workspace — even though the role holds no `DELETE` on `notes`
+  at all. A reader auditing this role's grants would otherwise conclude that notes are safe from
+  it.
+- The second experimental finding: **`SELECT … FOR UPDATE` requires the `UPDATE` privilege
+  specifically.** `SELECT` + `DELETE` is refused. So a lock is not a read, as far as the grant map
+  is concerned — and in this case it cost nothing, because the role change needs `UPDATE` anyway.
 
 ---
 
@@ -260,23 +357,51 @@ diff in `test_database_privileges.py`.
 
 Written down because a security document that lists only what works is a marketing document.
 
-- **Owner invariants.** Nothing enforces "exactly one owner per workspace". An owner may grant
-  `owner` (§2.2), there is no constraint, and there is no transfer-of-ownership endpoint. **Phase
-  3c.**
-- **Demotion and removal.** No endpoints, and no grants — so not reachable even by a compromised
-  process.
-- **Workspace rename and deletion.** No endpoints. Deletion is the action whose grant should be
-  the most deliberately reviewed when it arrives, because of the audit-trail interaction in §8.
-- **Note-level authorization** is **done** (Phase 3b, §2.3) — kept in this list as a pointer
-  rather than deleted, because "where did note authorization go?" is a question somebody will ask
-  of this section. What it did *not* close is below.
+Closed by Phase 3c-1, and kept here as pointers rather than deleted, because "where did that go?"
+is a question somebody will ask of this section:
+
+- **Owner invariants** are **enforced** — but not the invariant 3a wrote down here. 3a said
+  "exactly one owner per workspace"; the right invariant is **at least one**, because a workspace
+  with two owners is the legitimate intermediate state of every ownership transfer. Enforced as a
+  locked state check that returns 409 (§4), not as a permission, and demonstrated under real
+  concurrency in `test_last_owner_concurrency.py`.
+- **Demotion, removal and workspace deletion** are **enforced**, with grants (§6), the role ×
+  target × requested-role matrix (§2), the confirmation on deletion (§5) and step-up freshness on
+  the owner-touching half of them.
+- **Freshness (`auth_time`) on destructive actions** is **wired in**, reusing 2c-4's
+  `require_fresh_authentication` rather than a second mechanism — which is why the gate is passed
+  into the service as a callable instead of declared on the route: the decision depends on the
+  roles involved, which the route does not know.
+- **Note-level authorization** is **done** (Phase 3b, §2.4). What it did *not* close is below.
+
+Still not enforced:
+
+- **No transfer-of-ownership endpoint.** Ownership moves in two requests — promote a successor,
+  then step down or leave — and the window between them is a workspace with two owners, which is
+  a state anybody looking at the data must expect to see. A single endpoint would be atomic and
+  would be a second place where `owner` is granted; deliberately not built.
+- **A removed member's notes are kept, and their private notes are then unreachable by
+  anybody.** Accepted risk **R10** in `docs/THREAT_MODEL.md`. The alternative — deleting them —
+  would make eviction a content-destruction tool available in one request to anybody who can
+  evict, so this is the lesser cost, but it is a real one: the rows exist, are backed up, and are
+  readable by no API caller until the member is re-added.
+- **A workspace deletion writes one audit event, not one per evicted member.** So a member who
+  asks "why did I lose access?" finds a `workspace_deleted` event and a count, not a row about
+  themselves. The alternative lets one request write unboundedly many rows into an append-only
+  table.
+- **Nothing rate-limits destructive actions specifically.** An owner may demote, evict and delete
+  as fast as the general limiter allows. An availability and blast-radius concern, not an
+  authorization one.
+- **No undo, and no soft delete.** A deleted workspace is gone, with its notes. The audit trail
+  survives and says what was destroyed and how much of it, which is a record rather than a
+  recovery. `confirm_name` (§5) is the whole of the protection against doing it by accident.
 - **Note-level authorization has no per-note sharing.** A note is private or workspace-wide;
   there is no "share with these three people". That is a third access model beside membership and
   visibility, and three models that can each grant access is how a system becomes unable to
   answer "who can see this?". If it is ever wanted it should **replace** `visibility`, not join
   it.
 - **No permission flags on a note response** (`can_edit`, `can_delete`). A client must infer its
-  rights from §2.3 or discover them from a 403. Deliberate: a per-row rendering of the policy
+  rights from §2.4 or discover them from a 403. Deliberate: a per-row rendering of the policy
   would be a second implementation of it, free to disagree with `NOTE_PERMISSIONS` the day
   somebody computes it with one conjunct missing. A later phase could add it **generated from the
   same table**.
@@ -285,17 +410,15 @@ Written down because a security document that lists only what works is a marketi
   of *what* a note used to say — only of visibility changes and deletions. A note that was
   defamatory and then edited cannot be reconstructed from this system.
 - **A workspace-visible note cannot be corrected by anybody but its author**, even by the owner,
-  even for a typo (§2.3). The moderation path is deletion. Accepted, and the reasoning is that an
+  even for a typo (§2.4). The moderation path is deletion. Accepted, and the reasoning is that an
   editable-by-admin note makes attribution unreliable.
-- **Freshness (`auth_time`) on destructive actions.** The roadmap requires the first destructive
-  action to reuse the 2c-4 step-up gate. Phase 3a has no destructive action — adding a member is
-  additive — so the gate is not wired in here. It lands with 3c, reusing
-  `require_fresh_authentication`, not a second mechanism.
 - **A per-user cap on workspace creation.** Any authenticated caller may create workspaces without
   limit beyond rate limiting. An availability concern (API4) rather than an authorization one.
-- **Membership concurrency is reasoned, not demonstrated.** Two simultaneous adds of the same user
-  race on `uq_workspace_memberships_user_workspace`; the argument that a unique index is the only
-  atomic arbiter is demonstrated for `users` in `test_register_concurrency.py` and inherited here.
+- **Concurrent *additions* are reasoned, not demonstrated.** Two simultaneous adds of the same
+  user race on `uq_workspace_memberships_user_workspace`; the argument that a unique index is the
+  only atomic arbiter is demonstrated for `users` in `test_register_concurrency.py` and inherited
+  here. Concurrent *demotions and removals* are no longer in this category — they are
+  demonstrated, 20 runs, in `test_last_owner_concurrency.py`.
 
 ---
 
@@ -371,7 +494,7 @@ is that users write to it constantly.
 - **`by_moderator`** — derived (`not is_author`) and stored anyway, because a stored flag is
   queryable in one predicate while an inference has to be re-derived, and re-derived wrongly.
 - **`visibility` at the moment of deletion** — the field that makes the decision *checkable*. The
-  policy permits a moderator delete only for a workspace-visible note (§2.3) and the note is gone
+  policy permits a moderator delete only for a workspace-visible note (§2.4) and the note is gone
   afterwards, so without this a `by_moderator=True` row would be indistinguishable from the one
   case the policy forbids.
 

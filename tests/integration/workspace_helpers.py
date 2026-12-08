@@ -66,6 +66,14 @@ class Tenant:
     """One workspace and the three members that cover every role in it."""
 
     workspace_id: uuid.UUID
+    #: The workspace's name, carried on the fixture rather than reconstructed by each test.
+    #:
+    #: Added in 3c-1 because `DELETE /workspaces/{id}` requires the name as a confirmation
+    #: (OWASP API6), so a test that wants to delete a tenant needs it. Carrying it is better than
+    #: letting each test rebuild `f"Workspace {prefix.upper()}"`: a second copy of the naming
+    #: scheme would make renaming the fixture a change that breaks tests in a way that looks like
+    #: the confirmation control failing, which is the most confusing failure available here.
+    name: str
     owner: Actor
     admin: Actor
     member: Actor
@@ -193,7 +201,8 @@ def build_tenant(client: TestClient, prefix: str) -> Tenant:
     fails at setup with the real status code in the message.
     """
     owner = make_actor(client, f"{prefix}-owner@example.com")
-    workspace_id = create_workspace(client, owner, f"Workspace {prefix.upper()}")
+    name = f"Workspace {prefix.upper()}"
+    workspace_id = create_workspace(client, owner, name)
 
     admin = make_actor(client, f"{prefix}-admin@example.com")
     response = add_member(client, owner, workspace_id, email=admin.email, role=Role.ADMIN)
@@ -203,4 +212,191 @@ def build_tenant(client: TestClient, prefix: str) -> Tenant:
     response = add_member(client, owner, workspace_id, email=member.email, role=Role.MEMBER)
     assert response.status_code == 201, response.text
 
-    return Tenant(workspace_id=workspace_id, owner=owner, admin=admin, member=member)
+    return Tenant(
+        workspace_id=workspace_id, name=name, owner=owner, admin=admin, member=member
+    )
+
+
+# ------------------------------------------------------------------ the destructive three (3c-1)
+#
+# None of these asserts a status code, for the reason `add_member` already records: most of the
+# tests using them are about the *refusal*, and a helper that asserted success would be unusable
+# for exactly the cases that matter.
+
+#: Response bodies for the 3c-1 refusals, as constants, so a test asserts against the same string
+#: the route sends.
+MEMBER_NOT_FOUND_DETAIL = "Member not found"
+LAST_OWNER_DETAIL = "A workspace must always have at least one owner"
+NAME_MISMATCH_DETAIL = "The confirmation does not match this workspace's name"
+
+
+def change_member_role(
+    client: TestClient,
+    actor: Actor,
+    workspace_id: uuid.UUID,
+    target_user_id: uuid.UUID,
+    *,
+    role: Role | str,
+    **kwargs: object,
+):
+    """PATCH a member's role. ``role`` accepts a raw string so a test can send an invalid one."""
+    headers = {**actor.headers, **(kwargs.pop("headers", None) or {})}
+    body = kwargs.pop("json", None)
+    if body is None:
+        body = {"role": role.value if isinstance(role, Role) else role}
+    return client.patch(
+        f"{WORKSPACES_PATH}/{workspace_id}/members/{target_user_id}",
+        json=body,
+        headers=headers,
+        **kwargs,
+    )
+
+
+def remove_member(
+    client: TestClient,
+    actor: Actor,
+    workspace_id: uuid.UUID,
+    target_user_id: uuid.UUID,
+    **kwargs: object,
+):
+    """DELETE a membership. The target may be the actor themselves - that is "leave"."""
+    headers = {**actor.headers, **(kwargs.pop("headers", None) or {})}
+    return client.delete(
+        f"{WORKSPACES_PATH}/{workspace_id}/members/{target_user_id}",
+        headers=headers,
+        **kwargs,
+    )
+
+
+def delete_workspace(
+    client: TestClient,
+    actor: Actor,
+    workspace_id: uuid.UUID | str,
+    *,
+    confirm_name: str,
+    **kwargs: object,
+):
+    """DELETE a workspace with its name as the confirmation.
+
+    Sent through ``client.request("DELETE", ...)`` rather than ``client.delete(...)``, because
+    httpx's ``delete`` convenience method takes no ``json`` argument at all - a DELETE with a body
+    is unusual enough that the library makes you say so explicitly. Worth a note rather than a
+    silent workaround: that friction in a mainstream HTTP client is the same friction the
+    endpoint's own docstring records as the cost of putting the confirmation in a DELETE body
+    rather than inventing a POST.
+    """
+    headers = {**actor.headers, **(kwargs.pop("headers", None) or {})}
+    body = kwargs.pop("json", None)
+    if body is None:
+        body = {"confirm_name": confirm_name}
+    return client.request(
+        "DELETE",
+        f"{WORKSPACES_PATH}/{workspace_id}",
+        json=body,
+        headers=headers,
+        **kwargs,
+    )
+
+
+def promote_a_second_owner(client: TestClient, tenant: Tenant, email: str) -> Actor:
+    """Register somebody and make them a **second owner** of ``tenant``. Returns them.
+
+    The arrangement every last-owner test needs: the invariant refuses the removal or demotion of
+    the *only* owner, so a test about anything else an owner can do has to put a spare owner in
+    place first.
+
+    Two requests, both real endpoints - add as a member, then promote - rather than adding them as
+    an owner directly. Both paths exist and are permitted; this one is used because it is the
+    ownership-transfer flow the API actually documents, so every test built on this helper also
+    exercises that flow rather than a shortcut around it.
+    """
+    newcomer = make_actor(client, email)
+    added = add_member(
+        client, tenant.owner, tenant.workspace_id, email=newcomer.email, role=Role.MEMBER
+    )
+    assert added.status_code == 201, added.text
+    promoted = change_member_role(
+        client, tenant.owner, tenant.workspace_id, newcomer.user_id, role=Role.OWNER
+    )
+    assert promoted.status_code == 200, promoted.text
+    return newcomer
+
+
+@dataclass(frozen=True)
+class ManagedTenant:
+    """One workspace with **two** members at every role: three actors and three targets.
+
+    The arrangement the Phase 3c-1 matrix needs, and the reason it is six people rather than
+    three is the `admin` / `admin` cell. With one member per role, "an admin acts on an admin"
+    can only be the admin acting on **themselves** - which is a different question with a
+    different answer (`MEMBER_LEAVE` permits every role to remove themselves), so a three-person
+    fixture cannot tell "an admin may not demote a peer" from "an admin may not demote
+    themselves" and would report one policy while exercising the other.
+
+    So every actor is `tenant.actor_for(role)` and every target is `target_for(role)`, and the two
+    are never the same person. The self cases are tested separately and named as such.
+
+    **A second owner is part of the fixture, not an afterthought.** The last-owner invariant
+    refuses the demotion or removal of the *only* owner with a 409, so without a spare owner every
+    cell aimed at `owner` would come back 409 and the matrix would read as "nobody may act on an
+    owner" - a state rule misreported as a permission. The invariant gets its own tests, where it
+    is the subject rather than the noise.
+    """
+
+    tenant: Tenant
+    co_owner: Actor
+    co_admin: Actor
+    co_member: Actor
+
+    @property
+    def workspace_id(self) -> uuid.UUID:
+        return self.tenant.workspace_id
+
+    @property
+    def name(self) -> str:
+        return self.tenant.name
+
+    def actor_for(self, role: Role) -> Actor:
+        """The caller holding ``role``."""
+        return self.tenant.actor_for(role)
+
+    def target_for(self, role: Role) -> Actor:
+        """Somebody **else** holding ``role``, for an action to be aimed at."""
+        return {
+            Role.OWNER: self.co_owner,
+            Role.ADMIN: self.co_admin,
+            Role.MEMBER: self.co_member,
+        }[role]
+
+
+def build_managed_tenant(client: TestClient, prefix: str) -> ManagedTenant:
+    """`build_tenant`, plus a second person at each role. **Built through the real endpoints.**
+
+    Every step is an HTTP request, for the reason `build_tenant` records at length: a fixture that
+    INSERTed membership rows would build its state through a path no user can take, so the
+    arrangement could succeed in states the API cannot produce and the tests would assert
+    behaviour on impossible data.
+
+    The second owner is added **as an owner** through `POST .../members` rather than added as a
+    member and promoted. Both paths exist and both are permitted; this one is used here because it
+    is one request instead of two and because member-add does not consult the freshness gate - so
+    a fixture built under a test's fake clock cannot fail at setup for a reason that has nothing
+    to do with what the test is about. The promote-then-step-down flow is exercised where it is
+    the subject: `promote_a_second_owner` and the transfer tests.
+    """
+    tenant = build_tenant(client, prefix)
+
+    def add(email: str, role: Role) -> Actor:
+        actor = make_actor(client, email)
+        response = add_member(
+            client, tenant.owner, tenant.workspace_id, email=actor.email, role=role
+        )
+        assert response.status_code == 201, response.text
+        return actor
+
+    return ManagedTenant(
+        tenant=tenant,
+        co_owner=add(f"{prefix}-co-owner@example.com", Role.OWNER),
+        co_admin=add(f"{prefix}-co-admin@example.com", Role.ADMIN),
+        co_member=add(f"{prefix}-co-member@example.com", Role.MEMBER),
+    )

@@ -36,6 +36,7 @@ import sys
 
 from app.core.permissions import (
     ASSIGNABLE_ROLES,
+    MANAGEABLE_ROLES,
     NOTE_PERMISSIONS,
     PERMISSIONS,
     ROLE_ORDER,
@@ -46,6 +47,7 @@ from app.core.permissions import (
     authorize,
     authorize_note,
     may_assign,
+    may_manage,
 )
 
 #: The markers delimiting the generated region. Comments, so they render as nothing, and matched
@@ -98,6 +100,26 @@ def render() -> str:
     lines.append("|---|" + "|".join([":---:"] * len(roles)) + "|")
     for actor_role in roles:
         cells = " | ".join(_cell(may_assign(actor_role, target)) for target in roles)
+        lines.append(f"| `{actor_role.value}` | {cells} |")
+
+    lines += [
+        "",
+        "### 2.3 Member management: whose membership may be acted on",
+        "",
+        'Read as *"a caller holding the row\'s role may change or remove a member who currently '
+        'holds the column\'s role"*.',
+        "",
+        "This table is about **somebody else's** membership. Leaving is `member:leave` in §2.1 "
+        "and is not filtered through here, so the empty `admin` / `admin` cell does not trap an "
+        "admin in a workspace they would rather leave.",
+        "",
+    ]
+    lines.append(
+        "| Actor's role | " + " | ".join(f"may act on `{role.value}`" for role in roles) + " |"
+    )
+    lines.append("|---|" + "|".join([":---:"] * len(roles)) + "|")
+    for actor_role in roles:
+        cells = " | ".join(_cell(may_manage(actor_role, target)) for target in roles)
         lines.append(f"| `{actor_role.value}` | {cells} |")
 
     return "\n".join(lines)
@@ -196,8 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     DOCUMENT.write_text(updated, encoding="utf-8", newline="\n")
     print(
-        f"{DOCUMENT} updated ({len(PERMISSIONS)} actions, {len(ASSIGNABLE_ROLES)} roles, "
-        f"{len(NOTE_PERMISSIONS)} note cells)"
+        f"{DOCUMENT} updated ({len(PERMISSIONS)} actions, {len(ASSIGNABLE_ROLES)} assignment "
+        f"rows, {len(MANAGEABLE_ROLES)} management rows, {len(NOTE_PERMISSIONS)} note cells)"
     )
     return 0
 

@@ -100,12 +100,24 @@ class AuditEventType:
     # visibility change exposes content that was private to an entire workspace.
     NOTE_DELETED = "note_deleted"
     NOTE_VISIBILITY_CHANGED = "note_visibility_changed"
+    # Phase 3c-1. The destructive membership and tenant actions, and the first events in this
+    # project that record one user's authority being *taken away* rather than granted.
+    #
+    # All three are audited with no exemption argued, which is a change of emphasis worth
+    # naming: the note events next door had to justify themselves against volume, because a user
+    # writes notes all day. Nobody changes a colleague's role all day. These are rare, they are
+    # destructive, and two of them act on somebody else's access - so the volume argument that
+    # exempted `note_created` has nothing to weigh here.
+    MEMBER_ROLE_CHANGED = "member_role_changed"
+    MEMBER_REMOVED = "member_removed"
+    WORKSPACE_DELETED = "workspace_deleted"
 
 
 #: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
 #: this tuple and the constraint lines up - ``0004_audit_events.py`` for the first five,
-#: ``0009_workspaces_and_memberships.py`` for the two workspace events, and ``0010_notes.py``
-#: for the two note events; each drops and re-adds the constraint with the full list.
+#: ``0009_workspaces_and_memberships.py`` for the two workspace events, ``0010_notes.py``
+#: for the two note events, and ``0011_destructive_membership_actions.py`` for the three
+#: destructive ones; each drops and re-adds the constraint with the full list.
 #: The constraint is re-created rather than widened because PostgreSQL has no
 #: ``ALTER ... CHECK``; that is the cost of a CHECK over an ENUM, and it is the cheaper cost.
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
@@ -118,6 +130,9 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.MEMBER_ADDED,
     AuditEventType.NOTE_DELETED,
     AuditEventType.NOTE_VISIBILITY_CHANGED,
+    AuditEventType.MEMBER_ROLE_CHANGED,
+    AuditEventType.MEMBER_REMOVED,
+    AuditEventType.WORKSPACE_DELETED,
 )
 
 EVENT_TYPE_MAX_LENGTH = 50

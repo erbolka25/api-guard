@@ -10,6 +10,7 @@ planned for Phase 5 checks that property mechanically.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -361,3 +362,54 @@ def require_fresh_authentication(
 
 
 FreshCaller = Annotated[AuthenticatedCaller, Depends(require_fresh_authentication)]
+
+
+def get_freshness_gate(
+    caller: CurrentCaller,
+    db: Annotated[Session, Depends(get_db)],
+    now: Annotated[datetime, Depends(get_now)],
+    max_age: Annotated[timedelta, Depends(get_max_auth_age)],
+) -> Callable[[], None]:
+    """The same freshness check as :data:`FreshCaller`, **deferred** until the service asks for it.
+
+    Phase 3c-1. Needed because the destructive membership actions have a freshness requirement
+    that depends on data the route does not have and must not fetch: whether a role change
+    touches ``owner`` depends on the target's **current** role, which lives on a membership row,
+    and no route in this project is allowed to query the membership tables
+    (``test_routes_do_not_query_workspace_tables_directly``). A declared
+    ``Depends(require_fresh_authentication)`` can only be unconditional, so it cannot express
+    "fresh only when this request would hand over a workspace".
+
+    **One mechanism, two call shapes.** The closure below calls
+    :func:`require_fresh_authentication` itself, with the same session, the same clock and the
+    same configured window - so there is exactly one definition of "recently authenticated", one
+    reader of ``auth_time``, and one RFC 9470 challenge. The thing that varies is *when* it is
+    consulted, not *what* it decides. That is the whole reason this is a deferred call rather
+    than a second gate: 2c-4's warning was that two freshness mechanisms would be free to drift,
+    and the one nobody is thinking about is the one that would start treating token rotation as a
+    re-authentication.
+
+    The route hands this callable to the service, which invokes it exactly when
+    :func:`~app.core.permissions.requires_fresh_authentication` says the policy demands it. So
+    the route still contains no decision, and the service - which must not know about HTTP -
+    calls an opaque callable rather than raising a status code.
+
+    **The cost, stated because it is real:** the freshness requirement is no longer visible in
+    the route's signature. A reviewer reading `app/api/v1/workspaces.py` sees that a gate is
+    *available* to the service, not which calls will trip it. What replaces the lost visibility
+    is the policy table in `app/core/permissions.py` and
+    ``test_the_freshness_policy_covers_every_action``, which enumerates the whole product of
+    actions and roles - a stronger artifact than a decorator, but one you have to go and read.
+
+    The dependency is resolved on **every** such request, which means ``get_current_caller`` has
+    already run and the caller is authenticated before the service sees them. Only the
+    ``auth_time`` comparison is deferred; nothing about authentication is.
+    """
+
+    def gate() -> None:
+        require_fresh_authentication(caller, db, now, max_age)
+
+    return gate
+
+
+FreshnessGate = Annotated[Callable[[], None], Depends(get_freshness_gate)]

@@ -58,20 +58,33 @@ change", and a 404 there would be a lie about an object the caller can see in th
 
 The rule, as in `authorization_service`: **404 protects existence; 403 is correct once the caller
 is already known to know.**
+
+A note on the cursor, because 3b left a debt here and 3c-1 paid it
+-----------------------------------------------------------------
+This module used to carry its own copy of the keyset codec - the third copy in the project - and
+said so in a comment that called it the one piece of debt the phase knowingly added. It is now
+`app.core.pagination`, imported below and re-exported for the route. The reason it was worth
+extracting is in that module: the decoder's job is to funnel four exception types into one so a
+malformed cursor cannot become a 500, and a control like that should exist once and be tested
+once. The existing pagination tests were not changed, which is the evidence the extraction
+preserved behaviour.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from sqlalchemy import Select, or_, select, tuple_
 from sqlalchemy.orm import Session
 
+from app.core.pagination import (
+    Cursor,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+)
 from app.core.permissions import (
     Action,
     NoteAction,
@@ -92,10 +105,31 @@ from app.services.authorization_service import authorize_action
 
 logger = logging.getLogger(__name__)
 
+#: `Cursor`, `InvalidCursorError`, `encode_cursor` and `decode_cursor` are re-exported from
+#: `app.core.pagination`, so `app/api/v1/notes.py` imports its whole cursor vocabulary from the
+#: service it calls rather than from two modules.
+__all__ = [
+    "DEFAULT_LIMIT",
+    "MAX_LIMIT",
+    "Cursor",
+    "InvalidCursorError",
+    "NoteAccess",
+    "NoteNotFoundError",
+    "NotePermissionDeniedError",
+    "create_note",
+    "decode_cursor",
+    "delete_note",
+    "encode_cursor",
+    "list_notes",
+    "read_note",
+    "update_note",
+    "visible_notes_statement",
+]
+
+#: This endpoint's page sizes. Per-endpoint policy, deliberately not shared with the codec -
+#: see `app.core.pagination` for the distinction between a mechanism and a decision.
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
-
-_CURSOR_SEPARATOR = "|"
 
 
 class NoteNotFoundError(Exception):
@@ -288,64 +322,6 @@ def authorize_note_action(
     return access
 
 
-# ------------------------------------------------------------------ keyset cursor
-#
-# A third copy of this codec, after `security_events_service` and `workspace_service`.
-#
-# That is recorded rather than hidden, and it is the one piece of debt this phase knowingly adds.
-# The case for extracting it is real - a decoder whose failure mode is "an unexpected exception
-# type escapes as a 500" should exist once and be tested once. The case against doing it *here*
-# is that it would rewrite two already-tested services during the phase whose subject is object
-# authorization, and a refactor of working pagination is not what this phase should be reviewed
-# for. Flagged for the owner as a follow-up; see the report and the development log.
-
-
-@dataclass(frozen=True)
-class Cursor:
-    """A decoded keyset position: the note's ``created_at`` and ``id``."""
-
-    created_at: datetime
-    note_id: uuid.UUID
-
-
-class InvalidCursorError(Exception):
-    """The cursor could not be decoded. Carries no detail; see the route."""
-
-
-def encode_cursor(created_at: datetime, note_id: uuid.UUID) -> str:
-    """Opaque continuation token: base64 of ``<iso8601>|<uuid>``.
-
-    Opaque **by contract, not by obscurity** - anybody can decode it and nothing is protected by
-    their not doing so. Deliberately **not signed**: the query is scoped to the authenticated
-    caller whatever the cursor says, so the worst a forged cursor can do is move the caller's own
-    window within the notes they may already see. Signing it would add key management to protect
-    nothing, and would imply the value is trusted.
-    """
-    raw = f"{created_at.isoformat()}{_CURSOR_SEPARATOR}{note_id}"
-    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-def decode_cursor(cursor: str) -> Cursor:
-    """Parse a cursor, or raise :class:`InvalidCursorError`.
-
-    Every failure mode becomes one exception, because the caller answers the same way for all of
-    them and a decoder that raised three types would eventually let one escape as a 500 - which
-    is both an availability bug and, since a 500 is distinguishable from a 422, an oracle.
-    """
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        raw = base64.urlsafe_b64decode(cursor + padding).decode("utf-8")
-        timestamp, _, note_id = raw.partition(_CURSOR_SEPARATOR)
-        parsed_time = datetime.fromisoformat(timestamp)
-        parsed_id = uuid.UUID(note_id)
-    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError) as exc:
-        raise InvalidCursorError from exc
-
-    if parsed_time.tzinfo is None:
-        parsed_time = parsed_time.replace(tzinfo=UTC)
-    return Cursor(created_at=parsed_time, note_id=parsed_id)
-
-
 # ------------------------------------------------------------------ the four operations
 
 
@@ -436,7 +412,7 @@ def list_notes(
     )
     if cursor is not None:
         statement = statement.where(
-            tuple_(Note.created_at, Note.id) < tuple_(cursor.created_at, cursor.note_id)
+            tuple_(Note.created_at, Note.id) < tuple_(cursor.timestamp, cursor.row_id)
         )
 
     rows = db.execute(statement).all()

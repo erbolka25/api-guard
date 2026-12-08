@@ -89,6 +89,28 @@ changes and nothing when only the text does, so "this route is audited" is true 
 not of every call to it. The inventory test asserts the route **has** an audited path;
 ``test_a_title_only_edit_writes_no_audit_event`` asserts the other half deliberately rather than
 by omission.
+
+Phase 3c-1: all three destructive actions are audited, and the volume argument does not apply
+-------------------------------------------------------------------------------------------
+``member_role_changed``, ``member_removed`` and ``workspace_deleted`` are audited with **no
+exemption argued**, which is a different posture from the note events above and worth stating so
+it does not read as inconsistency.
+
+The two exemptions in this module (``token_refreshed``, ``note_created``) were both bought by a
+volume argument: the operation is legitimate, constant, and would bury the rows that mean
+something. Nothing here is constant. Nobody changes a colleague's role all day, nobody is evicted
+from a workspace all day, and a workspace is deleted once. Two of the three act on **somebody
+else's access** rather than on the actor's own, and all three are irreversible in a way an edit is
+not - so the "the row itself is the record" argument that exempted ``note_created`` has nothing to
+stand on either: after a removal the membership row does not exist, and after a deletion neither
+does the workspace.
+
+The asymmetry that remains, and it is deliberate: **a workspace deletion writes ONE event, not
+one per evicted member.** The cascade removes every membership without going through
+``remove_member``, so there are no ``member_removed`` rows for the people who lost access.
+``WorkspaceDeletedMetadata`` records how many there were; it does not record who. Named in
+`docs/SECURITY_ARCHITECTURE.md` §7 as a limitation, because an investigator reading the trail of
+one user's access would see it end with no event explaining why.
 """
 
 from __future__ import annotations
@@ -262,6 +284,101 @@ class NoteVisibilityChangedMetadata(_Metadata):
     to_visibility: str
 
 
+class MemberRoleChangedMetadata(_Metadata):
+    """Whose role changed, from what, to what.
+
+    **Both ends of the change, not just the new role.** ``MemberAddedMetadata`` records only the
+    role granted, which is right there - before the event there was no membership, so there was
+    no previous value. Here there was one, and a row that recorded only ``to_role`` could not
+    answer the question this event exists for: *did this workspace acquire an owner, or lose
+    one?* A trail of ``to_role=admin`` events cannot tell a promotion from a demotion, and the
+    demotion is the one that strips somebody of access.
+
+    ``from_role`` is read off the membership row **before** it is written to, in the same
+    transaction, so it is the value the change actually replaced rather than a value the caller
+    asserted. The caller never sends ``from_role`` - the request body carries only the new role -
+    which is deliberate: a client-supplied "previous" value would be an unverified claim sitting
+    in an append-only table, and an attacker who could choose it could make a promotion look like
+    a demotion.
+
+    The actor is ``actor_user_id`` on the row, and ``member_user_id`` is the person whose access
+    changed. The two are the same for a self-demotion, which is the second half of the
+    ownership-transfer flow and is intended rather than a degenerate case.
+
+    No email address, for the reasons ``MemberAddedMetadata`` sets out at length: an id resolves
+    to the live ``users`` row and goes stale correctly when that row is deleted, while an address
+    would be a frozen copy of somebody else's personal data in a table with no deletion path
+    (accepted risk R6).
+    """
+
+    member_user_id: str
+    from_role: str
+    to_role: str
+
+
+class MemberRemovedMetadata(_Metadata):
+    """Who was removed, whether they removed themselves, and the role they held at removal.
+
+    ``by_self`` is the field that separates two events the API deliberately serves through **one
+    endpoint**: a member leaving a workspace, and somebody being evicted from it. Those are the
+    same HTTP request with a different ``user_id`` in the path, and they are completely different
+    facts about the workspace - one is a person's own decision, the other is an administrative
+    act against them. Without this flag an investigation would have to re-derive it by comparing
+    ``actor_user_id`` with ``member_user_id``, which is an inference somebody will eventually
+    re-derive wrongly. It is stored for the same reason ``NoteDeletedMetadata.by_moderator`` is.
+
+    ``role_at_removal`` is the evicted member's role at the moment the membership stopped
+    existing, and it is what makes the authorization decision checkable afterwards. The policy
+    lets an admin remove members and nobody else (``MANAGEABLE_ROLES``), and the membership row
+    is gone once this has happened - so without this field a ``member_removed`` event written by
+    an admin would be indistinguishable from the one case the policy forbids. Exactly the job
+    ``NoteDeletedMetadata.visibility`` does for a moderator delete.
+
+    What is deliberately **not** here: how many notes the removed member left behind. The notes
+    are not touched by a removal (decision 3c-1: a removal is reversible and deleting content
+    would not be), so there is no destruction to record - and a count would invite a reader to
+    believe the removal had done something to them.
+    """
+
+    member_user_id: str
+    by_self: bool
+    role_at_removal: str
+
+
+class WorkspaceDeletedMetadata(_Metadata):
+    """How much was destroyed: the number of memberships and notes the cascade removed.
+
+    This is the only metadata in this project that records a **quantity of other people's
+    data**, and it is here because workspace deletion is the only action in the API that destroys
+    content belonging to users who did not ask for it. The `notes` rows are gone, the
+    `workspace_memberships` rows are gone, and the `workspaces` row is gone; afterwards the
+    **only** thing in the database that says any of it existed is this event. A
+    ``workspace_deleted`` row that recorded nothing but "a workspace was deleted" could not
+    answer "how bad was that?", which is the first question asked about an irreversible action.
+
+    Both counts are read inside the deleting transaction, before the ``DELETE`` - so they are the
+    state that was actually destroyed, not an estimate and not a later re-count that would find
+    nothing.
+
+    **The workspace's name is not recorded**, consistently with ``workspace_created``: it is
+    user-supplied text, it can be changed, and a copy frozen in an append-only table would be a
+    second place a workspace's name lives. The handle a reader needs is ``workspace_id``, which is
+    on the row and joins this event to every other event from that tenant - including the
+    ``workspace_created`` that opened it. That join is what the no-foreign-key decision (§8 of
+    `docs/SECURITY_ARCHITECTURE.md`) exists to protect: these rows outlive their workspace, which
+    is the whole point of them.
+
+    Neither count names a user, so this row says how much was lost without saying whose it was.
+    The ``member_removed`` events that a removal would have written are **absent** for a cascade -
+    nothing issues them - and that is a real limitation rather than an oversight: deleting a
+    workspace ends everybody's membership and writes one event, not N. It is recorded in
+    `docs/SECURITY_ARCHITECTURE.md` §7 rather than hidden here.
+    """
+
+    member_count: int
+    note_count: int
+
+
 METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.USER_REGISTERED: NoMetadata,
     AuditEventType.LOGIN_SUCCEEDED: NoMetadata,
@@ -276,6 +393,9 @@ METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.MEMBER_ADDED: MemberAddedMetadata,
     AuditEventType.NOTE_DELETED: NoteDeletedMetadata,
     AuditEventType.NOTE_VISIBILITY_CHANGED: NoteVisibilityChangedMetadata,
+    AuditEventType.MEMBER_ROLE_CHANGED: MemberRoleChangedMetadata,
+    AuditEventType.MEMBER_REMOVED: MemberRemovedMetadata,
+    AuditEventType.WORKSPACE_DELETED: WorkspaceDeletedMetadata,
 }
 
 

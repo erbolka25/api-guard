@@ -86,16 +86,33 @@ EXPECTED_GRANTS: dict[str, set[str]] = {
     # Phase 3a, granted by migration 0009. SELECT serves the read and list endpoints; INSERT
     # creates a workspace and adds a member.
     #
-    # NO UPDATE and NO DELETE on either, and that is the privilege model doing real work rather
-    # than mirroring the schema. Renaming a workspace, changing a member's role, removing a
-    # member and deleting a workspace are all Phase 3c endpoints that do not exist yet - so
-    # until they do, a compromised application process **cannot promote anybody, evict anybody
-    # or delete a tenant**, because the credential it holds is not permitted to. When 3c lands,
-    # widening these two lines is a reviewed change in a migration and a visible diff here,
-    # which is the point of deriving grants from what the code actually does rather than from
-    # what the table could support.
-    "workspaces": {"SELECT", "INSERT"},
-    "workspace_memberships": {"SELECT", "INSERT"},
+    #
+    # **Phase 3c-1 widened both, by migration 0011.** The 3a comment that used to stand here said
+    # that a compromised application process could not promote anybody, evict anybody or delete a
+    # tenant, because the credential was not permitted to - and that when 3c landed, widening
+    # these two lines would be "a reviewed change in a migration and a visible diff here". This
+    # is that diff.
+    #
+    #   workspaces             + DELETE - DELETE /workspaces/{id}. Still NO UPDATE: there is no
+    #                                     rename endpoint, so UPDATE would be a privilege with no
+    #                                     caller - and with an obvious use for an attacker, since
+    #                                     the name is what `confirm_name` is compared against.
+    #   workspace_memberships  + UPDATE - PATCH .../members/{user_id}, one column.
+    #                          + DELETE - DELETE .../members/{user_id} (removal, and leaving).
+    #
+    # UPDATE on `workspace_memberships` is ALSO what makes the last-owner row lock possible, and
+    # that was measured rather than assumed: PostgreSQL refuses `SELECT ... FOR UPDATE` to a role
+    # holding only SELECT, INSERT and DELETE (so does FOR SHARE, and FOR KEY SHARE). The probe is
+    # in docs/DEVELOPMENT_LOG.md, 2026-12-07.
+    #
+    # The honest statement of what the `workspaces` DELETE buys an attacker who holds this
+    # credential: a cascade is executed by internal referential-integrity triggers that do NOT
+    # check the deleting role's privileges on the child tables, so ONE `DELETE FROM workspaces`
+    # destroys every membership and every note in that tenant whatever the rows above say. Also
+    # measured in the same probe. `audit_events` staying SELECT+INSERT is what keeps it from
+    # being quiet.
+    "workspaces": {"SELECT", "INSERT", "DELETE"},
+    "workspace_memberships": {"SELECT", "INSERT", "UPDATE", "DELETE"},
     # Phase 3b, granted by migration 0010. **All four, and this is the first table where the
     # runtime role can destroy user data.**
     #
