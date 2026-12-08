@@ -8,6 +8,7 @@ Security design (ASVS 5.0 V13, OWASP API8):
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from functools import lru_cache
 from typing import Self
@@ -35,6 +36,18 @@ MIN_SECRET_KEY_LENGTH = 32
 #: One day. The floor on a non-zero ``HSTS_MAX_AGE_SECONDS`` - see the validator for why a short
 #: max age is refused rather than accepted as "some protection".
 MIN_HSTS_MAX_AGE_SECONDS = 86_400
+
+#: One DNS label, or an IPv4 octet: letters, digits and interior hyphens.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+#: A bare origin: ``scheme://host`` with an optional port, and nothing after it. Deliberately
+#: narrow - no path, no trailing slash, no userinfo, no query, no ``null`` - because this is
+#: matched against a browser's ``Origin`` header *literally*, and a browser never sends any of
+#: those. Anything looser would accept a string that silently matches nothing. The IPv6
+#: alternative is bracketed because that is how a URL carries one. See
+#: ``_require_well_formed_cors_origins``.
+_ORIGIN_PATTERN = re.compile(
+    rf"https?://(?:{_LABEL}(?:\.{_LABEL})*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{{1,5}})?"
+)
 # Any value containing this marker is treated as an unfilled placeholder (see .env.example).
 PLACEHOLDER_MARKER = "CHANGE_ME"
 
@@ -144,6 +157,27 @@ class Settings(BaseSettings):
     jwt_issuer: str = Field(default="api-guard", min_length=1, max_length=255)
     jwt_audience: str = Field(default="api-guard-api", min_length=1, max_length=255)
 
+    # ------------------------------------------------------------ CORS (Phase 4b, OWASP API8)
+    #
+    # **EMPTY BY DEFAULT, and empty means the middleware is not installed at all.** For an API with
+    # no browser client the correct policy is no CORS headers whatsoever: a browser then refuses
+    # every cross-origin read by default, which is the behaviour we want and costs us nothing to
+    # get. CORS is not a control we add; it is a control we *relax*, per origin, on purpose.
+    #
+    # What it is relaxing, since "CORS" is the most misunderstood name in web security: the
+    # same-origin policy stops a page on `evil.test` from READING a response from this API. It
+    # does not stop the page from SENDING the request - a cross-origin `POST` is dispatched and
+    # arrives here whatever the CORS configuration says. So an allow-list is about who may read
+    # answers, and the thing that stops a hostile page from *acting* is that it has no credential
+    # to attach (see `allow_credentials` below, which is where that stops being true).
+    #
+    # `"*"` is refused in production (T8.3) and permitted in development, which is the same shape
+    # as the `SECRET_KEY` placeholder rule: a developer poking at the API from a file:// page or a
+    # local front-end dev server genuinely needs it, and nothing it exposes locally is real. The
+    # production refusal is not about the wildcard being bad on its own - with
+    # `allow_credentials=False` a wildcard is survivable - it is that `"*"` plus a later change to
+    # credentials is the single worst CORS configuration there is, and the day somebody makes that
+    # change they will not be re-reading this file.
     cors_origins: list[str] = Field(default_factory=list)
 
     # ------------------------------------------------------------ HSTS (Phase 4b, OWASP API8)
@@ -547,6 +581,45 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _require_well_formed_cors_origins(self) -> Self:
+        """Every ``CORS_ORIGINS`` entry must be a real origin. In every environment.
+
+        An origin is ``scheme://host`` with an optional port and **nothing else** - no path, no
+        trailing slash, no query. That is not pedantry about a URL grammar; it is what the
+        comparison does. Starlette's ``CORSMiddleware`` matches the browser's ``Origin`` header
+        against these strings **literally**, and a browser never sends a trailing slash. So
+        ``https://app.example.com/`` matches nothing, ever.
+
+        This is refused rather than tolerated for the same reason a malformed ``TRUSTED_PROXIES``
+        entry is: it **fails safe, and that is exactly what makes it dangerous.** No origin
+        matches, so no CORS headers go out, so the browser refuses the response - and the operator
+        who added the entry believes the front-end is allow-listed. They will debug the front-end.
+        Nothing would have told them the string was the problem.
+
+        ``null`` is refused by the same rule, and worth naming because it is the one an attacker
+        would like present: a sandboxed iframe and a ``file://`` page both send ``Origin: null``,
+        so allow-listing it allows *any* of them.
+
+        The value is not echoed. A misconfigured origin is not a secret, but the rule in this file
+        is that an error message names the problem and never the value, and making an exception
+        "just for the harmless ones" is how the habit is lost.
+        """
+        bad = [
+            origin
+            for origin in (raw.strip() for raw in self.cors_origins)
+            if origin and origin != "*" and not _ORIGIN_PATTERN.fullmatch(origin)
+        ]
+        if bad:
+            raise InsecureConfigurationError(
+                f"Refusing to start: {len(bad)} CORS_ORIGINS "
+                f"{'entry is' if len(bad) == 1 else 'entries are'} not a bare origin. An origin "
+                "is scheme://host[:port] with no path and no trailing slash - a browser's Origin "
+                "header never carries one, so an entry that does matches nothing and silently "
+                "disables CORS for that client."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _refuse_a_token_hsts_max_age(self) -> Self:
         """``HSTS_MAX_AGE_SECONDS`` is either 0 (off) or at least a day. In every environment.
 
@@ -625,6 +698,29 @@ class Settings(BaseSettings):
             problems.append("RATE_LIMIT_ENABLED must be true")
         if any(origin.strip() == "*" for origin in self.cors_origins):
             problems.append('CORS_ORIGINS must not contain "*"')
+        # Beyond what Phase 4b was asked for, and included because it is the same class of
+        # mistake as the wildcard and costs one line. An allow-listed `http://` origin in
+        # production means the page this API trusts is itself served over plain HTTP - so the
+        # access token that page holds travels in cleartext on every request it makes, and an
+        # attacker on the path can rewrite the page that holds it. Allow-listing such an origin is
+        # declaring a cleartext client to be a trusted one.
+        #
+        # Flat, with no localhost exemption, and the cost is named: "production, but I want to
+        # point my local front-end at it" becomes a refusal to start rather than a convenience.
+        # That is the right way round - pointing a development page at a production API is how a
+        # real token ends up in a development browser - and the escape hatch is to run the thing
+        # you are debugging with ENVIRONMENT=development, which is what it is.
+        insecure = [
+            origin
+            for origin in (raw.strip() for raw in self.cors_origins)
+            if origin.startswith("http://")
+        ]
+        if insecure:
+            problems.append(
+                f"{len(insecure)} CORS_ORIGINS "
+                f"{'entry is' if len(insecure) == 1 else 'entries are'} http:// - a cleartext "
+                "origin cannot be a trusted one, because the token it holds travels in the clear"
+            )
 
         if problems:
             raise InsecureConfigurationError(

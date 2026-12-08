@@ -119,13 +119,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(
         RequestBodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes
     )
+    # CORS, reviewed rather than assumed (Phase 4b, OWASP API8 / threat T8.3). Every argument
+    # below is a keyword this call does or does not pass, and the reasoning for each is in
+    # `app/core/config.py` next to `cors_origins` and `CORS_*`.
+    #
+    # Installed only when an origin is configured, which is the default: with no browser client,
+    # the correct CORS policy is **no CORS headers at all**, and a middleware that answered
+    # preflights for an API nobody calls from a browser would be a mechanism with no user.
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.cors_origins,  # explicit allow-list; "*" rejected in prod
+            # FALSE, and stated explicitly rather than left to Starlette's default. This API
+            # authenticates with a bearer token in the `Authorization` header, which a browser
+            # sends because the page's JavaScript put it there - not because it is ambient
+            # credential state. So `allow_credentials` buys nothing here and costs the single
+            # most dangerous CORS combination: with it true, a browser attaches cookies and
+            # HTTP-auth to a cross-origin request and acts on the response, which turns every
+            # state-changing endpoint into a CSRF target for any allow-listed origin (and, if an
+            # origin allow-list is ever widened by a wildcard subdomain, for whoever takes over a
+            # forgotten name). Passing it as a literal `False` means the day somebody needs
+            # cookies, the diff says so. See CLAUDE.md-style rule: a default that matters is not
+            # a default, it is a decision.
+            allow_credentials=False,
+            # Enumerated, never `["*"]`. This is the full method set the API uses; PUT, HEAD,
+            # TRACE and OPTIONS-as-a-route are absent because no route implements them, and a
+            # preflight for one is refused rather than pre-approved for a route that may exist
+            # later and may not have thought about it.
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            # Enumerated for the same reason. `Authorization` and `Content-Type` are what a
+            # client must send; `X-Request-ID` is accepted because a client may supply its own
+            # (validated in `RequestIdMiddleware`). A wildcard here would pre-approve any header
+            # a future route decided to read.
             allow_headers=["Authorization", "Content-Type", REQUEST_ID_HEADER],
-            expose_headers=[REQUEST_ID_HEADER],
+            # What a browser's JavaScript is allowed to READ back. Without this list a response
+            # header exists on the wire and is invisible to the client.
+            #   X-Request-ID  the id a user quotes in a bug report - useless if unreadable
+            #   Retry-After   sent with every 429 and every 503. A client that cannot read it
+            #                 can only guess when to retry, and the usual guess is "immediately",
+            #                 which makes a load-shedding response generate load. Exposing it is
+            #                 the client-side half of a control this API already implements.
+            expose_headers=[REQUEST_ID_HEADER, "Retry-After"],
         )
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(SecurityHeadersMiddleware, policy=app.state.security_header_policy)
