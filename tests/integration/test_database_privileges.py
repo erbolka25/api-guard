@@ -22,6 +22,16 @@ survivable: a table added by a later migration whose grants nobody remembered to
 here as a red test naming the table, rather than as a `permission denied` in production. It
 fails in both directions - a table with too much is as much a finding as one with too little.
 
+As of Phase 3c-2 the inventory is **two** maps, because PostgreSQL reports table-level and
+column-level grants through different catalog views. `users` now grants `INSERT` and `UPDATE`
+per column, so that `is_platform_admin` is unwritable by the credential the application runs
+under (decision D2) - and `information_schema.table_privileges`, which this file used to read
+alone, does not mention a column grant at all. A reader of that view by itself would conclude
+the application cannot write to `users`. Both maps are asserted as equality, and the group is
+rounded out by **behavioural** refusals: the forbidden `UPDATE` and `INSERT` statements are
+really sent as `apiguard_app` and really refused, because a catalog assertion says the map has
+the shape we wrote down while a refused statement is what an attacker actually meets.
+
 **3. The start-up check.** That the application verifies its own role at boot, and that
 production refuses while development warns.
 
@@ -54,6 +64,7 @@ from app.db.privileges import (
     read_role_facts,
 )
 from app.main import create_app
+from app.models.user import User
 from tests.conftest import make_settings
 
 pytestmark = pytest.mark.integration
@@ -71,10 +82,19 @@ pytestmark = pytest.mark.integration
 # re-assert every grant, so it repaired a role somebody had widened; a migration runs once and
 # cannot. So the equality assertion below is now the only thing that notices an extra privilege.
 EXPECTED_GRANTS: dict[str, set[str]] = {
-    # SELECT resolves the subject of every authenticated request; INSERT is registration;
-    # UPDATE is the needs_rehash() upgrade on login. No DELETE - nothing in the application
-    # deletes a user.
-    "users": {"SELECT", "INSERT", "UPDATE"},
+    # **SELECT only, at table level, as of Phase 3c-2 (migration 0012).**
+    #
+    # This row used to read `{"SELECT", "INSERT", "UPDATE"}` and the change is the phase's main
+    # control, not a narrowing of convenience: `INSERT` and `UPDATE` are now granted
+    # **per column**, so `is_platform_admin` is unwritable by the credential the application runs
+    # under. `information_schema.table_privileges` does not report column-level grants, so they
+    # are asserted separately in EXPECTED_COLUMN_GRANTS below - and that pair of maps is now what
+    # "the application may write to users" means.
+    #
+    # SELECT stays table-level deliberately. The application reads every column of `users`,
+    # `is_platform_admin` included - that read is how `require_platform_admin` decides. Reading
+    # the flag is the control; writing it is the threat.
+    "users": {"SELECT"},
     # SELECT is the revocation check on every refresh, INSERT a new session, UPDATE a
     # revocation, DELETE the purge command.
     "refresh_token_families": {"SELECT", "INSERT", "UPDATE", "DELETE"},
@@ -131,6 +151,78 @@ EXPECTED_GRANTS: dict[str, set[str]] = {
 # Tables that must grant the runtime role NOTHING AT ALL. alembic_version is read only by
 # alembic, as the owner; the application has no business knowing the schema version.
 EXPECTED_NO_GRANTS = {"alembic_version"}
+
+
+#: **The column-level grants** (Phase 3c-2, migration 0012): (table, privilege) -> columns.
+#:
+#: A separate map from EXPECTED_GRANTS because PostgreSQL exposes the two through different
+#: catalog views, and that difference is a trap worth naming: a reader of
+#: `information_schema.table_privileges` alone sees `users` with SELECT and concludes the
+#: application cannot write to it at all. Both maps are asserted as equality, so the pair is the
+#: inventory and neither half can drift unnoticed.
+#:
+#: Written out here as well as in the migration for the reason the table map is: each is
+#: checkable on its own, and a disagreement between them fails a test, which is the direction
+#: this duplication is wanted in.
+EXPECTED_COLUMN_GRANTS: dict[tuple[str, str], set[str]] = {
+    # `auth_service.register_user`. `id` is here because the UUID is generated in Python
+    # (`default=uuid.uuid4`), so the INSERT names the column; `email` and `password_hash` are
+    # the account. Nothing else: every other column has a server default, and those defaults are
+    # what make a new account active and NON-ADMIN by omission rather than by assertion.
+    ("users", "INSERT"): {"id", "email", "password_hash"},
+    # `password_hash` is `auth_service.authenticate_user`'s needs_rehash() upgrade - the one
+    # write the application makes to an existing user row.
+    #
+    # `updated_at` is not a call site at all: `User.updated_at` carries `onupdate=func.now()`, so
+    # SQLAlchemy puts the column in **every** UPDATE it emits on this table. Without it the
+    # password_hash upgrade above is refused. Measured, not reasoned - the probe is in
+    # docs/DEVELOPMENT_LOG.md (2026-12-07).
+    #
+    # `is_active` has **no application writer**, and is the one entry in this inventory without a
+    # call site. It is granted because the suite's six deactivation arrangements write it as the
+    # runtime role (the 2026-12-02 decision recorded at the top of this package's conftest), and
+    # they cannot escalate: a second connection on the owner's credential cannot see an
+    # uncommitted row. Named here rather than hidden, with the follow-up in docs/ROADMAP.md.
+    ("users", "UPDATE"): {"password_hash", "is_active", "updated_at"},
+}
+
+#: Writes to `users` the runtime role may **never** make: the statement, and the reason the
+#: privilege is withheld. Parametrised into a behavioural test below - each statement is really
+#: run and really refused - because a catalog assertion and a refused statement are two different
+#: claims, and only the second one is what an attacker meets.
+#:
+#: The statements are **literals**, like `ERASE_THE_AUDIT_TRAIL` above, rather than built from a
+#: column name at test time. Partly because Ruff's `S608` is enabled and f-string SQL is banned
+#: in this project whatever its source; mostly because a literal is what a reviewer can read and
+#: compare against the migration's column lists without running anything.
+#:
+#: No `WHERE` clause on any of them, deliberately: each must be refused before it can match a
+#: row, so a refusal cannot be mistaken for "there happened to be nothing to update".
+#: `permission denied` is raised at planning time, and the transaction is rolled back regardless.
+UNWRITABLE_USER_COLUMNS: dict[str, tuple[str, str]] = {
+    # The phase's reason for existing (decision D2 / threat T3.4).
+    "is_platform_admin": (
+        "UPDATE users SET is_platform_admin = true",
+        "decision D2: platform-admin privilege is granted only by a local operator command "
+        "running as the schema owner, never by anything the API's credential can do",
+    ),
+    # Not asked for by the brief and withheld on the same principle: there is no change-address
+    # endpoint, and the address is what login resolves, so an UPDATE privilege on it would be
+    # account takeover for anybody holding the application credential.
+    "email": (
+        "UPDATE users SET email = 'nobody@example.com'",
+        "there is no change-address endpoint, and the address is what login resolves - so this "
+        "privilege would be account takeover for anybody holding the credential",
+    ),
+    "created_at": (
+        "UPDATE users SET created_at = now()",
+        "an account's creation time is a recorded fact; nothing rewrites one",
+    ),
+    "id": (
+        "UPDATE users SET id = gen_random_uuid()",
+        "an identity is immutable; nothing in the system re-keys a user row",
+    ),
+}
 
 
 # ------------------------------------------------------------------ 1. the attack, re-run
@@ -267,6 +359,139 @@ def test_the_runtime_role_has_no_grant_at_all_on(
     connection: Connection, table_name: str
 ) -> None:
     assert table_name not in _granted(connection)
+
+
+def _granted_columns(connection: Connection) -> dict[tuple[str, str], set[str]]:
+    """Column-level grants, from the view that reports them.
+
+    `information_schema.column_privileges` lists a row per (column, privilege) - including the
+    ones implied by a table-level grant, which is why this is filtered to the privileges that are
+    granted per column and nowhere else. Without that filter, `SELECT` (still table-level on
+    `users`) would appear here as seven column rows and the equality assertion would be comparing
+    two different kinds of fact.
+    """
+    rows = connection.execute(
+        text("""
+            SELECT table_name, privilege_type, column_name
+            FROM information_schema.column_privileges
+            WHERE table_schema = 'public' AND grantee = current_user
+        """)
+    ).all()
+    table_level = _granted(connection)
+    granted: dict[tuple[str, str], set[str]] = {}
+    for table_name, privilege, column_name in rows:
+        if privilege in table_level.get(table_name, set()):
+            # Implied by the table-level grant; it is asserted by EXPECTED_GRANTS instead.
+            continue
+        granted.setdefault((table_name, privilege), set()).add(column_name)
+    return granted
+
+
+def test_the_runtime_role_holds_exactly_the_expected_column_grants(
+    connection: Connection,
+) -> None:
+    """The other half of the inventory (Phase 3c-2). Equality, in both directions.
+
+    A column added to a grant by hand is as much a finding as a column missing from one: the
+    whole purpose of migration 0012 is that `is_platform_admin` is not in the UPDATE list, and a
+    subset check in either direction would pass for a role that had been widened back to the
+    table.
+
+    This test and `test_the_runtime_role_holds_exactly_the_expected_grants` are a **pair**. Either
+    one alone can be satisfied by a privilege model that is wrong in the way the other one
+    catches - table-level UPDATE restored would empty this map, and column grants revoked
+    entirely would leave this map empty too while the table map still looked right.
+    """
+    assert _granted_columns(connection) == EXPECTED_COLUMN_GRANTS
+
+
+@pytest.mark.parametrize(
+    ("statement", "reason"),
+    [UNWRITABLE_USER_COLUMNS[column] for column in sorted(UNWRITABLE_USER_COLUMNS)],
+    ids=sorted(UNWRITABLE_USER_COLUMNS),
+)
+def test_the_runtime_role_cannot_update(
+    db_session: Session, statement: str, reason: str
+) -> None:
+    """**The permanent test for decision D2, and the one an attacker would meet.**
+
+    Behavioural rather than declarative: the statement is really sent, as `apiguard_app`, and
+    PostgreSQL really refuses it. A catalog assertion says the grant map has the shape we wrote
+    down; this says the database acts on it. Those are different claims, and the second is the
+    one that matters - the first would still pass if PostgreSQL's column-privilege enforcement
+    worked differently from the way we assumed.
+
+    **Why this is stronger than `extra="forbid"` alone.** The schema layer refuses a *field in a
+    request body*, which stops the mass-assignment bug (T3.4) at the edge and is the right
+    control there. It cannot constrain code: a future ORM path that writes the column - a new
+    admin endpoint, a management helper, a `model_dump()` into a `User`, an innocent `setattr` in
+    a service - passes through no Pydantic model at all, so no amount of `extra="forbid"` is
+    consulted. Nor does SQL reached through injection see a schema. Here the refusal comes from
+    the privilege system, so it holds for **any** statement the process can be made to issue,
+    whatever code path reached it.
+
+    The two layers are independent, which is the point: neither relies on the other being
+    correct. The same shape as migration 0005's append-only trigger standing behind the absence
+    of a DELETE grant on `audit_events`.
+
+    The message is asserted and not only the exception type, for the reason group 1 states: a
+    statement that failed because of a typo, a missing column or a type mismatch would also
+    "raise something", and a privilege test that passes for the wrong reason reports a control
+    that is not there. Each value in the statement is a literal of the column's own type, so the
+    only thing left to refuse it is the privilege.
+    """
+    with pytest.raises(DBAPIError) as raised:
+        db_session.execute(text(statement))
+    assert "permission denied for table users" in str(raised.value), (
+        f"{statement!r} must be refused by privilege ({reason}), not by something else: "
+        f"{raised.value}"
+    )
+    db_session.rollback()
+
+
+def test_the_runtime_role_cannot_insert_a_platform_admin(db_session: Session) -> None:
+    """The INSERT half of D2, which is as much "settable" as the UPDATE half.
+
+    Not in the original brief for this phase, and closed anyway: a compromised application
+    process does not need to promote an existing account when it can create an account that is
+    **born** promoted. Before migration 0012 this statement succeeded as `apiguard_app` - the
+    probe is in docs/DEVELOPMENT_LOG.md (2026-12-07) - and `extra="forbid"` had nothing to say
+    about it, because no request body is involved.
+
+    `id` is supplied because the column has no server default (the UUID is generated in Python),
+    and without it this would be refused by a NOT NULL violation instead - a refusal for the
+    wrong reason, which is the failure mode this file's docstring warns about.
+    """
+    with pytest.raises(DBAPIError) as raised:
+        db_session.execute(
+            text("""
+                INSERT INTO users (id, email, password_hash, is_platform_admin)
+                VALUES (gen_random_uuid(), 'minted-admin@example.com', 'x', true)
+            """)
+        )
+    assert "permission denied for table users" in str(raised.value), (
+        f"an INSERT naming is_platform_admin must be refused by privilege: {raised.value}"
+    )
+    db_session.rollback()
+
+
+def test_the_writes_the_application_really_makes_are_still_permitted(
+    db_session: Session, user: User
+) -> None:
+    """Non-vacuity, and the direction that is easy to forget.
+
+    Every assertion above is a refusal, and a privilege model that granted the application
+    *nothing* would satisfy all of them while breaking registration and login. So the two writes
+    the code actually makes are exercised here through the **ORM**, which is what production
+    emits - including the `updated_at` column that `onupdate=func.now()` adds to every UPDATE and
+    that nothing in the application mentions by name.
+
+    `user` comes from the `register` fixture, so the INSERT half has already happened through the
+    real endpoint by the time this body runs; the assertion below is the UPDATE half.
+    """
+    user.password_hash = "$argon2id$v=19$m=19456,t=2,p=1$" + "x" * 22
+    db_session.flush()  # the ORM's own UPDATE: SET password_hash=..., updated_at=now()
+    db_session.rollback()
 
 
 def test_every_table_in_the_schema_is_accounted_for(connection: Connection) -> None:

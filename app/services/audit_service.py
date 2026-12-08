@@ -105,6 +105,22 @@ not - so the "the row itself is the record" argument that exempted ``note_create
 stand on either: after a removal the membership row does not exist, and after a deletion neither
 does the workspace.
 
+Phase 3c-2: one READ is audited, and it is the only one
+-------------------------------------------------------
+``admin_audit_read`` breaks the rule every other entry in this module follows - that an audit
+event records a change - and the exception is argued in full on
+:class:`AdminAuditReadMetadata`. The short form: ``GET /api/v1/admin/audit-events`` is the only
+endpoint in the API that reads rows belonging to everybody, so the access *is* the event; and it
+is the reader of the mechanism that makes every other privileged action reviewable, so it is the
+one actor whose behaviour nothing else in the system would describe. The volume argument that
+bought the two exemptions below does not apply to it: platform administrators are few, the call
+is deliberate, and a per-user rate limit plus a freshness requirement bound how many rows one
+reader can write per hour by configuration rather than by their enthusiasm.
+
+``platform_admin_granted`` and ``platform_admin_revoked`` are the first events here with a
+**NULL actor by design** rather than by anonymisation: their writer is a local operator command,
+not an authenticated request, so there is no user id to record and none is invented.
+
 The asymmetry that remains, and it is deliberate: **a workspace deletion writes ONE event, not
 one per evicted member.** The cascade removes every membership without going through
 ``remove_member``, so there are no ``member_removed`` rows for the people who lost access.
@@ -379,6 +395,104 @@ class WorkspaceDeletedMetadata(_Metadata):
     note_count: int
 
 
+class PlatformAdminChangedMetadata(_Metadata):
+    """Who was promoted or demoted. **One schema for two event types**, deliberately.
+
+    Both ``platform_admin_granted`` and ``platform_admin_revoked`` carry exactly this, and they
+    share a class rather than having one each because the fields are the same fact - *whose
+    platform-admin flag moved* - and the direction is already the ``event_type``. Two identical
+    classes would be two places to add a field to, and the day somebody added it to one the two
+    events would disagree about their own shape.
+
+    ``actor_user_id`` on these rows is **NULL**, and that is the design rather than missing data.
+    The writer is `app/scripts/platform_admin.py`, a local command run with the schema owner's
+    credential: there is no authenticated API caller, so there is no user id to attribute it to.
+    Inventing one - the target, say, or the first platform admin - would put a false actor in an
+    append-only table, which is worse than an honest absence. A NULL actor here therefore means
+    "an operator, at the database", and `GET /api/v1/admin/audit-events` returns it as such.
+
+    What identifies the operator instead is **outside the database**: who holds
+    ``MIGRATION_DATABASE_URL``, and the shell history or CI log of the machine the command ran
+    on. That is a real limitation of this event and it is recorded in
+    `docs/SECURITY_ARCHITECTURE.md` rather than papered over - an audit row that cannot name the
+    person responsible answers "what happened" and not "who did it".
+
+    ``target_user_id`` duplicates ``resource_id`` on the row, and the duplication is on purpose:
+    ``resource_id``/``resource_type`` are the generic pivot columns every event uses, while a
+    reader of the metadata alone - a JSONB query, a log line, the admin endpoint's response -
+    should not have to know that *this* event's resource happens to be the promoted user.
+
+    No email address, for the reason ``MemberAddedMetadata`` sets out at length: an id resolves
+    to the live ``users`` row and goes stale correctly when that row is deleted, while an address
+    would be a frozen copy of personal data in a table with no deletion path (accepted risk R6).
+    The script takes an email, resolves it to an id, and records the id.
+    """
+
+    target_user_id: str
+
+
+class AdminAuditReadMetadata(_Metadata):
+    """One platform administrator's read of the audit trail. **The only audited READ.**
+
+    Why a read is audited here when no other read in this project is
+    ----------------------------------------------------------------
+    Every other audited event is a change of state, and that is not an accident of taste: a read
+    leaves the system as it found it, reads are the highest-volume thing an API does, and an
+    audit table that grew with reads would bury the events that mean something (the argument that
+    exempted ``token_refreshed`` and ``note_created``). ``GET /users/me/security-events`` writes
+    nothing, and should not.
+
+    This endpoint is different on all three counts.
+
+    - **It is the one place in the API where somebody reads data that is not theirs.** Every
+      other read is scoped by a ``WHERE`` clause to the caller's own rows or their own tenant;
+      this one deliberately spans every tenant and every actor. The thing being recorded is not a
+      change to the data - it is an *access* to all of it, which for an audit trail is the event.
+    - **It is the watcher, so somebody has to watch it.** The audit trail is the mechanism by
+      which every other privileged action is reviewable. A reader of the whole trail who left no
+      trace would be the one actor in the system whose behaviour the system cannot describe -
+      and "who has been reading the audit log?" is a question an incident asks early, because
+      the trail tells an attacker which of their steps were recorded.
+    - **The volume argument does not apply.** There is no honest-use pattern in which this
+      endpoint is called constantly: platform administrators are few, the action is deliberate,
+      and it carries a per-user rate limit and a freshness requirement, so the number of rows one
+      reader can write per hour is bounded by configuration rather than by their enthusiasm. That
+      bound is what makes auditing a read survivable in an append-only table.
+
+    What the row records, and why each field
+    ----------------------------------------
+    The **query**, not the result. ``returned_count`` plus the filters is enough to answer "what
+    did this reader ask for, and how much did they get?" without copying anybody's events into a
+    second place - which would be the obvious mistake, and would mean an audit read duplicated a
+    page of the audit log into the audit log.
+
+    Every filter field is allow-listed at the point it is built: ``event_type`` has already been
+    validated against ``AUDIT_EVENT_TYPES`` by the route's query model, ``workspace_id`` is a
+    UUID, and ``since``/``until`` are ISO-8601 instants. So no caller-controlled free text
+    reaches this table - the fields are either ``None`` or values the system itself recognises.
+    That matters more here than for any other metadata in this module, because this is the only
+    event type whose metadata is shaped by **query parameters**, and query parameters are the
+    classic route for somebody's chosen string into a log.
+
+    ``cursor`` is deliberately **absent**. It is an opaque base64 encoding of a timestamp and a
+    row id, so recording it would add a second, harder-to-read copy of a position the
+    ``since``/``until`` fields already describe in the open - and a page token in an audit row
+    invites a reader to paste it back in rather than treat the row as evidence.
+
+    ``limit`` is absent for a plainer reason: ``returned_count`` is the fact that matters (how
+    much was disclosed), and the requested limit is only an upper bound on it.
+    """
+
+    returned_count: int
+    #: Each is the filter the caller sent, or ``None`` for "unfiltered on this dimension". Typed
+    #: ``str`` rather than richer types because this object is dumped with ``mode="json"`` into a
+    #: JSONB column and the stored form is what matters.
+    event_type: str | None = None
+    workspace_id: str | None = None
+    since: str | None = None
+    until: str | None = None
+
+
 METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.USER_REGISTERED: NoMetadata,
     AuditEventType.LOGIN_SUCCEEDED: NoMetadata,
@@ -396,6 +510,11 @@ METADATA_SCHEMAS: dict[str, type[_Metadata]] = {
     AuditEventType.MEMBER_ROLE_CHANGED: MemberRoleChangedMetadata,
     AuditEventType.MEMBER_REMOVED: MemberRemovedMetadata,
     AuditEventType.WORKSPACE_DELETED: WorkspaceDeletedMetadata,
+    # Phase 3c-2. The two promotion events share one schema - see the class for why - and the
+    # admin read has its own, because it is the only event in this table describing a query.
+    AuditEventType.PLATFORM_ADMIN_GRANTED: PlatformAdminChangedMetadata,
+    AuditEventType.PLATFORM_ADMIN_REVOKED: PlatformAdminChangedMetadata,
+    AuditEventType.ADMIN_AUDIT_READ: AdminAuditReadMetadata,
 }
 
 

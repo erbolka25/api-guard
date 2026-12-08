@@ -67,6 +67,13 @@ MEMBER_ADD_SCOPE = "member_add"
 #: `RateLimitPolicy.note_write_user` for why one and not three.
 NOTE_WRITE_SCOPE = "note_write"
 
+#: The admin audit read (Phase 3c-2). Its own scope, and therefore its own key namespace, so a
+#: platform administrator's reading of the trail is counted separately from whatever note writing
+#: the same person does as an ordinary member of a workspace. Sharing a bucket would make the
+#: effective limit on each depend on traffic to the other - the reason `ip_key` gives for
+#: namespacing login and register, applied to a caller who wears two hats.
+ADMIN_AUDIT_READ_SCOPE = "admin_audit_read"
+
 
 def client_ip(request: Request, trusted_proxies: frozenset[str]) -> str:
     """The address this request is attributed to for rate limiting.
@@ -224,6 +231,8 @@ def _user_rule(policy: RateLimitPolicy, scope: str) -> Rule:
         return policy.member_add_user
     if scope == NOTE_WRITE_SCOPE:
         return policy.note_write_user
+    if scope == ADMIN_AUDIT_READ_SCOPE:
+        return policy.admin_audit_read_user
     raise ValueError(f"No per-user rate-limit rule is defined for scope {scope!r}.")
 
 

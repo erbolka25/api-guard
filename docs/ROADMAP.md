@@ -619,7 +619,7 @@ claimed. The script's `REVOKE ALL`-and-re-assert *repair* property is gone and i
 *detection* (`test_the_runtime_role_holds_exactly_the_expected_grants`, asserted as equality);
 that trade is recorded in full in the migration's docstring.
 
-## Phase 3 — Authorization 🟡 (3a, 3b and 3c-1 done; 3c-2 open)
+## Phase 3 — Authorization ✅ Done (2026-12-07)
 
 **Deliverable:** `Workspace`, `Membership`, `Note` models. CRUD endpoints. Central permission matrix. Service-layer authorization. Tenant-scoped repositories.
 
@@ -634,11 +634,14 @@ phase is the bucket in which the eleventh endpoint goes unchecked:
   - **3c-1 — member role changes, member removal, workspace deletion.** ✅ Done (2026-12-07).
     The destructive actions, the at-least-one-owner invariant under real concurrency, and the
     first use of the 2c-4 freshness gate outside security-events.
-  - **3c-2 — the platform-admin endpoint and the promotion script.** ⚪ `/api/v1/admin/*` behind
-    `require_platform_admin`, and the local script that sets `is_platform_admin` and writes an
-    audit event (decision D2). Also the workspace audit-events endpoint.
+  - **3c-2 — the platform-admin endpoint and the promotion script.** ✅ Done (2026-12-07).
+    `/api/v1/admin/*` behind `require_platform_admin`, the local script that sets
+    `is_platform_admin` and writes an audit event (decision D2), and a **database-level**
+    guarantee for D2 that the original scoping did not ask for. **The workspace audit-events
+    endpoint was NOT built** — see the 3c-2 section for why it is a different decision rather
+    than a smaller version of this one.
 
-**Phase-wide DoD (the original list; 3c-2 is what remains of it):**
+**Phase-wide DoD (the original list; every item now has a sub-phase against it):**
 - Cross-tenant matrix test: every note/workspace endpoint × method returns 404 for non-members, and the DB is unchanged
 - Role matrix test: every role × privileged action matches `docs/ENDPOINTS.md`
 - ~~Owner invariants enforced (exactly one owner, can't be demoted or removed except via
@@ -1041,8 +1044,170 @@ under real concurrency.
 - [ ] **Unreachable notes have no retention story.** A workspace that evicts somebody and never
       re-adds them keeps rows no endpoint will ever return (R10), the same gap R6 records for
       `audit_events`.
-- [ ] **`/api/v1/admin/*`, the promotion script and the workspace audit-events endpoint** are
-      **3c-2**.
+- [x] **`/api/v1/admin/*` and the promotion script** landed in **3c-2**, below. The **workspace
+      audit-events endpoint did not** - it is a different decision, and the reason is recorded
+      there rather than carried forward as an unexplained gap.
+
+### Phase 3c-2 — The platform administrator ✅ Done (2026-12-07)
+
+**Deliverable:** migration `0012` (column-level grants on `users`, the audit vocabulary, and a
+keyset index), `require_platform_admin`, `GET /api/v1/admin/audit-events`,
+`app/services/admin_service.py`, `app/schemas/admin.py`, a per-administrator rate limit,
+`app/scripts/platform_admin.py`, and three new test modules.
+
+**The decision that shaped it: D2 was a statement about schemas, and it is now a statement about
+the database.** The task asked for a column-level grant, and the probe that preceded it is why the
+scope is what it is rather than what was first written.
+
+**DoD:**
+
+- [x] **The privilege probe ran before the design**, on the **test** database only, every change
+      made and reversed by the owner, with `RESTORED EXACTLY: True` verified. Five findings, two
+      of which changed the plan:
+      (a) table-level `UPDATE` today permits setting `is_platform_admin`, as expected;
+      (b) **table-level `INSERT` also permits *creating* a ready-made platform admin** - refused
+      today only incidentally, by the `NOT NULL` on `id` when `id` is omitted - so closing only
+      `UPDATE` would have left D2 half made, and the migration revokes both;
+      (c) with column grants both are refused as `permission denied for table users`, and the
+      message does **not** name the column;
+      (d) `RETURNING is_platform_admin` still works, because `SELECT` stays table-level (H3's read
+      half); (e) **`updated_at` must be in the `UPDATE` list** because `onupdate=func.now()` puts
+      it in every ORM `UPDATE` - the kind of thing a column grant surfaces and a table grant
+      hides.
+- [x] **Migration `0012`**: `REVOKE INSERT, UPDATE ON users`, then
+      `GRANT INSERT (id, email, password_hash)` and
+      `GRANT UPDATE (password_hash, is_active, updated_at)`, each column named to its call site in
+      the migration's docstring; the audit vocabulary widened to `platform_admin_granted`,
+      `platform_admin_revoked` and `admin_audit_read`; and `ix_audit_events_time`
+      `(event_time DESC, id DESC)` for the keyset walk, which is the first audit query with no
+      `actor_user_id` predicate and so could not use the existing index. `downgrade()` reverses
+      all three and fails loudly on a database holding any of the three new event types.
+- [x] **`is_active` is the one column in the `UPDATE` list with no application call site**, and it
+      is named rather than quietly included. No application code writes it; **six rolled-back test
+      arrangements do**, as the runtime role, under the 2026-12-02 rule that a test's *setup* may
+      not escalate. They cannot escalate - a second connection cannot see an uncommitted row - so
+      the alternative was rewriting six tests, including the headline byte-identical API2 tests,
+      inside this phase. Recorded as a follow-up below rather than resolved by stealth.
+- [x] **The grant map is asserted as an equality in both dimensions.** `information_schema.table_privileges`
+      does **not** report column grants, so a column-level test needs `column_privileges` - and a
+      test that checked only the first would have reported this phase's migration as having
+      removed the privilege entirely. `EXPECTED_COLUMN_GRANTS` is compared as a set, so a widened
+      column is as red as a missing one.
+- [x] **The refusal is a permanent integration test**, parametrised over four columns
+      (`is_platform_admin`, `email`, `created_at`, `id`) with a reason beside each, plus an
+      `INSERT` attempting to create a platform admin directly, plus a positive control asserting
+      that the three writes the application really makes are still permitted - without which a
+      grant of nothing at all would pass every refusal test in the file.
+- [x] **`GET /api/v1/admin/audit-events`**: `require_platform_admin` (read from the database per
+      request, like `is_active`), then freshness through 3c-1's `FreshnessGate`, then the
+      per-administrator rate limit, then keyset pagination (`limit` ≤ 50) with the four filters.
+      The service is **its own module** rather than `list_security_events(..., all_tenants=True)`:
+      a parameter that switches off a scoping predicate is one wrong default away from switching
+      it off everywhere.
+- [x] **404, not 403, for a non-administrator** - byte-identical to an unrouted path under the
+      same prefix, compared body **and** headers with `X-Request-ID` pinned, with a test proving
+      the comparison path really is unrouted. The guard runs **before** query-parameter
+      validation, so six malformed-filter variants are also 404; a 422 there would prove the route
+      exists. Justified in `docs/SECURITY_ARCHITECTURE.md` §10.3, including what it honestly does
+      not buy.
+- [x] **The gates are ordered: admin first, freshness second.** A caller who is both unauthorised
+      and stale gets the 404 with **no** `WWW-Authenticate` header - 3c-1's rule, asserted from
+      outside. The cost is named and pinned by that test: a stale *administrator* gets 401, so a
+      thief with a live token learns whether the account they stole is an administrator.
+- [x] **Every successful read writes one `admin_audit_read` row**; a refused read writes
+      **nothing**. Asserted as a count **delta**, because a row left by the arrangement would
+      satisfy an existence check and a handler writing two per call would satisfy it too. The row
+      records the query (administrator, filters, `returned_count`) and **not** the page, which
+      would copy a slice of the audit log into the audit log.
+- [x] **Admin-route inventory, behavioural.** Every operation under `/api/v1/admin` enumerated
+      from `app.openapi()` and really **called** with an ordinary user's credential; it must answer
+      404. A declarative check (`Depends(require_platform_admin)` in the signature) would pass for
+      a dependency that was overridden, unreachable or wrapped - the vacuity trap 3b's route
+      inventory fell into on FastAPI 0.165.
+- [x] **The promotion script**, `grant`/`revoke --email`, on the **owner's** credential, with the
+      address retyped to confirm (`--yes` for scripted use), one audit event with a **NULL actor**,
+      a no-op that writes nothing, exit 1 on an unknown address, and no secret or connection string
+      on either stream. Asserted through the **real entry point** with no injected session, and
+      asserted to **fail** when handed the application's credential.
+- [x] **The cross-tenant claim, over HTTP, with two disjoint tenants**: the administrator is a
+      member of neither and sees the events of both, including events whose actor is somebody else.
+      A single workspace cannot distinguish "sees everything" from "sees the one workspace it was
+      pointed at".
+- [x] **Revocation takes effect on the next request**, on a token that is still perfectly valid -
+      and the positive half too: the administrator's token was minted **before** they were
+      promoted, so a design that put the flag in a claim would fail one of the two.
+- [x] **A platform administrator has no workspace privileges** (T5.5): 404 from both workspaces,
+      empty workspace list, while reading both tenants' audit rows in the same test.
+- [x] **Non-vacuity demonstrated, two probes**, each weakened / run / restored:
+      the admin dependency replaced with `CurrentCaller` → **9** tests fail
+      (`6` in `test_admin_surface.py`, `3` in `test_admin_audit_events.py`), including the
+      inventory test and its own non-vacuity test; `GRANT UPDATE ON users` handed back at table
+      level → **6** tests fail in `test_database_privileges.py`, including both grant-map equality
+      tests and all four column refusals. Restored and re-verified green both times.
+- [x] `ruff`, full `pytest`, `alembic check` on both databases.
+
+**Found by running it rather than reading it:**
+
+- [x] **The test database's `audit_events` holds every row this suite has ever written**, and the
+      first version of the cross-tenant module did not account for it. "Two workspaces were
+      created" asserted 2 and measured **20**, and a paged walk never terminated within 50 pages.
+      Both assertions were about the whole history of the database rather than about the test.
+      Fixed by bracketing each arrangement with two instants read from the **database's** clock
+      (not Python's - in CI they are different containers) and passing them as `since`/`until`.
+      The lesson generalises past this phase: in a table nothing can delete from, a test that
+      counts rows has to say *which* rows, and the only honest way to name them is the window it
+      created them in.
+- [x] **A bug in the script, found by the test that was written to prove its error path.**
+      `_owner_engine` was called **outside** `main()`'s `try`, so a missing
+      `MIGRATION_DATABASE_URL` raised `InsecureConfigurationError` as a traceback instead of
+      returning 1 - against the module's own rule that a management command reports and does not
+      raise, and the one kind of output most likely to carry a connection string.
+- [x] **Ruff `S608` fired on an assertion *message*.** The refusal test's failure message began
+      `"UPDATE users SET ..."` as an f-string, and the rule was right to object: the fix was to
+      make every probe statement a **literal** in the parametrise data rather than to add a
+      `noqa`. A lint rule that is suppressed where it is inconvenient is a lint rule nobody can
+      cite.
+- [x] **One pre-existing test was broken by the new grant, by design.**
+      `test_me_never_exposes_the_hash_or_the_platform_admin_flag` set the flag on its own session,
+      which is now `permission denied`. It **moved** to the committed module, with a pointer left
+      in `test_login.py` - the same move the three deleted-subject tests made on 2026-12-02, and
+      for the same rule: escalate the setup step, not the test.
+- [x] **`test_no_generated_table_claims_a_platform_admin_bypass` was over-broad.** It scanned every
+      table row in the **whole** security document for the word "platform", so the new §10 table
+      *describing* the four controls failed it. The test was wrong about its own subject - its
+      docstring says "a permission table" - and its scope is now the two generated regions, with
+      the correction visible in the docstring (D12).
+
+**Not done, and recorded rather than left implicit:**
+
+- [ ] **The workspace audit-events endpoint was not built**, though 3c's original scoping listed
+      it here. A workspace owner still cannot see their own tenant's trail. It is not a smaller
+      version of the admin endpoint: returning audit rows to a *workspace* role needs its own
+      decision about which event types and which metadata fields a member may see - a
+      `member_removed` row names who removed whom, and a `note_visibility_changed` row is about a
+      note the reader may not be allowed to see. "The same page with a predicate added" is how
+      that decision gets made by accident. Recorded as a candidate for a later phase.
+- [ ] **`UPDATE (is_active)` is granted for six test arrangements, not for application code.**
+      The follow-up is to give the deactivation path a real home - either an operator script like
+      the promotion one, in which case the grant moves to the owner and those six arrangements
+      move with it, or an endpoint, in which case the column gains a call site. Until then the
+      grant is wider than the application needs and that is written down here rather than only in
+      a code comment.
+- [ ] **Nothing constrains *why* an administrator reads the trail**: no reason field, no
+      second-administrator approval, no notification to the tenants whose events were read, and
+      nobody obliged to read the `admin_audit_read` rows. Accepted risk **R11**. Each mitigation is
+      a process control that needs more than one person, and there is one person.
+- [ ] **The promotion events name no operator** (`actor_user_id` is NULL, by design). Part of R11.
+- [ ] **No free-text search of `metadata` and no actor filter** on the admin endpoint. Both were
+      deliberately not built: a `LIKE` over a JSONB column is an unindexed scan of an
+      ever-growing table behind an authenticated endpoint, and an actor filter is one `WHERE`
+      clause away from being the most useful tool a hostile administrator could ask for -
+      "everything this one person has ever done". `workspace_id` plus a time window answers the
+      investigative question without either.
+- [ ] **`SELECT` on `users` is still table-level**, so the runtime role can read `password_hash`
+      for every user - H3's read half, and the original objection to narrowing it still stands.
+      This phase changed the blast radius of an injection with **write** access, not of a
+      read-only one.
 
 ## Phase 4 — Security controls ⚪
 

@@ -338,27 +338,19 @@ def test_me_returns_exactly_the_allowed_fields(client: TestClient, user: User) -
     assert body["email"] == EMAIL
 
 
-def test_me_never_exposes_the_hash_or_the_platform_admin_flag(
-    client: TestClient, user: User, db_session: Session
-) -> None:
-    """Checked against a user who is actually a platform admin.
-
-    A test on a non-admin user would pass even if the field were being serialised, because
-    "false" is not obviously wrong. The flag has to be true for its absence to mean anything -
-    and its absence matters because it tells an attacker which accounts are worth attacking.
-    """
-    user.is_platform_admin = True
-    db_session.commit()
-
-    response = client.get(ME_PATH, headers=auth(_token_of(client)))
-
-    assert response.status_code == 200
-    raw = response.text
-    assert "password_hash" not in raw
-    assert "is_platform_admin" not in raw
-    assert "is_active" not in raw
-    assert user.password_hash not in raw
-    assert "$argon2id$" not in raw
+# `test_me_never_exposes_the_hash_or_the_platform_admin_flag` used to live here. It is now in
+# tests/integration/test_admin_audit_events.py, as a `writes_committed` test.
+#
+# Why it moved (Phase 3c-2): it set `user.is_platform_admin = True` on this module's own session
+# to prove the response schema never serialises the flag - and migration 0012 replaced the
+# application's table-level UPDATE on `users` with column grants that deliberately exclude that
+# column, so the arrangement is now `permission denied for table users`. That refusal IS the
+# control the migration exists to install.
+#
+# The project's rule is to escalate the setup STEP, not the test. Escalating it means the schema
+# owner's credential, and a second connection cannot see a row this module has not committed - so
+# the test has to commit. The same move the three deleted-subject tests made out of this file on
+# 2026-12-02, for a different privilege and the same reason.
 
 
 def test_no_authorization_header_is_401_with_a_bearer_challenge(client: TestClient) -> None:
