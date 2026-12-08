@@ -142,6 +142,99 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = Field(default_factory=list)
 
+    # ------------------------------------------------------- resource consumption (Phase 4a)
+    #
+    # Three numbers, one subject: what a single request, and the set of requests in flight at
+    # one instant, may cost this process. The rate-limit block above bounds requests *per key
+    # per window*; none of it bounds the cost of one request, and none of it can see ten
+    # permitted requests arriving in the same millisecond from ten different addresses.
+    #
+    # --- the global request-body ceiling (closes the T4.2 gap 3b named) -------------------
+    #
+    # Derived from the largest legitimate body, which is a note create or update. The
+    # arithmetic, which is the point of writing a number down rather than feeling one:
+    #
+    #   content   NOTE_CONTENT_MAX_LENGTH is 20 000 *characters*. The schema counts characters
+    #             and so does the column's CHECK (`char_length`, not `octet_length`), so the
+    #             byte cost depends on the encoding:
+    #               ASCII                     20 000 x 1 =  20 000 bytes
+    #               worst-case raw UTF-8      20 000 x 4 =  80 000 bytes
+    #               every character \uXXXX-escaped by the client (JSON permits it)
+    #                                         20 000 x 6 = 120 000 bytes
+    #   title     200 characters x 4 bytes                =     800 bytes
+    #   the rest  keys, braces, quotes, `visibility`, a `workspace_id` UUID
+    #                                                     <     200 bytes
+    #                                                       -------------
+    #   ceiling needed                                        121 000 bytes
+    #
+    # 128 KiB = 131 072 bytes covers all three cases with ~10 KB spare. What it deliberately
+    # does NOT cover: a client that escapes 20 000 *astral* characters as surrogate pairs
+    # (`\uD83D\uDE00`, 12 bytes per character, 240 000 bytes). That body gets a 413, and the
+    # trade is named rather than discovered - no real client JSON-escapes its entire payload,
+    # and sizing the ceiling for the pathological case would double it for every endpoint to
+    # accommodate nobody.
+    #
+    # Why a ceiling at all when every field is already bounded: the field bounds are enforced
+    # by pydantic, which runs *after* the body has been read and parsed. A 50 MB body aimed at
+    # `POST /notes` is received in full and handed to a JSON parser before any `max_length`
+    # applies, so the per-field limits bound what is *stored* and bound nothing about what is
+    # *spent*. This number is the one that bounds the spending.
+    max_request_body_bytes: int = Field(default=131_072, ge=1_024, le=10_485_760)
+
+    # --- the concurrent-hashing cap (closes the 2c-2 gap "nothing bounds in-flight hashes") -
+    #
+    # Memory arithmetic, from ARGON2_MEMORY_KIB and nothing else:
+    #
+    #   8 concurrent hashes x 19 456 KiB = 155 648 KiB = 152 MiB resident, worst case
+    #
+    # That is the budget. 8 rather than 50 for two reasons that point the same way. Memory: at
+    # 50 the bill is 950 MiB, which is more than a modest container has, and the failure mode
+    # of exceeding it is the OOM killer rather than a slow response - an availability loss that
+    # takes the whole process, not one request. CPU: `ARGON2_PARALLELISM` is 1, so each
+    # in-flight hash is one busy thread for ~24 ms; past the core count the hashes do not get
+    # faster, they just all get slower together, so a cap above the core count buys latency
+    # for everybody and throughput for nobody.
+    #
+    # Re-derive this number whenever ARGON2_MEMORY_KIB changes. The product is the thing that
+    # matters, and raising the memory cost without lowering this cap is how a parameter that is
+    # "stronger" becomes a denial-of-service lever against yourself (the warning that has been
+    # in the Argon2 block below since 2a, now with something enforcing it).
+    max_concurrent_password_hashes: int = Field(default=8, ge=1, le=256)
+
+    # How long a request waits for a slot before it is refused with 503. Not zero, and not
+    # long:
+    #   - zero would refuse on the first instant of contention, so a burst of nine simultaneous
+    #     logins would 503 one of them even though the queue drains in 24 ms. A control that
+    #     fires on normal traffic is a control somebody turns off.
+    #   - long is worse than refusing. A request waiting 10 s holds a connection, a worker
+    #     thread and a database session for 10 s, so a long wait converts a bounded CPU problem
+    #     into an unbounded connection problem - the queue becomes the attack. **There is never
+    #     an unbounded queue:** this timeout is one bound and the ASGI threadpool is the other,
+    #     since a request can only be waiting if it is already occupying one of its threads.
+    # 250 ms is ~10 verify-times, so a transient burst clears and a saturated server answers
+    # quickly instead of holding everything open.
+    password_hash_wait_timeout_ms: int = Field(default=250, ge=0, le=5_000)
+
+    # --- database timeouts (statement and lock) -------------------------------------------
+    #
+    # Applied as PostgreSQL connect options on the application's engine, so they are versioned
+    # with the code and visible in the diff. See `build_engine` for why not `ALTER ROLE`.
+    #
+    # 5 s for a statement: every query in this API is a primary-key lookup, an indexed keyset
+    # page of at most 50 rows, or a single-row write. The slowest legitimate one is far under
+    # 100 ms, so 5 s is ~50x headroom - enough that a cold cache or a checkpoint cannot produce
+    # a spurious 503, and still a bound rather than "forever".
+    #
+    # 2 s for a lock wait, and it MUST stay below the statement timeout. 3c-1's
+    # `SELECT ... FOR UPDATE` on the owner memberships makes the second of two racing requests
+    # *wait*, which is the mechanism and is correct - but a waiter with no ceiling waits for as
+    # long as the holder is stuck, holding a connection and a worker thread while it does. If
+    # the two values were the other way round a blocked lock wait would surface as a statement
+    # timeout, and the two conditions would be indistinguishable in the log precisely when the
+    # difference matters.
+    statement_timeout_ms: int = Field(default=5_000, ge=100, le=120_000)
+    lock_timeout_ms: int = Field(default=2_000, ge=50, le=120_000)
+
     # ------------------------------------------------------------ rate-limit policy (2c-2)
     # One block, for the same reason the token lifetimes are one block: these numbers only
     # mean anything against each other. A per-email limit of 5 is meaningless without knowing
