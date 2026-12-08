@@ -21,6 +21,7 @@ from app.core.body_limit import RequestBodySizeLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.headers import SecurityHeadersMiddleware
+from app.core.host_check import HostAllowListMiddleware
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
 from app.core.rate_limit import InMemoryRateLimiter
@@ -104,9 +105,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # The resulting order, outermost first, and each position is a decision:
     #
     #   SecurityHeadersMiddleware -> every response this stack produces carries the headers,
-    #                                including the 413 below and a CORS preflight's 204, neither
-    #                                of which comes from a route
-    #   RequestIdMiddleware       -> every response, 413 included, carries X-Request-ID
+    #                                including the 400 and the 413 below and a CORS preflight,
+    #                                none of which comes from a route
+    #   RequestIdMiddleware       -> every response, 400 and 413 included, carries X-Request-ID
+    #   HostAllowListMiddleware   -> a foreign Host is refused before any body is read and before
+    #                                any CORS work, in this API's own error envelope
     #   CORSMiddleware            -> a browser can read the 413 instead of seeing an opaque
     #                                network error with no status
     #   RequestBodySizeLimit      -> refuses before the router, so the body is never buffered and
@@ -161,6 +164,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             #                 the client-side half of a control this API already implements.
             expose_headers=[REQUEST_ID_HEADER, "Retry-After"],
         )
+    # Outside CORS and the body ceiling, inside the request id. A `Host` this deployment does not
+    # serve is refused before a byte of body is read and before any CORS work - and the refusal
+    # still carries the `X-Request-ID` every response in this API carries, which is the whole
+    # reason this is our middleware and not Starlette's (see app/core/host_check.py).
+    app.add_middleware(HostAllowListMiddleware, allowed_hosts=settings.allowed_hosts)
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(SecurityHeadersMiddleware, policy=app.state.security_header_policy)
 

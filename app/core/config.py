@@ -17,6 +17,7 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.headers import DOCS_CSP, SecurityHeaderPolicy, hsts_value
+from app.core.host_check import ALLOW_ANY, VALID_HOST_ENTRY
 from app.core.rate_limit import (
     DEFAULT_MAX_ENTRIES,
     RateLimitPolicy,
@@ -179,6 +180,34 @@ class Settings(BaseSettings):
     # credentials is the single worst CORS configuration there is, and the day somebody makes that
     # change they will not be re-reading this file.
     cors_origins: list[str] = Field(default_factory=list)
+
+    # ------------------------------------------------- the Host allow-list (Phase 4b, API8)
+    #
+    # Which values of the `Host` header this deployment serves. `app/core/host_check.py` carries
+    # the threat analysis - cache poisoning, routing confusion, and `Host` being the one request
+    # field that names *us* rather than the caller - and the honest statement that this is not
+    # closing a hole the API has today but making sure a future feature cannot open one.
+    #
+    # DEFAULT `["*"]`, which switches the check off, and that needs defending because every other
+    # default in this file is the safe one:
+    #
+    #   - The correct allow-list is a fact about a *deployment's* DNS, and the code cannot know
+    #     it. Any non-wildcard default would be wrong: `127.0.0.1` breaks `localhost`,
+    #     `localhost` breaks a container reached by service name, and either breaks the test
+    #     suite, whose client sends `Host: testserver`.
+    #   - A default that broke local development is a control a developer deletes rather than
+    #     configures, and a deleted control is worth less than one that is off by default and
+    #     refused in production.
+    #
+    # So the strength of this setting is entirely in the production refusal below: `"*"` and an
+    # empty list are both refused at start-up, so a production deployment cannot have the check
+    # off and cannot have it configured to refuse everything.
+    #
+    # Wildcard *patterns* (`*.example.com`) are refused everywhere, not just in production, and
+    # that is a narrowing on purpose - Starlette's own middleware supports them. A wildcard in a
+    # host allow-list means a subdomain nobody remembers creating, including a dangling DNS record
+    # pointing at a provider somebody else can claim, is a valid `Host` for this API.
+    allowed_hosts: list[str] = Field(default_factory=lambda: [ALLOW_ANY])
 
     # ------------------------------------------------------------ HSTS (Phase 4b, OWASP API8)
     #
@@ -581,6 +610,40 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _require_well_formed_allowed_hosts(self) -> Self:
+        """Every ``ALLOWED_HOSTS`` entry must be a bare host. In every environment.
+
+        A host with a scheme (``https://api.example.com``), a path, or a wildcard pattern can
+        never match a ``Host`` header, because a ``Host`` header carries none of those. The
+        failure is the same shape as a malformed ``CORS_ORIGINS`` entry and worse in its effect:
+        there, a silently-unmatched origin means a browser client is refused; here it means
+        **every request to this deployment is refused**, because the allow-list the operator
+        thinks names their host names nothing. An outage, from one string.
+
+        Wildcards are refused rather than supported - see the field's comment and
+        `app/core/host_check.py` - so `*.example.com` fails here by name instead of being quietly
+        treated as a literal that matches nothing.
+
+        The entry is not echoed, for the reason the trusted-proxy validator gives: the rule in
+        this file is that an error message names the problem and never the value.
+        """
+        entries = [entry.strip() for entry in self.allowed_hosts if entry.strip()]
+        bad = [
+            entry
+            for entry in entries
+            if entry != ALLOW_ANY and not VALID_HOST_ENTRY.fullmatch(entry.lower())
+        ]
+        if bad:
+            raise InsecureConfigurationError(
+                f"Refusing to start: {len(bad)} ALLOWED_HOSTS "
+                f"{'entry is' if len(bad) == 1 else 'entries are'} not a bare host. An entry is a "
+                "hostname with an optional port, or an IPv6 literal in brackets - no scheme, no "
+                "path, and no wildcard pattern. An entry a Host header can never equal refuses "
+                "every request to this deployment."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _require_well_formed_cors_origins(self) -> Self:
         """Every ``CORS_ORIGINS`` entry must be a real origin. In every environment.
 
@@ -696,6 +759,19 @@ class Settings(BaseSettings):
             # incident, by somebody debugging a 429, at 3am. Refusing to start is the only
             # place that decision gets caught before it becomes permanent.
             problems.append("RATE_LIMIT_ENABLED must be true")
+        # The Host allow-list's entire strength is here, because the field's default is `["*"]`
+        # (see the field's comment for why no non-wildcard default can be right). Both halves are
+        # refused, and they are different mistakes with the same cause - somebody deployed without
+        # setting the variable:
+        #   "*"    the check is off, so this process is the default backend for any name that
+        #          resolves to it, which is how an "internal" service becomes reachable by name
+        #   empty  the check refuses everything, which is an outage dressed as a control - the
+        #          same mistake as a rate limit of 0
+        host_entries = [entry.strip() for entry in self.allowed_hosts if entry.strip()]
+        if not host_entries:
+            problems.append("ALLOWED_HOSTS must not be empty (it would refuse every request)")
+        elif ALLOW_ANY in host_entries:
+            problems.append(f'ALLOWED_HOSTS must not contain "{ALLOW_ANY}"')
         if any(origin.strip() == "*" for origin in self.cors_origins):
             problems.append('CORS_ORIGINS must not contain "*"')
         # Beyond what Phase 4b was asked for, and included because it is the same class of

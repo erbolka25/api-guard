@@ -14,6 +14,11 @@ from app.core.security import Argon2Params
 UNUSED_DB_URL = "postgresql+psycopg://unit:unit@127.0.0.1:1/unit"
 
 
+#: The `Host` header Starlette's TestClient sends on every request. Named rather than repeated,
+#: because `make_settings` allow-lists exactly this value - see below.
+TEST_CLIENT_HOST = "testserver"
+
+
 def make_settings(**overrides: Any) -> Settings:
     """Build Settings without reading .env, so unit tests are hermetic.
 
@@ -21,11 +26,22 @@ def make_settings(**overrides: Any) -> Settings:
     to build without one (it signs access tokens). Generated per call rather than hardcoded,
     so no fake secret - which has a way of being copied into a real .env - lives in the repo,
     and so two tests can never accidentally share a signing key.
+
+    ``allowed_hosts`` is set to the TestClient's own host (Phase 4b), and that is a decision
+    rather than plumbing. The field's real default is ``["*"]``, which switches the Host check
+    off; pinning it here means **every test in this suite runs with the allow-list enabled**, so
+    a bug in the matcher fails hundreds of tests instead of only the dozen that are about it.
+    The cost is that the shipped default is then exercised only by the tests that ask for it
+    explicitly, which `tests/unit/test_host_allow_list.py` does by name.
+
+    It also makes `production_settings` buildable at all: production refuses ``"*"`` and refuses
+    an empty list, so a production `Settings` has to name a host.
     """
     values: dict[str, Any] = {
         "environment": "test",
         "database_url": UNUSED_DB_URL,
         "secret_key": secrets.token_urlsafe(48),
+        "allowed_hosts": [TEST_CLIENT_HOST],
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]
