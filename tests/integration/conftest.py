@@ -206,11 +206,14 @@ def app_factory(
     *setting* is what changes the behaviour. Reaching into module state instead would prove
     something weaker.
 
-    ``create_app()`` installs process-wide Argon2 parameters, so this fixture restores them
-    afterwards: otherwise an app built with raised parameters would leave every later test in
-    the session hashing at a cost it did not ask for.
+    ``create_app()`` installs process-wide Argon2 parameters **and** the process-wide hashing
+    capacity cap, so this fixture restores both afterwards: otherwise an app built with raised
+    parameters would leave every later test in the session hashing at a cost it did not ask for,
+    and one built with a cap of 1 would leave them sharing a single hashing slot - which, with
+    the cap's wait ceiling, is a suite that intermittently 503s for reasons no test mentions.
     """
     original_params = security.current_params()
+    original_concurrency = security.current_hashing_concurrency()
 
     def build(**overrides: object) -> FastAPI:
         application = create_app(
@@ -223,6 +226,7 @@ def app_factory(
         yield build
     finally:
         security.configure_password_hashing(original_params)
+        security.configure_hashing_concurrency(*original_concurrency)
 
 
 @pytest.fixture
@@ -378,6 +382,7 @@ def rate_limited(
     arrange for ``request.client.host`` to be a proxy rather than ``testclient``.
     """
     original_params = security.current_params()
+    original_concurrency = security.current_hashing_concurrency()
     stack = ExitStack()
 
     def build(*, peer: str | None = None, **overrides: object) -> LimitedApi:
@@ -411,9 +416,11 @@ def rate_limited(
         yield build
     finally:
         stack.close()
-        # create_app installs process-wide Argon2 parameters; restore them for the same reason
-        # app_factory does, so an app built here cannot change what later tests pay per hash.
+        # create_app installs process-wide Argon2 parameters and the hashing capacity cap;
+        # restore both for the same reason app_factory does, so an app built here cannot change
+        # what later tests pay per hash or how many of them may hash at once.
         security.configure_password_hashing(original_params)
+        security.configure_hashing_concurrency(*original_concurrency)
 
 
 # ------------------------------------------------------------------ workspace fixtures (3a)

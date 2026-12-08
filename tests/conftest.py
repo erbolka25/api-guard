@@ -43,6 +43,27 @@ def production_settings(strong_secret: str) -> Settings:
 
 
 @pytest.fixture
+def hashing_concurrency() -> Iterator[Callable[[int, float], None]]:
+    """Temporarily install a hashing capacity cap, restoring the original afterwards.
+
+    Same shape and same reason as `argon2_params` below: the cap is process-wide module state
+    (a documented trade-off in app/core/security.py), so a test that lowered it to 1 and did not
+    put it back would leave every later test in the session sharing one hashing slot - which,
+    with the cap's 250 ms wait, is a suite that intermittently 503s for reasons no test mentions.
+    The restore lives in a finally block so no individual test has to remember.
+    """
+    original_max, original_timeout = security.current_hashing_concurrency()
+
+    def use(max_concurrent: int, wait_timeout_seconds: float) -> None:
+        security.configure_hashing_concurrency(max_concurrent, wait_timeout_seconds)
+
+    try:
+        yield use
+    finally:
+        security.configure_hashing_concurrency(original_max, original_timeout)
+
+
+@pytest.fixture
 def argon2_params() -> Iterator[Callable[[Argon2Params], None]]:
     """Temporarily install Argon2 parameters, restoring the originals afterwards.
 
