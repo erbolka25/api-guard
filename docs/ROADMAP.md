@@ -1371,6 +1371,10 @@ rate-limiting problem and no rate limit solves either.
 - [ ] **H4** — the database timeouts cover one engine, not the role
 - [ ] **A reverse-proxy body limit is a deployment requirement**, stated in the README. Nothing
       in this repository can enforce it
+- [x] **No per-route streaming exemption** - the report's open question, answered by the owner on
+      2026-12-08 as decision **D16**: no endpoint streams a body, and an exemption mechanism with
+      no user is attack surface. Recorded in the README's limitations and in
+      `docs/THREAT_MODEL.md` T4.2; revisit only with a real streaming endpoint
 
 ### 4b — Security headers, CORS, TrustedHost, and the deactivation script ⚪
 

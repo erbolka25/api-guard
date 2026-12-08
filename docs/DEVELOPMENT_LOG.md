@@ -4,7 +4,95 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-08 (latest) — Phase 4a: resource consumption, and the mitigation that nearly rebuilt the oracle it mitigates
+## 2026-12-08 (latest) — Phase 4a closed out: the full suite run to completion, CI on PR #5, and two owner decisions
+
+The previous session hit a usage limit with the verification unfinished. This entry is that
+verification and nothing else: no application or test code changed, and `git diff -- app tests`
+was empty before any of it (the 4a non-vacuity probes were all reverted).
+
+### The full suite, run to completion
+
+The earlier session's **1012 passed** run is superseded and does not count as evidence for 4a:
+it was taken before the last two commits (`1e7042f` and `ee84dac`) were on the branch, so it did
+not include the three over-HTTP ceiling tests. The real number for `ee84dac`:
+
+```
+.venv\Scripts\python.exe -m pytest -q
+1032 passed in 672.33s (0:11:12)
+[exited with code 0]
+```
+
+No failures, no skips, no errors, no `xfail`. Eleven minutes is the expected cost of decision
+**D3** — the Argon2 floor applies in the test suite too, so every login test pays a real ~24 ms
+verify, and 4a's concurrency tests add deliberate waiting on top.
+
+Both databases were confirmed at `0012 (head)` first, as `apiguard_owner`, because a suite that
+runs against a stale schema fails in ways that look like code faults.
+
+**One environment note, recorded because it cost time and will again:** Docker Desktop was not
+running, and `docker compose up -d` failed with
+`failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine`. The install
+here is **per-user**, at `%LOCALAPPDATA%\Programs\DockerDesktop\Docker Desktop.exe`, not under
+`C:\Program Files\Docker` — so the obvious path check reports "not installed" when it is. Start
+it and wait for `docker info` to answer and for the container's health to read `healthy` before
+running anything; the suite's failures otherwise are connection errors wearing a test's name.
+
+### CI on PR #5 — all three jobs, on the commit that is actually HEAD
+
+```
+gh pr checks 5
+audit (pip-audit, both locks)      pass   31s
+secrets (gitleaks, full history)   pass    7s
+test (py3.13 + postgres 18)        pass   3m24s
+
+run 47982377827: conclusion success, event pull_request,
+headSha ee84daccd5390b91f5aae08b11f58a1868598eb0  == local HEAD
+```
+
+The SHA is checked rather than assumed, because "the checks are green" is a claim about a
+*commit* and a green run on an earlier push says nothing about the one that would be merged.
+`mergeStateStatus: CLEAN`, `mergeable: MERGEABLE`. **Nothing failed, so nothing was fixed** —
+this session pushed no code.
+
+### Two decisions from the owner, answering the 4a report's open questions
+
+**One commit for three controls: accepted this time, not again** — now a rule in `CLAUDE.md`'s
+workflow section. 4a shipped the body ceiling, the hashing cap and the database timeouts in a
+single `feat(api4)` commit (`61fbf79`), on the argument recorded in `docs/ROADMAP.md` that the
+three are one subject and splitting them would split hunks rather than logical changes. The
+owner's ruling: that argument is good enough for merging them into one *sub-phase* and not for
+merging them into one *commit*. A commit holding three controls cannot be reverted, reviewed or
+bisected down to one of them, which is most of what a small commit buys; and sharing a `Settings`
+block is a fact about one module, not about the change. Going forward the settings a control needs
+land **with the first control that needs them**, and the next control adds only its own. The
+phase merge stands; only the single commit was the error.
+
+**No per-route streaming exemption — decision D16.** The report asked whether the body-limit
+middleware should grow a per-route opt-out for a future upload endpoint. No. No endpoint streams a
+body today, and **an exemption mechanism with no user is attack surface**: it would be a
+documented, tested way to switch the ceiling off, reachable by any future change that finds the
+limit inconvenient, and it would need tests for a path nothing exercises. The cost is accepted and
+named instead — a streaming endpoint cannot be added without editing this middleware on purpose,
+which is the right amount of friction. Revisit only when such an endpoint actually exists, and
+write the exemption then, for that endpoint, with its own ceiling. Recorded in `CLAUDE.md` (D16),
+the README's limitations, `docs/THREAT_MODEL.md` T4.2 and the 4a DoD.
+
+### What was not run
+
+No `pip-audit` by hand: no dependency, pin or lock changed this session, and CI's `audit` job
+passed on this commit. No migration and no `alembic check` beyond the `current` readback, because
+no model changed. PR #5 is **not merged** — that is the owner's action, and branch protection
+(D8) binds the owner too.
+
+### Next
+
+**Phase 4b**, unchanged: security headers, the CORS and `TrustedHost` review, and
+`app/scripts/deactivate_user.py` with the runtime role's `UPDATE (is_active)` grant removed in the
+same migration (decision **D13**). Not started.
+
+---
+
+## 2026-12-08 — Phase 4a: resource consumption, and the mitigation that nearly rebuilt the oracle it mitigates
 
 Branch `phase-4a`, off `main` with PRs #3 and #4 merged (checked first; the task said stop if
 either was not, and both were). Five commits. **59 new tests**, no migration.

@@ -68,11 +68,22 @@ project** for a CS student: explain the security reasoning behind decisions, not
 | D13 | **`is_active` is set by an operator deactivation script, not by any API request** (owner's call, 2026-12-08). Same shape as `platform_admin.py`: the schema owner's credential, a retyped confirmation, an audit event with a `NULL` actor. Scheduled for **Phase 4b**. The consequence is recorded now because it has a deadline: the runtime role's column-level `UPDATE (is_active)` grant on `users` **goes away in 4b**, and the six test arrangements that flip `is_active` through the application's own connection move to the owner's engine at the same time (the escalate-the-setup rule). Until then the grant stays, so the deactivation paths tested since 2b keep being tested as they ship. |
 | D14 | **No tenant audit-events endpoint in the MVP** (owner's call, 2026-12-08). A workspace owner cannot read their own tenant's audit trail; only a platform administrator can, through `/api/v1/admin/audit-events`. Deferred to a **Phase 9 extension**, not to Phase 4. The reason it is not "the admin page with a `workspace_id` predicate added": it needs its own decision about which event types and which metadata fields a *workspace* role may see - a `login_failed` row names an account, and `member_added` names an address that may not be in the workspace - and bolting a predicate onto the cross-tenant page is how that decision gets made by accident. |
 | D15 | **No mandatory `reason` parameter on the admin audit read** (owner's call, 2026-12-08). R11 stays as written: the control on a platform administrator is that every read is itself audited, rate limited and step-up gated, not that they justify it. A required free-text `reason` is self-reported, unverifiable, and would read as accountability while adding none - the administrator writes whatever passes, and the field's presence invites a reader to believe the trail now says *why*. Revisit only if a second human ever reviews the trail, which is the condition under which a stated reason becomes checkable. |
+| D16 | **No per-route streaming exemption from the body ceiling** (owner's call, 2026-12-08). The 4a middleware reads every request body itself and replays it, so no endpoint can stream one; the Phase 4a report asked whether to add a per-route opt-out for a future upload endpoint. **No.** No endpoint streams a body today, and **an exemption mechanism with no user is attack surface** - a documented, tested way to turn the ceiling off is what a hurried change reaches for and what an attacker looks for first, and it would need tests for a path nothing uses. The cost is named instead: a streaming endpoint cannot be added without touching this middleware, which is the correct amount of friction. Revisit **only** when a real streaming endpoint exists, and write the exemption then, for that endpoint, with its own ceiling. |
 
 ## Workflow
 
 - **Small conventional commits** (`feat:`, `fix:`, `docs:`, `test:`, `build:`, `chore:`), one
   logical change each. Branch `main`.
+- **One control per commit, even when several controls share a `Settings` block** (owner's call,
+  2026-12-08). Phase 4a shipped three resource-consumption controls - the body ceiling, the
+  hashing cap and the database timeouts - in one `feat(api4)` commit, on the argument that they
+  are one subject and splitting them would split hunks rather than logical changes. **Accepted
+  that once, and not again.** A commit holding three controls cannot be reverted, reviewed or
+  bisected down to one of them, which is most of what a small commit is for; and sharing a
+  settings block is a fact about one module, not about the change. The settings a control needs
+  are added **in the commit that introduces the first control needing them**, and the next
+  control adds only its own. This does not reopen the *phase* merge recorded in
+  `docs/ROADMAP.md` - 4a is still one sub-phase; only its single commit was the error.
 - **Commit after each logical step (model, service, route, tests, docs) — never leave a phase
   only in the working tree.** A session can end at any moment (usage limit, crash, closed
   terminal), and uncommitted work has no history, no diff to review and nothing to roll back to;

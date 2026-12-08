@@ -554,8 +554,10 @@ Also true, and smaller:
 - Nothing rate-limits the destructive actions specifically; they are bounded only by the general
   per-caller write limit.
 - The body ceiling means **no endpoint can stream a request body**. Nothing here does - every
-  route parses JSON, which buffers the whole body anyway - but a file-upload endpoint would have
-  to be exempted deliberately, and that exemption should be hard to write.
+  route parses JSON, which buffers the whole body anyway. **There is no per-route exemption, and
+  that is decision D16, not an omission:** an opt-out with no user today would be a tested,
+  documented way to turn the ceiling off, so a streaming endpoint has to be added by changing
+  this middleware deliberately. Revisited only when such an endpoint actually exists.
 - The application's database role holds `UPDATE (is_active)` on `users` **for six test
   arrangements, not for application code** — no endpoint and no service writes that column today.
   It is named here rather than left as a comment, because a grant wider than the code needs is
