@@ -15,6 +15,7 @@ from typing import Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.headers import DOCS_CSP, SecurityHeaderPolicy, hsts_value
 from app.core.rate_limit import (
     DEFAULT_MAX_ENTRIES,
     RateLimitPolicy,
@@ -31,6 +32,9 @@ from app.core.security import (
 )
 
 MIN_SECRET_KEY_LENGTH = 32
+#: One day. The floor on a non-zero ``HSTS_MAX_AGE_SECONDS`` - see the validator for why a short
+#: max age is refused rather than accepted as "some protection".
+MIN_HSTS_MAX_AGE_SECONDS = 86_400
 # Any value containing this marker is treated as an unfilled placeholder (see .env.example).
 PLACEHOLDER_MARKER = "CHANGE_ME"
 
@@ -141,6 +145,63 @@ class Settings(BaseSettings):
     jwt_audience: str = Field(default="api-guard-api", min_length=1, max_length=255)
 
     cors_origins: list[str] = Field(default_factory=list)
+
+    # ------------------------------------------------------------ HSTS (Phase 4b, OWASP API8)
+    #
+    # The ONE security header in this project that is configurable, and the one that can do
+    # damage. Every other header `app/core/headers.py` sends is a constant, because every other
+    # header is a statement about *our* responses. `Strict-Transport-Security` is a statement
+    # about the *transport* of the deployment, which the code cannot know, and an instruction the
+    # browser then **remembers** - so it is the one that has to be a deployment decision.
+    #
+    # OFF BY DEFAULT (0), and that is not a weak default - it is the only honest one:
+    #
+    #   - **Over plain HTTP the header is required to be ignored.** RFC 6797 §7.2: a user agent
+    #     MUST ignore an STS header field received over a non-secure transport. A local
+    #     `http://127.0.0.1` dev server that sent it would be sending a line that does nothing, to
+    #     a reader who would conclude the control is on. Worse than absent.
+    #   - **The code cannot tell whether it is being served over TLS.** Behind a terminating proxy
+    #     the application sees plain HTTP and the client sees HTTPS; directly, it may be either.
+    #     `X-Forwarded-Proto` is a header, which is to say a claim by whoever sent it - the same
+    #     reason `TRUSTED_PROXIES` is empty by default and `X-Forwarded-For` is ignored without an
+    #     allow-list. So "send it when the request is secure" would be a control keyed on
+    #     attacker-controlled input. An operator who knows the deployment is HTTPS sets the number.
+    #
+    # WHY ENABLING IT WRONGLY LOCKS USERS OUT, which is the asymmetry that makes opt-in correct.
+    # The header's entire value is persistence: once a browser has cached `max-age=31536000` for a
+    # host, it rewrites every `http://` request to that host locally and refuses to let the user
+    # click past a certificate error - there is no "proceed anyway" for an HSTS host. That is
+    # exactly what you want when the certificate is valid, and an outage you cannot recall when it
+    # is not: an expired certificate, a certificate for the wrong name, a host moved back to plain
+    # HTTP for an internal tool. **The browsers that cached it are unreachable.** You cannot push a
+    # retraction; you can only wait out the max age, which is why the ceiling here is two years and
+    # the floor is not zero-point-something.
+    #
+    # The bounds are refusals, not pydantic reflex:
+    #   - 0 means OFF and sends no header (see `hsts_value` - `max-age=0` is a different
+    #     instruction, it tells a browser to FORGET a policy, and sending that by default would be
+    #     a deployment disabling HSTS for its own host).
+    #   - the floor below (enforced by a validator, because "0 or >= 86400" is not expressible as a
+    #     Field bound) is one day. A `max-age=300` is a control that expires between visits: the
+    #     protection is only ever as long as the memory, so a short value buys the appearance of
+    #     HSTS and none of the mechanism, while carrying the full lock-out risk for five minutes.
+    #   - 63 072 000 is two years, the longest anyone sensibly sets. Above that the number stops
+    #     being a policy and becomes a commitment nobody at that organisation will still work there
+    #     to honour.
+    #
+    # There is deliberately **no `preload` setting.** The `preload` directive asks browser vendors
+    # to ship this host in a list compiled into the browser, which means the protection applies
+    # before the first visit - and removal takes months and is not in the deployment's control. A
+    # one-way door is not a configuration value, and a project that cannot yet rotate a credential
+    # (D11) should not be opening one.
+    hsts_max_age_seconds: int = Field(default=0, ge=0, le=63_072_000)
+    # OPT-IN, and separately from the max age on purpose. `includeSubDomains` is the clause that
+    # turns one host's expired certificate into an outage for every subdomain, including ones
+    # created after the header was set and ones nobody remembers. It is the right setting for a
+    # deployment that owns every name under its domain and serves all of them over TLS; it is a
+    # trap for one that has a `status.` page on a different provider. So enabling HSTS and widening
+    # it to subdomains are two decisions, not one.
+    hsts_include_subdomains: bool = False
 
     # ------------------------------------------------------- resource consumption (Phase 4a)
     #
@@ -418,6 +479,23 @@ class Settings(BaseSettings):
         )
 
     @property
+    def security_header_policy(self) -> SecurityHeaderPolicy:
+        """The headers every response carries (Phase 4b).
+
+        Built here, from settings, and handed to `create_app` - which is what lets a test build an
+        application with HSTS configured and assert the header that really goes out, rather than
+        asserting a string it also wrote.
+
+        ``relaxed_csp`` is ``None`` in production, and that is the control rather than a detail:
+        `/docs` and `/redoc` do not exist there (API8/T8.1), so the wide policy those pages need is
+        **not installed** instead of being installed and unreachable. See `app/core/headers.py`.
+        """
+        return SecurityHeaderPolicy(
+            hsts=hsts_value(self.hsts_max_age_seconds, self.hsts_include_subdomains),
+            relaxed_csp=None if self.is_production else DOCS_CSP,
+        )
+
+    @property
     def trusted_proxy_set(self) -> frozenset[str]:
         """``TRUSTED_PROXIES`` as a set, for an O(1) membership test per request."""
         return frozenset(proxy.strip() for proxy in self.trusted_proxies if proxy.strip())
@@ -465,6 +543,34 @@ class Settings(BaseSettings):
         if problems:
             raise InsecureConfigurationError(
                 "Refusing to start with weak password hashing: " + "; ".join(problems) + "."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _refuse_a_token_hsts_max_age(self) -> Self:
+        """``HSTS_MAX_AGE_SECONDS`` is either 0 (off) or at least a day. In every environment.
+
+        Not expressible as a ``Field`` bound, because the permitted set is ``{0} u [86400, 2y]``
+        and a ``ge=`` would either forbid "off" or permit five minutes.
+
+        Why a short value is refused rather than tolerated. HSTS is **remembered** protection:
+        its strength is exactly how long the browser keeps it, so `max-age=300` protects a user
+        for five minutes after a visit and not at all on the next one - while carrying the whole
+        lock-out risk during that window, because a certificate error inside it still has no
+        "proceed anyway". The operator who typed 300 believes HTTPS is now enforced. It is not,
+        and nothing would have told them.
+
+        Refused everywhere rather than only in production, on the same reasoning as the Argon2
+        floor (D3): a value this is read from the environment, and the environment is what differs
+        between a laptop and a server. Allowing it locally is how it reaches a deployment. The
+        honest consequence is that a developer who wants to *see* the header must set a real value;
+        the test suite sets one explicitly, which is also how it proves the value is configurable.
+        """
+        if 0 < self.hsts_max_age_seconds < MIN_HSTS_MAX_AGE_SECONDS:
+            raise InsecureConfigurationError(
+                "Refusing to start: HSTS_MAX_AGE_SECONDS must be 0 (no header) or at least "
+                f"{MIN_HSTS_MAX_AGE_SECONDS} seconds. A short max-age is protection the browser "
+                "forgets between visits, with the full lock-out risk and none of the mechanism."
             )
         return self
 

@@ -298,7 +298,11 @@ docker compose ps        # wait until the db service shows "healthy"
 .venv\Scripts\python.exe -m app.scripts.platform_admin revoke --email you@example.com   # takes effect on their next request
 
 # 6. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
-.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
+#    --no-server-header is part of the command, not a flourish: uvicorn adds `Server: uvicorn`
+#    in its HTTP protocol layer, BELOW ASGI and after the application has returned, so no
+#    middleware of ours can remove it. Naming the stack in every response is free
+#    reconnaissance (OWASP API8), and this flag is the only thing that stops it.
+.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header
 
 # 7. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed

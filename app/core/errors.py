@@ -208,6 +208,33 @@ async def database_error_handler(request: Request, exc: DBAPIError) -> JSONRespo
     return _service_unavailable(request_id)
 
 
+def _security_headers(request: Request) -> dict[str, str]:
+    """The Phase 4b security headers, for the one response that does not pass through them.
+
+    **The 500 bypasses every middleware this application adds.** Starlette builds its stack as
+    ``ServerErrorMiddleware -> user middleware -> ExceptionMiddleware -> router``, and a handler
+    registered for ``Exception`` - which is what `register_exception_handlers` registers below -
+    is installed on the *outermost* of those. So when a route raises, the exception propagates
+    past `SecurityHeadersMiddleware` (its wrapped ``send`` is never called) and the 500 is written
+    outside it. Probed on 2026-12-08 with a marker header: present on the 200 and on the 404,
+    absent on the 500.
+
+    So the headers are added here too, from the **same** `SecurityHeaderPolicy` the middleware
+    holds, read off ``app.state``. One object, two call sites - rather than a second list of
+    header values free to drift from the first.
+
+    Returns ``{}`` when no policy is on the application. That is not expected from
+    `create_app`, which always sets it; it is for an application assembled by hand in a test or a
+    script, where a 500 handler that raised ``AttributeError`` while handling an exception would
+    replace a diagnosable error with an undiagnosable one.
+    """
+    policy = getattr(request.app.state, "security_header_policy", None)
+    if policy is None:
+        return {}
+    headers: dict[str, str] = policy.headers_for(request.url.path)
+    return headers
+
+
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     request_id = _request_id(request)
     # Full traceback goes to the server log (redacted), tagged with the request id.
@@ -216,7 +243,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         exc_info=exc,
         extra={"request_id": request_id, "path": request.url.path, "method": request.method},
     )
-    return _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "Internal server error", request_id)
+    return _error(
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        "Internal server error",
+        request_id,
+        _security_headers(request),
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:

@@ -20,6 +20,7 @@ from app.api.v1.router import api_router
 from app.core.body_limit import RequestBodySizeLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
+from app.core.headers import SecurityHeadersMiddleware
 from app.core.logging import configure_logging
 from app.core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware
 from app.core.rate_limit import InMemoryRateLimiter
@@ -89,20 +90,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.state.session_factory = build_session_factory(engine)
 
-    # Middleware added LAST runs FIRST (outermost). Request id must wrap everything.
+    # Resolved once, at start-up, and kept on app.state for the ONE response the middleware below
+    # cannot reach: a 500. Starlette installs a handler registered for `Exception` on
+    # `ServerErrorMiddleware`, which is OUTSIDE every middleware added here, so a route that
+    # raises produces a response this stack never sees. Measured on 2026-12-08 with a marker
+    # header - present on 200 and 404, absent on 500 - and the reason
+    # `app/core/errors.py::unhandled_exception_handler` reads this attribute and adds the headers
+    # itself. One policy object, two call sites, one source of truth.
+    app.state.security_header_policy = settings.security_header_policy
+
+    # Middleware added LAST runs FIRST (outermost). Security headers must wrap everything.
     #
     # The resulting order, outermost first, and each position is a decision:
     #
-    #   RequestIdMiddleware     -> every response, 413 included, carries X-Request-ID
-    #   CORSMiddleware          -> a browser can read the 413 instead of seeing an opaque
-    #                              network error with no status
-    #   RequestBodySizeLimit    -> refuses before the router, so the body is never buffered and
-    #                              the route function is never entered
+    #   SecurityHeadersMiddleware -> every response this stack produces carries the headers,
+    #                                including the 413 below and a CORS preflight's 204, neither
+    #                                of which comes from a route
+    #   RequestIdMiddleware       -> every response, 413 included, carries X-Request-ID
+    #   CORSMiddleware            -> a browser can read the 413 instead of seeing an opaque
+    #                                network error with no status
+    #   RequestBodySizeLimit      -> refuses before the router, so the body is never buffered and
+    #                                the route function is never entered
     #
-    # The body limit is added FIRST and is therefore INNERMOST of the three, which is the only
-    # position that gets all of the above. Outside the request-id middleware it would answer
-    # without the header this API promises on every error; outside CORS it would be unreadable
-    # to the browser clients `CORS_ORIGINS` exists for.
+    # The body limit is added FIRST and is therefore INNERMOST, which is the only position that
+    # gets all of the above. Outside the request-id middleware it would answer without the header
+    # this API promises on every error; outside CORS it would be unreadable to the browser clients
+    # `CORS_ORIGINS` exists for.
     app.add_middleware(
         RequestBodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes
     )
@@ -115,6 +128,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             expose_headers=[REQUEST_ID_HEADER],
         )
     app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, policy=app.state.security_header_policy)
 
     register_exception_handlers(app)
     app.include_router(api_router)
