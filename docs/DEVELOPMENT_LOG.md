@@ -315,20 +315,23 @@ calls* — 2166 hashes to run 1177 tests, most of them re-hashing the same four 
 ### One repair to an older entry, named because the log is evidence (D12)
 
 A control-character scan of this file found **two BEL bytes** in the 2026-12-02 entry, at what
-should read `.venv\Scriptslembic.exe`: an earlier session's `` was interpreted as an escape
-somewhere between the shell and the file, so two pasted commands in the log's own evidence cannot
-be copy-pasted. Both were repaired.
+should read `.venv\Scripts\alembic.exe`: an earlier session's `\a` was interpreted as an escape
+somewhere between the shell and the file, so two pasted commands in the log's own evidence could
+not be copy-pasted. Both were repaired.
 
-**This is not a D12 case and the distinction is worth keeping straight.** D12 governs a wrong
-*claim* - a number, a date, a statement about what happened - which is struck through and
+**This is not a D12 case, and the distinction is worth keeping straight.** D12 governs a wrong
+*claim* — a number, a date, a statement about what happened — which is struck through and
 corrected in place with a dated note, never silently replaced. This was byte corruption: no claim
 changed, the command that ran was obviously `alembic`, and restoring it restores the content
 rather than rewriting it. It is named here anyway, in its own commit, because "I silently edited
 the evidence file and it was fine" is exactly the sentence D12 exists to prevent anybody writing.
 
-The scan is now worth running after any scripted edit to these documents: the same mangling
-produced `.venv\Scriptsuff.exe` as `\Scripts` + `` in this session's roadmap draft, caught
-before the commit.
+**The same mangling then hit this very paragraph, which is the useful part.** Writing the note
+through a Python replacement turned its own `\Scripts\alembic` into a BEL byte a second time, and
+the roadmap's `\Scripts\ruff.exe` into a carriage return earlier in the session — both caught by
+re-running the scan rather than by reading the diff, because a BEL byte is invisible in a diff.
+**A Windows path in these documents must be written through a quoted heredoc, never through a
+string literal in a scripted edit, and the control-character scan belongs after every such edit.**
 
 ### What was NOT checked
 
