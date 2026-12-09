@@ -84,6 +84,18 @@ project** for a CS student: explain the security reasoning behind decisions, not
   are added **in the commit that introduces the first control needing them**, and the next
   control adds only its own. This does not reopen the *phase* merge recorded in
   `docs/ROADMAP.md` - 4a is still one sub-phase; only its single commit was the error.
+- **History may be rewritten only while it is local and unpushed, and only without losing
+  content** (owner's call, 2026-12-09). A `git reset --soft`, a reword, a squash or a rebase is
+  allowed on commits that exist nowhere but this machine, and only when every line of work
+  survives the operation — the rewrite moves commit boundaries, never content. It must be
+  **stated explicitly in the session report**: what was rewritten, why, and the evidence that
+  nothing was lost. **Pushed history is never rewritten** — no force-push, no rebase of a branch
+  that has a remote, no amend of a commit `origin` has seen. Once a commit is pushed it is
+  somebody else's reference point and a CI run's subject; rewriting it makes every record that
+  cites it a dangling pointer, which is the same objection D12 makes to silently editing the
+  development log and the one that makes `audit_events` refuse `UPDATE`. A rewrite that loses
+  content is not permitted even locally: that is not a tidier history, it is deleted work with no
+  diff to recover it from. Still ask before any rewrite, under the destructive-actions rule above.
 - **Commit after each logical step (model, service, route, tests, docs) — never leave a phase
   only in the working tree.** A session can end at any moment (usage limit, crash, closed
   terminal), and uncommitted work has no history, no diff to review and nothing to roll back to;
