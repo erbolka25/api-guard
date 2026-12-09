@@ -160,7 +160,12 @@ matters more than the measurement**, so it goes first.
 
 The pytest *step* timing was read from the API (`10:02:53` → `10:06:39`) rather than from the job
 total, which includes checkout, `pip install` and two bootstrap passes. **The real ratio is about
-1.5× per test, not 10×.** Nor is 35 minutes a figure this machine has produced recently: the 4a
+1.5× per test, not 10×.**
+
+> **Corrected later the same day, and the original left in place (D12):** this row compares 1177
+> local tests against CI's 1032, so it needed normalising. CI then ran **the same 1177 in 195s**,
+> making the real figure **1.99×**, not 1.5×. See "CI on PR #6" below. The conclusion does not
+> change. Nor is 35 minutes a figure this machine has produced recently: the 4a
 entry below records `1032 passed in 672.33s (0:11:12)` on 2026-12-08, which is itself 1.7× *today's*
 run with 145 *fewer* tests. Today's run was on AC power, Balanced power plan.
 
@@ -311,6 +316,84 @@ calls* — 2166 hashes to run 1177 tests, most of them re-hashing the same four 
   run-to-run spread on this machine is ~2×, so any improvement smaller than that cannot be
   demonstrated, and A, B and C all pay in isolation or fidelity for minutes nobody is waiting on.
   Revisit — with A first — if the suite crosses roughly 15 minutes or CI crosses 10.
+
+### CI on PR #6: the secrets job failed, and what it caught
+
+**The first push was not green, and that is recorded rather than smoothed over.** Run
+`48255145728` on `a91a999`:
+
+```
+test (py3.13 + postgres 18)        pass   3m15s
+audit (pip-audit, both locks)      pass     31s
+secrets (gitleaks, full history)   FAIL      8s
+```
+
+The finding, reproduced locally with the same digest-pinned image and the same config, run
+without `--redact` so the matched value could actually be read:
+
+```
+Finding:     ...uction", secret_key=strong_secret, hsts_max_age_seconds=86_400
+Secret:      hsts_max_age_seconds=86_400
+RuleID:      generic-api-key
+Entropy:     3.940073
+File:        tests/unit/test_security_headers.py
+Line:        477
+Commit:      9311a730622f0c9dba450de1342ad35eb819fe95
+```
+
+**The "secret" is the string `hsts_max_age_seconds=86_400`** — a Python keyword-argument name and
+the integer 86 400, which is one day, the floor on a non-zero HSTS max-age. The rule saw
+`secret_key=` as a key assignment and captured the *next* comma-separated token as its value. The
+thing actually assigned to `secret_key` is `strong_secret`, a pytest fixture that returns
+`secrets.token_urlsafe(48)` per test run, so no secret — real or fake — is in the file at all.
+Entropy 3.94 is what a long snake_case identifier scores.
+
+**Why reformatting the line was not the fix.** gitleaks scans *history*, and commit `9311a73` is
+already pushed. Changing line 477 today would silence future scans while the job kept failing on
+the commit that exists, so an allowlist entry is the only thing that can turn this green — which is
+precisely why it has to be justified rather than just added. The entry follows the rule
+`.gitleaks.toml` already states for itself: name **both** the exact value and the exact file, never
+a rule-wide or file-wide exclusion, because a broad entry hides the next real secret that lands in
+the same place.
+
+**The allowlist was then proved narrow, not taken on trust.** The existing entry (2026-12-01) set
+the precedent of a non-vacuity scan, so this one got the same. Rather than committing probe data
+to this repository, a throwaway repository was built in a scratch directory holding only
+`.gitleaks.toml` and two files, and scanned in git mode exactly as CI does:
+
+| Probe | What it was | Expected | Result |
+|---|---|---|---|
+| A | the allowlisted string in `tests/unit/test_security_headers.py` | no finding | **no finding** |
+| B | a *different* fake secret in that same file | still a finding | **`stripe-access-token`, line 9** |
+| C | the allowlisted string at a *different* path (`test_cors.py`) | still a finding | **`generic-api-key`, line 4** |
+
+```
+leaks found: 2        (exactly B and C; A is allowed)
+```
+
+So the entry is scoped in **both** directions: it does not exclude the file, and it does not
+excuse the string anywhere else. The probe repository was deleted afterwards; the fake key it
+contained never entered this repository.
+
+Then the real scan, on the real history, with the entry in place:
+
+```
+145 commits scanned.
+no leaks found
+```
+
+**What this episode is actually evidence of**, and it is the reason it gets this much space: the
+secret scanner's value is not that it is right, it is that it is *loud*. A scanner tuned until it
+never fires is a scanner nobody would notice going quiet. The cost is that every false positive
+has to be read, understood and written down — and the moment that cost is paid with a rule-wide
+exclusion instead, the control is gone while the green check remains.
+
+**A measurement correction the CI run supplies.** The entry above compared this machine's 388.29s
+to CI's 226s for 1032 tests, giving ~1.5× per test. CI has now run **the same 1177 tests in
+195s (3m15s)**, which is the comparison that does not need normalising: **388.29s against 195s is
+1.99×**, and per test 0.330s against 0.166s. So the local penalty is **about 2×, not 1.5× and not
+10×**. The conclusion is unchanged and slightly strengthened: CI is the gate, it runs the full
+suite in under four minutes, and the run-to-run spread on this machine is itself about 2×.
 
 ### One repair to an older entry, named because the log is evidence (D12)
 

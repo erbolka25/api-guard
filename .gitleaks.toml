@@ -43,3 +43,37 @@ flags the identical string when it sits at a different path.
 condition = "AND"
 paths = ['''tests/unit/test_logging\.py$''']
 regexes = ['''^sk_live_abc123$''']
+
+[[allowlists]]
+description = """
+tests/unit/test_security_headers.py — the string `hsts_max_age_seconds=86_400`, which the
+`generic-api-key` rule reads as a secret because of what sits next to it on line 477:
+
+    environment="production", secret_key=strong_secret, hsts_max_age_seconds=86_400
+
+Why this is not a credential:
+  - it is not a value at all. It is a **Python keyword-argument name and a literal integer** -
+    86 400 seconds is one day, the floor `MIN_HSTS_MAX_AGE_SECONDS` enforces on a non-zero
+    `Strict-Transport-Security` max-age. The rule matched `secret_key=` as a key assignment and
+    then captured the *next* comma-separated token as the value;
+  - `strong_secret`, the thing actually assigned to `secret_key`, is a **pytest fixture name**.
+    The fixture is `tests/conftest.py::strong_secret` and it returns `secrets.token_urlsafe(48)`,
+    generated per test run - so the signing key in these tests exists only in memory and no
+    secret, real or fake, is in the file;
+  - it authorises nothing and was never issued by anyone. Entropy 3.94 is what a long snake_case
+    identifier scores, not evidence of randomness.
+
+Scope is deliberately narrow, the same way the entry above is: condition = AND, so this applies
+only to that exact string in that exact file. Any other secret in this file is still a finding,
+and this string at any other path is still a finding - verified by a non-vacuity scan recorded in
+DEVELOPMENT_LOG 2026-12-09.
+
+Not fixed by reformatting the line instead, and the reason is worth stating: gitleaks scans
+**history**, and commit 9311a73 already contains the line. Reformatting today would silence future
+scans of future commits while the job kept failing on the commit that is already pushed, so an
+allowlist is the only thing that can make this green - which is also why the entry has to be
+justified rather than just added.
+"""
+condition = "AND"
+paths = ['''tests/unit/test_security_headers\.py$''']
+regexes = ['''^hsts_max_age_seconds=86_400$''']
