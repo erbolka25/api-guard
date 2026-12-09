@@ -312,6 +312,24 @@ calls* — 2166 hashes to run 1177 tests, most of them re-hashing the same four 
   demonstrated, and A, B and C all pay in isolation or fidelity for minutes nobody is waiting on.
   Revisit — with A first — if the suite crosses roughly 15 minutes or CI crosses 10.
 
+### One repair to an older entry, named because the log is evidence (D12)
+
+A control-character scan of this file found **two BEL bytes** in the 2026-12-02 entry, at what
+should read `.venv\Scriptslembic.exe`: an earlier session's `` was interpreted as an escape
+somewhere between the shell and the file, so two pasted commands in the log's own evidence cannot
+be copy-pasted. Both were repaired.
+
+**This is not a D12 case and the distinction is worth keeping straight.** D12 governs a wrong
+*claim* - a number, a date, a statement about what happened - which is struck through and
+corrected in place with a dated note, never silently replaced. This was byte corruption: no claim
+changed, the command that ran was obviously `alembic`, and restoring it restores the content
+rather than rewriting it. It is named here anyway, in its own commit, because "I silently edited
+the evidence file and it was fine" is exactly the sentence D12 exists to prevent anybody writing.
+
+The scan is now worth running after any scripted edit to these documents: the same mangling
+produced `.venv\Scriptsuff.exe` as `\Scripts` + `` in this session's roadmap draft, caught
+before the commit.
+
 ### What was NOT checked
 
 - **No adversarial testing of any 4b control.** The headers, CORS, the Host list and the revoke
@@ -2035,7 +2053,7 @@ still right: a new table grants nothing until a migration says otherwise, in a r
 shown to control them:
 
 ```
-$ .venv\Scriptslembic.exe -x db=test downgrade 0007
+$ .venv\Scripts\alembic.exe -x db=test downgrade 0007
 INFO  [alembic.runtime.migration] Running downgrade 0008 -> 0007, grants for the runtime role
 
 $ docker compose exec -T db psql -U apiguard -d apiguard_test -tA -c "<grant query>"
@@ -2045,7 +2063,7 @@ $ .venv\Scripts\python.exe -m pytest tests/integration/test_database_privileges.
 FAILED tests/integration/test_database_privileges.py::test_the_runtime_role_holds_exactly_the_expected_grants
 1 failed, 22 passed in 5.54s
 
-$ .venv\Scriptslembic.exe -x db=test upgrade head        # grants restored, test passes
+$ .venv\Scripts\alembic.exe -x db=test upgrade head        # grants restored, test passes
 ```
 
 **Fresh-volume verification (the one-line claim, actually run).** D10 claims a fresh volume now
