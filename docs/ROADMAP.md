@@ -1209,7 +1209,7 @@ scope is what it is rather than what was first written.
       This phase changed the blast radius of an injection with **write** access, not of a
       read-only one.
 
-## Phase 4 — Security controls 🟡
+## Phase 4 — Security controls ✅ Done (2026-12-09)
 
 **Deliverable:** Request size limits, security headers, security-relevant HTTP hardening, and
 the two items carried forward from the 2c-2 report as the owner's decisions (2026-12-01). Rate
@@ -1376,40 +1376,247 @@ rate-limiting problem and no rate limit solves either.
       no user is attack surface. Recorded in the README's limitations and in
       `docs/THREAT_MODEL.md` T4.2; revisit only with a real streaming endpoint
 
-### 4b — Security headers, CORS, TrustedHost, and the deactivation script ⚪
+### 4b — HTTP hardening and the operator deactivation script ✅ Done (2026-12-09)
 
-**Deliverable:** security response headers, the CORS configuration reviewed rather than assumed,
-`TrustedHostMiddleware`, and `app/scripts/deactivate_user.py`.
+**Deliverable:** `app/core/headers.py` (a frozen `SecurityHeaderPolicy` plus pure-ASGI
+middleware), `app/core/host_check.py`, the CORS block in `app/main.py` reviewed rather than
+assumed, `app/scripts/user_status.py`, migration `0013`, four new `Settings` values with three
+validators, and four test modules.
 
-**DoD:**
-- [ ] Security headers on every response, each one justified for an **API** rather than copied
-      from a web-app checklist: a `Content-Security-Policy` matters for `/docs` and almost
-      nowhere else, and `X-Frame-Options` on a JSON endpoint is cargo cult
-- [ ] `TrustedHostMiddleware` with an explicit allow-list, and the Host-header question answered:
-      this API generates no absolute URLs, so the attack is not password-reset poisoning - name
-      what it actually is here before adding the middleware
-- [ ] CORS reviewed: `allow_credentials` is **not** set today and must not become set without a
-      decision, because tokens travel in a body and a header rather than in a cookie
-- [ ] **`python -m app.scripts.deactivate_user activate|deactivate --email <address>`**
-      (decision **D13**), the same shape as `platform_admin.py`: the schema owner's credential, a
-      retyped confirmation, an audit event with a `NULL` actor
-- [ ] **The runtime role's column-level `UPDATE (is_active)` grant on `users` goes away** in the
-      same migration, so deactivation stops being something the application's own credential can
-      do. The six test arrangements that flip `is_active` through the application's connection
-      move to the owner's engine at the same time (the escalate-the-setup rule in
-      `tests/integration/conftest.py`)
-- [ ] Each control has at least one test that fails if the control is removed
-- [ ] Forced 500 shows no traceback in the response body
-- [ ] Login test logs contain no password or token substrings
+**Three of the four controls are properties of every *response*, not of any route.** That is the
+shape of the whole sub-phase and it is why the headline evidence is an inventory over response
+**types** and not over endpoints: a header applied by middleware is a claim about the
+middleware's *reach*, and what differs between responses is the producer, not the path.
 
-### Carried over from the original Phase 4 scope
+**DoD — security response headers:**
+- [x] Headers on **every** response, each justified for an **API** rather than copied from a
+      web-app checklist. Five sent: `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+      no-referrer`, a `default-src 'none'` CSP with `frame-ancestors`/`base-uri`/`form-action`
+      explicitly at `'none'` (none of the three falls back to `default-src`), `Cache-Control:
+      no-store`, and `Strict-Transport-Security` only when configured. `Server` stripped
+- [x] **Four headers deliberately not sent, with a reason each in the module** rather than a
+      silence: `X-Frame-Options` (superseded by `frame-ancestors`, which the CSP sets),
+      `X-XSS-Protection` (removed from browsers, and the value that is not `0` reintroduced
+      vulnerabilities), `Permissions-Policy` and COOP/COEP (this API serves no documents and has
+      no cross-origin isolation surface). The DoD asked for the cargo-cult question to be
+      answered, and the answer is a list of absences, not a longer list of headers
+- [x] **The 500 bypassed every middleware, and it was found by probing rather than by reading.**
+      Starlette builds the stack as `ServerErrorMiddleware` → user middleware →
+      `ExceptionMiddleware` → router, and a handler registered for `Exception` is installed on
+      the **outermost** of those, so a raising route produced a response the header middleware
+      never saw: present on the 200 and the 404, absent on the 500. One `SecurityHeaderPolicy`
+      object now serves both call sites, with `test_headers_for_is_the_single_source_both_call_sites_use`
+      and `test_the_policy_is_frozen` to stop them drifting apart again
+- [x] The inventory is over **nine response types from four distinct producers** (a route return,
+      an `HTTPException`, Starlette's own 404/405, and the 500 handler), parametrised in
+      `tests/unit/test_security_headers.py::test_every_response_type_carries_the_headers`
+- [x] Four of the nine re-asserted over **real HTTP against the real routes** in
+      `tests/integration/test_security_headers_over_http.py`: a genuine 409 from a duplicate
+      registration, a genuine 429 from the limiter (with `Retry-After` still intact), a genuine
+      401 and 404 from the tenant routes, and a genuine 413 from 4a's body ceiling
+- [x] `Cache-Control: no-store` on every response rather than the authenticated ones, and the
+      predicate it replaces shown to be **already wrong twice** - `POST /auth/login` carries no
+      `Authorization` header and returns two tokens, `POST /auth/register` carries none and
+      returns an email address. The exemption list would be empty, so there is none: **decision
+      D16**, an exemption mechanism with no user is attack surface. The deployment consequence is
+      in the README rather than implied - this API cannot be put behind a cache for performance
+- [x] **The relaxed `/docs` CSP is absent in production, not merely unreachable.** The wider
+      policy is *built* only when `ENVIRONMENT != production`;
+      `test_the_relaxed_policy_does_not_exist_in_production` asserts the object is `None`, not
+      that the path is a 404. Absent and unreachable fail differently: an unreachable branch
+      becomes reachable the day somebody changes a path comparison.
+      `test_the_docs_policy_names_every_origin_the_docs_html_loads_from` parses FastAPI's own
+      HTML, so a future FastAPI that changes CDN is a red test rather than a blank page
+- [x] **HSTS is opt-in, and the reason is not caution.** The application cannot tell whether it
+      is served over TLS - behind a terminating proxy it sees plain HTTP, and `X-Forwarded-Proto`
+      is a claim by whoever sent it, the same reason `X-Forwarded-For` is ignored without
+      `TRUSTED_PROXIES` - so "send it when the request is secure" would key a control on
+      attacker-controlled input. `0` sends **no header** rather than `max-age=0`, a non-zero value
+      below one day refuses to start (a short max-age is protection the browser forgets),
+      `includeSubDomains` is separately opt-in, and `preload` is **never generated at any
+      setting**: the preload list is a one-way door whose removal takes months and depends on
+      browser vendors shipping a new list. Accepted risk **R14**
+- [x] Non-vacuity asserted **twice**, once per call site:
+      `test_removing_the_middleware_removes_the_headers` and
+      `test_removing_the_policy_removes_the_headers_from_the_500`. Without them every assertion
+      above would still pass if the headers came from somewhere else entirely
+
+**DoD — CORS reviewed rather than assumed:**
+- [x] `allow_credentials` is a **literal `False`**, not an omission, so the day somebody needs
+      cookies the diff says so. The reasoning is recorded: the same-origin policy stops another
+      origin from **reading** a response, never from **sending** the request, so what stops a
+      hostile page *acting* is that it holds no credential to attach - which is exactly what this
+      setting preserves. This API has no cookie, so allowing credentials would buy nothing and
+      cost that
+- [x] No wildcard anywhere: methods enumerated (`GET`, `POST`, `PATCH`, `DELETE` - no `PUT`,
+      because no route takes one), headers enumerated, and `expose_headers` naming only
+      `X-Request-ID` and `Retry-After`, the two a browser client has a reason to read
+- [x] The middleware is **not installed at all** when no origin is configured, which is the
+      shipped default - so the default state is "no CORS", not "CORS with an empty list"
+- [x] Production refuses `"*"` and refuses an `http://` origin (a cleartext origin cannot be a
+      trusted one). **Every** environment refuses an entry that is not a bare origin, because a
+      trailing slash silently matches nothing: it **fails safe, which is what makes it
+      dangerous** - the operator believes the client is allow-listed and the browser disagrees
+- [x] **The honest limit measured and pinned instead of asserted away:** a *refused* preflight
+      still carries `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers`. Starlette
+      omits `Allow-Origin`, which is what makes the browser refuse, so this is **disclosure and
+      not access** - no response body becomes readable, and the same two facts are obtainable by
+      sending the requests directly. Recorded in the threat model under T8.3 and held by a test,
+      so a future Starlette that changes it is a visible change
+
+**DoD — the Host allow-list:**
+- [x] **The attack class named before the middleware was written**, which is what the DoD asked
+      for. Password-reset poisoning **does not apply**: this API builds no absolute URL, sends no
+      email, and returns no `Location` header anywhere in the codebase. What is real is three
+      things - **cache poisoning** (a shared cache keys on the path and on whatever `Vary` names,
+      not on `Host`, so a response served for a foreign host can be returned to other clients -
+      the independent half of `no-store`), **routing confusion** (`Host` is how a proxy picks a
+      backend, so answering one this deployment does not serve makes this process the default
+      backend for any name that resolves to it), and **reflection** (`Host` is the one request
+      field that names *us*, and it lands in log lines, metric labels and any future webhook
+      URL). Threat **T8.7**. *The honest statement: this control closes no hole the API has
+      today; it stops a future feature opening one, for one header comparison per request*
+- [x] Written as `app/core/host_check.py` rather than configured as Starlette's
+      `TrustedHostMiddleware`, and the four measured differences are the reason, not preference:
+      the refusal is **this API's own `{detail, request_id}` envelope** with `X-Request-ID` rather
+      than plain text, it **carries the security headers**, it **issues no redirect** (Starlette
+      307s a bare host to the `www` form, which would make an unrecognised `Host` a *reflected
+      redirect*), and **wildcard patterns are refused in every environment** - a wildcard makes a
+      subdomain nobody remembers creating, including a dangling DNS record pointing at a provider
+      somebody else can claim, a valid `Host` here
+- [x] The refusal **names no host this deployment serves**, does **not write the rejected value
+      to the log** (it is attacker-controlled and would land in a log line), and happens **before
+      the body is read**. Two `Host` headers are refused rather than resolved
+- [x] Production refuses `"*"` **and** an empty list, because they are the same mistake -
+      deploying without setting the variable - failing in opposite directions
+- [x] The shipped default `["*"]` switches the check **off**, recorded as accepted risk **R14**
+      rather than hidden: no fixed default can be right, because the correct list is a fact about
+      a deployment's DNS, and *a default that breaks local development is a control a developer
+      deletes rather than configures*. `test_the_suite_itself_runs_with_the_check_enabled` is the
+      non-vacuity guard - without it the shipped default would make all twenty tests pass against
+      no control at all
+
+**DoD — deactivation as an operator act (decision D13):**
+- [x] `python -m app.scripts.user_status deactivate|reactivate --email <address>` - the same
+      shape as `platform_admin.py`: the schema owner's credential (`MIGRATION_DATABASE_URL`,
+      refused by name when absent), a **retyped confirmation** of the address, `--yes` to skip it,
+      and an audit event with a `NULL` actor. *Named `user_status` rather than `deactivate_user`,
+      because the script also reactivates and a name that describes one direction of a two-way
+      switch is a name somebody will trust and be wrong about*
+- [x] **The runtime role's column-level `UPDATE (is_active)` on `users` is gone** - migration
+      `0013`, which also widens the audit-event CHECK to seventeen types. The full set of writes
+      the runtime role may make to that table is now `INSERT (id, email, password_hash)` and
+      `UPDATE (password_hash, updated_at)`, **with no exception beside them**
+- [x] The revoke is a **tested control, not a migration nobody checked**:
+      `test_the_runtime_role_cannot_switch_an_account_off` asserts `permission denied` as the
+      application's own role. The two columns deciding whether an account may act at all,
+      `is_active` and `is_platform_admin`, are now both outside the application's reach
+- [x] What the revoke buys stated in **both** directions, the second being the one that is easy to
+      miss: a compromised process can no longer **reactivate** an account an operator switched off
+      (deactivation is the containment step, so a credential that can undo it makes containment
+      only as strong as the web process - the thing that was compromised), and it can no longer
+      **deactivate every account** with one `WHERE`-less statement, a denial of service needing no
+      volume at all that the application writes no audit event for, because it was never supposed
+      to make the write
+- [x] **Deactivation revokes every live refresh-token family, and the test says why that is not
+      redundant.** `is_active = false` already refuses every request, since the flag is read from
+      the database on each one; the revocation is what makes **reactivation** safe, because
+      surviving families would mean switching the account back on - what an operator does after a
+      password reset - silently restores every session that existed at the moment of
+      deactivation, *including the attacker's*, with nothing saying so.
+      `test_deactivation_revokes_every_live_session` (three families) and
+      `test_reactivation_does_not_bring_the_old_sessions_back` are the pair. Access tokens are
+      covered by the same act, because each carries its family's `fid` (2c-3)
+- [x] Reactivation revokes nothing and records `revoked_session_count: 0`, asserted as a
+      **present** key rather than an absent one: the zero is the trail stating that nothing was
+      revived
+- [x] The flag, the revocation and the audit event are **one transaction** -
+      `test_the_flag_and_the_revocation_and_the_event_are_one_transaction`. The three fail in
+      different directions: the flag without the revocation is the bug above, the revocation
+      without the flag logs everybody out of an account that can log straight back in, and either
+      without the event is a security-relevant act with no record of it
+- [x] A no-op (deactivating an already-inactive account) succeeds and **writes nothing**, so the
+      append-only table cannot be inflated by re-running the command
+- [x] The output carries no secret and no connection string, and the command refuses to do its job
+      when handed the application role's credential
+- [x] **The six test arrangements moved, and the rule was followed rather than bent.** The six
+      that flipped `is_active` through the application's own connection are now `writes_committed`
+      tests in `tests/integration/test_deactivated_subject.py`, where the **arrangement** commits
+      through the owner's engine and the **request under test** runs as `apiguard_app`:
+      *escalate the setup step, not the test*. The `db_owner` marker was the wrong tool, because
+      it swaps the whole connection and would have moved the request under test to the owner too.
+      Two of the six are this project's headline API2 evidence -
+      `test_the_three_login_failure_responses_are_byte_identical` and
+      `test_every_refresh_failure_returns_a_byte_identical_body` (**D6**) - and until this phase
+      they were the only tests of their kind never exercising the runtime role's grants
+
+**DoD — the three items carried from the original Phase 4 scope:**
+- [x] Each control has at least one test that fails if the control is removed: headers (two
+      non-vacuity tests, one per call site), CORS (the middleware absent when no origin is
+      configured), the Host list (the suite runs with the check enabled), and the revoke
+      (`permission denied` as the runtime role)
+- [x] A forced 500 shows **no traceback in the response body** -
+      `test_the_500_body_still_carries_no_traceback`, which is the same forced exception that
+      exposed the middleware-bypass above, so one probe closed a Phase 1 claim and opened a
+      Phase 4b bug
+- [x] Login test logs contain no password or token substrings - re-asserted in 4b on the Host
+      refusal too (`test_the_rejected_host_is_not_written_to_the_log`), because the rejected
+      value is attacker-controlled
+
+**What 4b deliberately did not build:**
+- **No `Permissions-Policy`, COOP or COEP**, and no `X-Frame-Options`/`X-XSS-Protection`. A header
+  sent because a scanner asks for it is cargo cult; the scanner's opinion is not a threat model.
+- **No HSTS by default, and no `preload` at any setting.** R14, above.
+- **No per-route exemption from `no-store`**, and none from the body ceiling either (**D16**).
+- **No `X-Forwarded-Proto` handling.** It is a claim by whoever sent it. `TRUSTED_PROXIES` stays
+  empty by default and `X-Forwarded-For` stays ignored without an allow-list.
+- **No tenant-visible deactivation**, no self-service deactivation and no `is_active` in any
+  response schema. The flag is an operator's, and its subject learns about it by being logged out.
+- **No `NOLOGIN` owner role** - that is **D11**, recorded and not scheduled, and it is the
+  unfinished business this phase's revoke does *not* address: a compromised **owner** credential
+  can still write `is_active`.
+- **No deployment checklist verified from outside.** HSTS, the host list and the reverse proxy's
+  own body limit are one piece of work with one owner, and the artifact that could check them is a
+  Phase 6 CLI check, not a unit test. R14's revisit condition.
+
+### Carried over from the original Phase 4 scope ✅ all closed
 
 **DoD:**
 - [x] Request size limits ✅ 4a
-- [ ] Security headers → 4b
-- [ ] Each control has at least one test that fails if the control is removed (4a ✅; 4b open)
-- [ ] Forced 500 shows no traceback in the response body → 4b
-- [ ] Login test logs contain no password or token substrings → 4b
+- [x] Security headers ✅ 4b
+- [x] Each control has at least one test that fails if the control is removed ✅ 4a and 4b, and
+      in 4b the non-vacuity guard is asserted **once per call site** rather than once per control,
+      because the headers have two producers
+- [x] Forced 500 shows no traceback in the response body ✅ 4b. The same forced exception is what
+      exposed the middleware bypass, so one probe confirmed a Phase 1 claim and opened a 4b bug
+- [x] Login test logs contain no password or token substrings ✅ 4b, extended to the Host refusal,
+      whose rejected value is attacker-controlled
+
+### Phase 4 — complete (2026-12-09)
+
+**The evidence, pasted rather than summarised.** Both databases confirmed at `0013 (head)` as
+`apiguard_owner` first, because a suite run against a stale schema fails in ways that look like
+code faults:
+
+```
+.venv\Scripts\alembic.exe current               ->  0013 (head)
+.venv\Scripts\alembic.exe -x db=test current    ->  0013 (head)
+.venv\Scripts\alembic.exe check                 ->  No new upgrade operations detected.
+.venv\Scripts\ruff.exe check .                  ->  All checks passed!
+
+.venv\Scripts\python.exe -m pytest -v --durations=25
+1177 passed in 388.29s (0:06:28)
+[exited with code 0]
+```
+
+No failures, no errors, no skips, no `xfail`. **1177** tests, against **1032** at the end of 4a.
+
+**What Phase 4 did not do, stated so the phase is not read as more than it is.** It bounded what
+one request may cost this process (4a) and it fixed the shape of every response (4b). It did not
+test the controls adversarially - that is Phase 5, and until then the honest claim about all of
+them is the project's standing one: *the specific checks we ran did not find the specific issues
+they look for*. Three of 4b's controls are also only as strong as a deployment's configuration
+(**R14**), and nothing in this repository can observe that configuration.
 
 ## Phase 5 — Security test suite ⚪
 
