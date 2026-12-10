@@ -50,7 +50,7 @@ wrong the day after it is written.
   of my own expectations wrong rather than the code. Mutation testing is Phase 5
   precisely because a hand-run probe proves one control at a time.
 - **An honest threat model, with accepted risks instead of a clean bill of health.**
-  [THREAT_MODEL.md](docs/THREAT_MODEL.md) names ten accepted risks (R1–R10), each with its cost
+  [THREAT_MODEL.md](docs/THREAT_MODEL.md) names every accepted risk, each with its cost
   and its revisit condition, keeps the designs that turned out to be **wrong** next to what
   replaced them, and records corrections visibly rather than rewriting them away. The
   [known limitations](#known-limitations) below are the short version.
@@ -94,10 +94,10 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3** and **Phase 4a** are done; 4a is in
-review. Phase 4b (security headers, CORS, `TrustedHost`, and the operator deactivation script) is
-next. Full detail, including every definition-of-done checkbox and everything each phase
-deliberately did *not* build, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+**Work in progress.** Phases 0–2e, **all of Phase 3** and **all of Phase 4** are done. Phase 5
+(the security test suite) is next. Full detail, including every
+definition-of-done checkbox and everything each phase deliberately did *not* build, is in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 | Phase | | |
 |---|---|---|
@@ -115,8 +115,8 @@ deliberately did *not* build, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 | 3b | Notes and object-level authorization (BOLA), the audit-coverage and BOLA inventories | ✅ |
 | 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | ✅ |
 | 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | ✅ |
-| 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | 🟡 in review |
-| 4b | Security headers, CORS, `TrustedHost`, and the operator deactivation script | ⚪ next |
+| 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | ✅ |
+| 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
 | 5–8 | Security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
@@ -205,6 +205,64 @@ deliberately did *not* build, is in [docs/ROADMAP.md](docs/ROADMAP.md).
   one process; an edge limit refuses before a Python process is involved at all, which is the only
   place metering malformed traffic is cheap
 
+**HTTP hardening (Phase 4b)**
+
+- **Five security headers on every response** — `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, a `default-src 'none'` Content-Security-Policy,
+  `Cache-Control: no-store`, and `Strict-Transport-Security` only when an operator configures it.
+  `Server` is removed. Four headers are deliberately **not** sent, with a reason each in
+  `app/core/headers.py`: `X-Frame-Options` (superseded by `frame-ancestors`), `X-XSS-Protection`
+  (removed from browsers, and the value that is not `0` reintroduced vulnerabilities),
+  `Permissions-Policy` and COOP/COEP (this API serves no documents). A header sent because a
+  scanner wants it is cargo cult; the scanner's opinion is not a threat model
+- **The 500 response bypasses every middleware, and that was found by probing rather than by
+  reading.** Starlette installs a handler registered for `Exception` on its *outermost*
+  middleware, outside everything this application adds, so a raising route produced a response the
+  header middleware never saw: headers present on the 200 and the 404, absent on the 500. One
+  policy object now serves both call sites, and a test asserts it is the single source
+- `Cache-Control: no-store` is on **every** response rather than the authenticated ones. The
+  predicate it replaces is already wrong twice — login carries no `Authorization` header and
+  returns two tokens, register carries none and returns an email address. *Deployment
+  consequence, stated rather than implied: this API cannot be placed behind a cache for
+  performance without changing that line*
+- **The relaxed CSP that `/docs` needs does not exist in production** — it is *built* only
+  outside production, so it is absent rather than merely unreachable. An unreachable branch
+  becomes reachable the day somebody changes a path comparison
+- **CORS: an explicit allow-list, `allow_credentials` a literal `False`, no wildcard anywhere, and
+  the middleware is not installed at all when no origin is configured.** The same-origin policy
+  stops another origin from *reading* a response; it never stopped the request being *sent*. So
+  what stops a hostile page acting is that it holds no credential to attach — which is exactly
+  what `allow_credentials=False` preserves. Production refuses `"*"` and refuses an `http://`
+  origin. Every environment refuses an entry that is not a bare origin, because a trailing slash
+  silently matches nothing: it fails *safe*, which is what makes it dangerous — the operator
+  believes the client is allow-listed and the browser disagrees
+- **A `Host` allow-list**, refusing in this API's own error envelope, naming no host this
+  deployment serves, not writing the rejected value to the log, refusing before the body is read,
+  and issuing **no redirect** (Starlette's own middleware will 307 a bare host to the `www` form,
+  which would turn an unrecognised `Host` into a reflected redirect). The famous version of this
+  attack — password-reset poisoning — **does not apply**: this API builds no absolute URL, sends
+  no email and returns no `Location` header. What is real is cache poisoning, routing confusion
+  and reflection into logs and metric labels. *The honest statement: this control closes no hole
+  the API has today; it stops a future feature opening one.* Its default switches it **off**, and
+  the strength is therefore in the production refusal — see the limitations below
+
+**Operator-only actions**
+
+Two things this API deliberately cannot do to itself. Both run locally on the **schema owner's**
+credential, make you retype the address, and write an audit event with a `NULL` actor.
+
+- `python -m app.scripts.platform_admin grant|revoke --email <address>` — the only thing that
+  sets `is_platform_admin`
+- `python -m app.scripts.user_status deactivate|reactivate --email <address>` — the only thing
+  that writes `users.is_active` (Phase 4b, decision D13). Migration `0013` **revoked** the
+  application's column-level `UPDATE (is_active)`, so the privilege boundary and the operational
+  boundary are one line. **Deactivation also revokes every live refresh-token family, and that is
+  not redundant:** the flag alone already refuses every request, but if the families survived,
+  switching the account back on — what an operator does after a password reset — would silently
+  restore every session that existed at the moment of deactivation, *including the attacker's*,
+  and nothing would say so. Reactivation revokes nothing and records `revoked_session_count: 0`,
+  which is the trail stating that nothing was revived
+
 **Platform**
 
 - `GET /api/v1/health` and the readiness probe
@@ -212,8 +270,8 @@ deliberately did *not* build, is in [docs/ROADMAP.md](docs/ROADMAP.md).
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: security headers, the CORS and `TrustedHost` review and the operator deactivation
-script (Phase 4b), the security test suite (Phase 5) and the CLI (Phase 6). Two things are deliberately **not** built
+Not built yet: the security test suite (Phase 5) and the localhost-only security-testing CLI
+(Phase 6). Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
 per-workspace audit-events endpoint** — returning audit rows to a *workspace* role needs its own
@@ -288,17 +346,30 @@ docker compose ps        # wait until the db service shows "healthy"
 .venv\Scripts\alembic.exe upgrade head
 .venv\Scripts\alembic.exe -x db=test upgrade head
 
-# 5. OPTIONAL: make somebody a platform administrator. This is the ONLY way to set the flag;
-#    there is no endpoint, no signup field and no UI, and the application's own database
-#    credential cannot write the column (it has column-level UPDATE on users that excludes it).
-#    So this runs as the SCHEMA OWNER - an operator act, not an application act - and it asks
-#    you to retype the address, because the dangerous mistake is being sure about the wrong
-#    account. Register the account through the API first.
+# 5. OPTIONAL, and the two things this API cannot do to itself. Both run as the SCHEMA OWNER -
+#    an operator act, not an application act - because the application's own credential holds a
+#    column-level UPDATE on `users` that excludes both columns. Both ask you to retype the
+#    address, because the dangerous mistake is being sure about the WRONG account. Register the
+#    account through the API first.
+#
+# 5a. Platform administrator. The ONLY way to set the flag: no endpoint, no signup field, no UI.
 .venv\Scripts\python.exe -m app.scripts.platform_admin grant --email you@example.com
 .venv\Scripts\python.exe -m app.scripts.platform_admin revoke --email you@example.com   # takes effect on their next request
 
+# 5b. Deactivate or reactivate an account (Phase 4b, D13). The ONLY thing that writes
+#     `users.is_active`; migration 0013 revoked that grant from the runtime role. Deactivating
+#     also revokes every live refresh-token family - not redundant, because reactivating would
+#     otherwise silently restore every session that existed when the account was switched off,
+#     INCLUDING an attacker's. Reactivating revokes nothing, and the audit event says so.
+.venv\Scripts\python.exe -m app.scripts.user_status deactivate --email them@example.com
+.venv\Scripts\python.exe -m app.scripts.user_status reactivate --email them@example.com
+
 # 6. Run the API -> http://127.0.0.1:8000/api/v1/health  (docs at /docs in development only)
-.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
+#    --no-server-header is part of the command, not a flourish: uvicorn adds `Server: uvicorn`
+#    in its HTTP protocol layer, BELOW ASGI and after the application has returned, so no
+#    middleware of ours can remove it. Naming the stack in every response is free
+#    reconnaissance (OWASP API8), and this flag is the only thing that stops it.
+.venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header
 
 # 7. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
@@ -479,6 +550,35 @@ that and was deliberately not used: a setting living only inside the database is
 code review and absent from a fresh volume, which is the same argument decision D10 makes about
 table grants.
 
+**Three of Phase 4b's controls are only as strong as a deployment's configuration, and nothing
+here can check it** (accepted risk **R14**). `HSTS_MAX_AGE_SECONDS` ships as `0`, which sends no
+header at all, and `ALLOWED_HOSTS` ships as `["*"]`, which switches the Host check off. Neither
+default is laziness: the application genuinely cannot tell whether it is being served over TLS -
+behind a terminating proxy it sees plain HTTP, and `X-Forwarded-Proto` is a claim by whoever sent
+it, which is the same reason `X-Forwarded-For` is ignored without a `TRUSTED_PROXIES` allow-list -
+so "send HSTS when the request is secure" would key a control on attacker-controlled input. And no
+fixed host list can be right, because the correct one is a fact about a deployment's DNS:
+`127.0.0.1` breaks `localhost`, `localhost` breaks a container reached by service name, either
+breaks the test suite, and *a default that breaks local development is a control a developer
+deletes rather than configures*.
+
+*What the exposure actually is:* without HSTS, a user who types `http://` once is subject to a
+downgrade on that first request, and this API's credentials travel in request bodies and headers,
+so that one request can carry a password. HSTS is the only control that closes the **first** visit.
+*Why enabling it blindly would be worse,* which is the asymmetry that makes opt-in correct: the
+header's value is that the browser **remembers** it, so a cached `max-age` means a certificate
+error has no "proceed anyway" for a year, with no way to reach the browsers that already cached
+it. A `preload` directive is worse still and this project will not generate one at any setting -
+joining the preload list is a one-way door whose removal takes months and depends on browser
+vendors shipping a new list.
+
+**A refused CORS preflight still discloses which methods and request headers this API accepts.**
+Measured, not assumed: Starlette omits `Access-Control-Allow-Origin` - which is what makes the
+browser refuse - and still sends `Allow-Methods` and `Allow-Headers`. That is **disclosure, not
+access**: no response body becomes readable, and the same two facts are obtainable by sending the
+requests directly. Pinned by a test rather than asserted away, so a future Starlette that changes
+it is a visible change.
+
 Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MODEL.md#8-known-residual-risks-accepted-for-mvp)):
 
 - **R1** — `POST /auth/register` answers 409 for an address that already exists, which is account
@@ -540,6 +640,17 @@ Accepted risks, one line each ([full text and revisit conditions](docs/THREAT_MO
   because the cap sits inside `verify_password` so the unknown-email and known-email paths
   saturate identically.
 
+- **R14** - the transport-layer controls are **deployment requirements this repository cannot
+  enforce**. `HSTS_MAX_AGE_SECONDS` is `0` (no header) and `ALLOWED_HOSTS` is `["*"]` (the Host
+  check off), because the application cannot tell whether it is served over TLS - behind a
+  terminating proxy it sees plain HTTP, and `X-Forwarded-Proto` is a *claim by whoever sent it* -
+  and because no fixed host list can be right for every deployment's DNS. Production refuses to
+  boot with `ALLOWED_HOSTS` set to `"*"` or empty, and refuses a `"*"` or `http://` CORS origin;
+  that is the strongest thing a codebase can do about a fact it cannot observe. It deliberately
+  does **not** cover HSTS, because a deployment behind a proxy that sets the header itself would
+  then be unable to start, and a start-up refusal that fires on a correct configuration is one
+  somebody routes around.
+
 Also true, and smaller:
 
 - There is **no push channel** — no email, no device notification — so a user learns about a
@@ -553,17 +664,25 @@ Also true, and smaller:
   so a member who asks why they lost access finds a count rather than a row about themselves.
 - Nothing rate-limits the destructive actions specifically; they are bounded only by the general
   per-caller write limit.
+- `Cache-Control: no-store` on **every** response means this API cannot be placed behind a cache
+  for performance without changing that line. There is no per-route exemption and the exemption
+  list would be empty anyway (the only candidate is `/api/v1/health`, and a cached liveness answer
+  is a stale "ok" from a process that may have died) - **decision D16**, the same argument as the
+  body ceiling's missing opt-out: an exemption mechanism with no user is attack surface.
 - The body ceiling means **no endpoint can stream a request body**. Nothing here does - every
   route parses JSON, which buffers the whole body anyway. **There is no per-route exemption, and
   that is decision D16, not an omission:** an opt-out with no user today would be a tested,
   documented way to turn the ceiling off, so a streaming endpoint has to be added by changing
   this middleware deliberately. Revisited only when such an endpoint actually exists.
-- The application's database role holds `UPDATE (is_active)` on `users` **for six test
-  arrangements, not for application code** — no endpoint and no service writes that column today.
-  It is named here rather than left as a comment, because a grant wider than the code needs is
-  exactly the kind of thing that stops being noticed. **It now has a deadline rather than a
-  follow-up:** decision **D13** puts deactivation in an operator script in Phase 4b, and the grant
-  goes away in the same migration, with the six arrangements moving to the owner's engine.
+- The application's database role **no longer holds `UPDATE (is_active)` on `users`** — the
+  grant that existed only for six test arrangements was revoked by migration `0013` in Phase 4b
+  (decision **D13**), and the six arrangements moved to the owner's engine as committing tests.
+  The full set of writes the runtime role may make to that table is now
+  `INSERT (id, email, password_hash)` and `UPDATE (password_hash, updated_at)`, with no exception
+  beside them: **the two columns that decide whether an account may act at all, `is_active` and
+  `is_platform_admin`, are both outside the application's reach.** The direction that is easy to
+  miss is the second one — a compromised process can no longer *reactivate* an account an
+  operator switched off, so containment is no longer only as strong as the web process.
 - `SELECT` on `users` is still **table-level**, so the runtime role can read `password_hash` for
   every user. Phase 3c-2 narrowed the *write* privileges on that table, not the read ones: the
   blast radius of a **read-only** injection is unchanged (hardening item H3).
@@ -588,6 +707,7 @@ Also true, and smaller:
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
+- [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
 
 ## License

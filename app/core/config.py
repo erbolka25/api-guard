@@ -8,6 +8,7 @@ Security design (ASVS 5.0 V13, OWASP API8):
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from functools import lru_cache
 from typing import Self
@@ -15,6 +16,8 @@ from typing import Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.headers import DOCS_CSP, SecurityHeaderPolicy, hsts_value
+from app.core.host_check import ALLOW_ANY, VALID_HOST_ENTRY
 from app.core.rate_limit import (
     DEFAULT_MAX_ENTRIES,
     RateLimitPolicy,
@@ -31,6 +34,21 @@ from app.core.security import (
 )
 
 MIN_SECRET_KEY_LENGTH = 32
+#: One day. The floor on a non-zero ``HSTS_MAX_AGE_SECONDS`` - see the validator for why a short
+#: max age is refused rather than accepted as "some protection".
+MIN_HSTS_MAX_AGE_SECONDS = 86_400
+
+#: One DNS label, or an IPv4 octet: letters, digits and interior hyphens.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+#: A bare origin: ``scheme://host`` with an optional port, and nothing after it. Deliberately
+#: narrow - no path, no trailing slash, no userinfo, no query, no ``null`` - because this is
+#: matched against a browser's ``Origin`` header *literally*, and a browser never sends any of
+#: those. Anything looser would accept a string that silently matches nothing. The IPv6
+#: alternative is bracketed because that is how a URL carries one. See
+#: ``_require_well_formed_cors_origins``.
+_ORIGIN_PATTERN = re.compile(
+    rf"https?://(?:{_LABEL}(?:\.{_LABEL})*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{{1,5}})?"
+)
 # Any value containing this marker is treated as an unfilled placeholder (see .env.example).
 PLACEHOLDER_MARKER = "CHANGE_ME"
 
@@ -140,7 +158,113 @@ class Settings(BaseSettings):
     jwt_issuer: str = Field(default="api-guard", min_length=1, max_length=255)
     jwt_audience: str = Field(default="api-guard-api", min_length=1, max_length=255)
 
+    # ------------------------------------------------------------ CORS (Phase 4b, OWASP API8)
+    #
+    # **EMPTY BY DEFAULT, and empty means the middleware is not installed at all.** For an API with
+    # no browser client the correct policy is no CORS headers whatsoever: a browser then refuses
+    # every cross-origin read by default, which is the behaviour we want and costs us nothing to
+    # get. CORS is not a control we add; it is a control we *relax*, per origin, on purpose.
+    #
+    # What it is relaxing, since "CORS" is the most misunderstood name in web security: the
+    # same-origin policy stops a page on `evil.test` from READING a response from this API. It
+    # does not stop the page from SENDING the request - a cross-origin `POST` is dispatched and
+    # arrives here whatever the CORS configuration says. So an allow-list is about who may read
+    # answers, and the thing that stops a hostile page from *acting* is that it has no credential
+    # to attach (see `allow_credentials` below, which is where that stops being true).
+    #
+    # `"*"` is refused in production (T8.3) and permitted in development, which is the same shape
+    # as the `SECRET_KEY` placeholder rule: a developer poking at the API from a file:// page or a
+    # local front-end dev server genuinely needs it, and nothing it exposes locally is real. The
+    # production refusal is not about the wildcard being bad on its own - with
+    # `allow_credentials=False` a wildcard is survivable - it is that `"*"` plus a later change to
+    # credentials is the single worst CORS configuration there is, and the day somebody makes that
+    # change they will not be re-reading this file.
     cors_origins: list[str] = Field(default_factory=list)
+
+    # ------------------------------------------------- the Host allow-list (Phase 4b, API8)
+    #
+    # Which values of the `Host` header this deployment serves. `app/core/host_check.py` carries
+    # the threat analysis - cache poisoning, routing confusion, and `Host` being the one request
+    # field that names *us* rather than the caller - and the honest statement that this is not
+    # closing a hole the API has today but making sure a future feature cannot open one.
+    #
+    # DEFAULT `["*"]`, which switches the check off, and that needs defending because every other
+    # default in this file is the safe one:
+    #
+    #   - The correct allow-list is a fact about a *deployment's* DNS, and the code cannot know
+    #     it. Any non-wildcard default would be wrong: `127.0.0.1` breaks `localhost`,
+    #     `localhost` breaks a container reached by service name, and either breaks the test
+    #     suite, whose client sends `Host: testserver`.
+    #   - A default that broke local development is a control a developer deletes rather than
+    #     configures, and a deleted control is worth less than one that is off by default and
+    #     refused in production.
+    #
+    # So the strength of this setting is entirely in the production refusal below: `"*"` and an
+    # empty list are both refused at start-up, so a production deployment cannot have the check
+    # off and cannot have it configured to refuse everything.
+    #
+    # Wildcard *patterns* (`*.example.com`) are refused everywhere, not just in production, and
+    # that is a narrowing on purpose - Starlette's own middleware supports them. A wildcard in a
+    # host allow-list means a subdomain nobody remembers creating, including a dangling DNS record
+    # pointing at a provider somebody else can claim, is a valid `Host` for this API.
+    allowed_hosts: list[str] = Field(default_factory=lambda: [ALLOW_ANY])
+
+    # ------------------------------------------------------------ HSTS (Phase 4b, OWASP API8)
+    #
+    # The ONE security header in this project that is configurable, and the one that can do
+    # damage. Every other header `app/core/headers.py` sends is a constant, because every other
+    # header is a statement about *our* responses. `Strict-Transport-Security` is a statement
+    # about the *transport* of the deployment, which the code cannot know, and an instruction the
+    # browser then **remembers** - so it is the one that has to be a deployment decision.
+    #
+    # OFF BY DEFAULT (0), and that is not a weak default - it is the only honest one:
+    #
+    #   - **Over plain HTTP the header is required to be ignored.** RFC 6797 §7.2: a user agent
+    #     MUST ignore an STS header field received over a non-secure transport. A local
+    #     `http://127.0.0.1` dev server that sent it would be sending a line that does nothing, to
+    #     a reader who would conclude the control is on. Worse than absent.
+    #   - **The code cannot tell whether it is being served over TLS.** Behind a terminating proxy
+    #     the application sees plain HTTP and the client sees HTTPS; directly, it may be either.
+    #     `X-Forwarded-Proto` is a header, which is to say a claim by whoever sent it - the same
+    #     reason `TRUSTED_PROXIES` is empty by default and `X-Forwarded-For` is ignored without an
+    #     allow-list. So "send it when the request is secure" would be a control keyed on
+    #     attacker-controlled input. An operator who knows the deployment is HTTPS sets the number.
+    #
+    # WHY ENABLING IT WRONGLY LOCKS USERS OUT, which is the asymmetry that makes opt-in correct.
+    # The header's entire value is persistence: once a browser has cached `max-age=31536000` for a
+    # host, it rewrites every `http://` request to that host locally and refuses to let the user
+    # click past a certificate error - there is no "proceed anyway" for an HSTS host. That is
+    # exactly what you want when the certificate is valid, and an outage you cannot recall when it
+    # is not: an expired certificate, a certificate for the wrong name, a host moved back to plain
+    # HTTP for an internal tool. **The browsers that cached it are unreachable.** You cannot push a
+    # retraction; you can only wait out the max age, which is why the ceiling here is two years and
+    # the floor is not zero-point-something.
+    #
+    # The bounds are refusals, not pydantic reflex:
+    #   - 0 means OFF and sends no header (see `hsts_value` - `max-age=0` is a different
+    #     instruction, it tells a browser to FORGET a policy, and sending that by default would be
+    #     a deployment disabling HSTS for its own host).
+    #   - the floor below (enforced by a validator, because "0 or >= 86400" is not expressible as a
+    #     Field bound) is one day. A `max-age=300` is a control that expires between visits: the
+    #     protection is only ever as long as the memory, so a short value buys the appearance of
+    #     HSTS and none of the mechanism, while carrying the full lock-out risk for five minutes.
+    #   - 63 072 000 is two years, the longest anyone sensibly sets. Above that the number stops
+    #     being a policy and becomes a commitment nobody at that organisation will still work there
+    #     to honour.
+    #
+    # There is deliberately **no `preload` setting.** The `preload` directive asks browser vendors
+    # to ship this host in a list compiled into the browser, which means the protection applies
+    # before the first visit - and removal takes months and is not in the deployment's control. A
+    # one-way door is not a configuration value, and a project that cannot yet rotate a credential
+    # (D11) should not be opening one.
+    hsts_max_age_seconds: int = Field(default=0, ge=0, le=63_072_000)
+    # OPT-IN, and separately from the max age on purpose. `includeSubDomains` is the clause that
+    # turns one host's expired certificate into an outage for every subdomain, including ones
+    # created after the header was set and ones nobody remembers. It is the right setting for a
+    # deployment that owns every name under its domain and serves all of them over TLS; it is a
+    # trap for one that has a `status.` page on a different provider. So enabling HSTS and widening
+    # it to subdomains are two decisions, not one.
+    hsts_include_subdomains: bool = False
 
     # ------------------------------------------------------- resource consumption (Phase 4a)
     #
@@ -418,6 +542,23 @@ class Settings(BaseSettings):
         )
 
     @property
+    def security_header_policy(self) -> SecurityHeaderPolicy:
+        """The headers every response carries (Phase 4b).
+
+        Built here, from settings, and handed to `create_app` - which is what lets a test build an
+        application with HSTS configured and assert the header that really goes out, rather than
+        asserting a string it also wrote.
+
+        ``relaxed_csp`` is ``None`` in production, and that is the control rather than a detail:
+        `/docs` and `/redoc` do not exist there (API8/T8.1), so the wide policy those pages need is
+        **not installed** instead of being installed and unreachable. See `app/core/headers.py`.
+        """
+        return SecurityHeaderPolicy(
+            hsts=hsts_value(self.hsts_max_age_seconds, self.hsts_include_subdomains),
+            relaxed_csp=None if self.is_production else DOCS_CSP,
+        )
+
+    @property
     def trusted_proxy_set(self) -> frozenset[str]:
         """``TRUSTED_PROXIES`` as a set, for an O(1) membership test per request."""
         return frozenset(proxy.strip() for proxy in self.trusted_proxies if proxy.strip())
@@ -465,6 +606,107 @@ class Settings(BaseSettings):
         if problems:
             raise InsecureConfigurationError(
                 "Refusing to start with weak password hashing: " + "; ".join(problems) + "."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _require_well_formed_allowed_hosts(self) -> Self:
+        """Every ``ALLOWED_HOSTS`` entry must be a bare host. In every environment.
+
+        A host with a scheme (``https://api.example.com``), a path, or a wildcard pattern can
+        never match a ``Host`` header, because a ``Host`` header carries none of those. The
+        failure is the same shape as a malformed ``CORS_ORIGINS`` entry and worse in its effect:
+        there, a silently-unmatched origin means a browser client is refused; here it means
+        **every request to this deployment is refused**, because the allow-list the operator
+        thinks names their host names nothing. An outage, from one string.
+
+        Wildcards are refused rather than supported - see the field's comment and
+        `app/core/host_check.py` - so `*.example.com` fails here by name instead of being quietly
+        treated as a literal that matches nothing.
+
+        The entry is not echoed, for the reason the trusted-proxy validator gives: the rule in
+        this file is that an error message names the problem and never the value.
+        """
+        entries = [entry.strip() for entry in self.allowed_hosts if entry.strip()]
+        bad = [
+            entry
+            for entry in entries
+            if entry != ALLOW_ANY and not VALID_HOST_ENTRY.fullmatch(entry.lower())
+        ]
+        if bad:
+            raise InsecureConfigurationError(
+                f"Refusing to start: {len(bad)} ALLOWED_HOSTS "
+                f"{'entry is' if len(bad) == 1 else 'entries are'} not a bare host. An entry is a "
+                "hostname with an optional port, or an IPv6 literal in brackets - no scheme, no "
+                "path, and no wildcard pattern. An entry a Host header can never equal refuses "
+                "every request to this deployment."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _require_well_formed_cors_origins(self) -> Self:
+        """Every ``CORS_ORIGINS`` entry must be a real origin. In every environment.
+
+        An origin is ``scheme://host`` with an optional port and **nothing else** - no path, no
+        trailing slash, no query. That is not pedantry about a URL grammar; it is what the
+        comparison does. Starlette's ``CORSMiddleware`` matches the browser's ``Origin`` header
+        against these strings **literally**, and a browser never sends a trailing slash. So
+        ``https://app.example.com/`` matches nothing, ever.
+
+        This is refused rather than tolerated for the same reason a malformed ``TRUSTED_PROXIES``
+        entry is: it **fails safe, and that is exactly what makes it dangerous.** No origin
+        matches, so no CORS headers go out, so the browser refuses the response - and the operator
+        who added the entry believes the front-end is allow-listed. They will debug the front-end.
+        Nothing would have told them the string was the problem.
+
+        ``null`` is refused by the same rule, and worth naming because it is the one an attacker
+        would like present: a sandboxed iframe and a ``file://`` page both send ``Origin: null``,
+        so allow-listing it allows *any* of them.
+
+        The value is not echoed. A misconfigured origin is not a secret, but the rule in this file
+        is that an error message names the problem and never the value, and making an exception
+        "just for the harmless ones" is how the habit is lost.
+        """
+        bad = [
+            origin
+            for origin in (raw.strip() for raw in self.cors_origins)
+            if origin and origin != "*" and not _ORIGIN_PATTERN.fullmatch(origin)
+        ]
+        if bad:
+            raise InsecureConfigurationError(
+                f"Refusing to start: {len(bad)} CORS_ORIGINS "
+                f"{'entry is' if len(bad) == 1 else 'entries are'} not a bare origin. An origin "
+                "is scheme://host[:port] with no path and no trailing slash - a browser's Origin "
+                "header never carries one, so an entry that does matches nothing and silently "
+                "disables CORS for that client."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _refuse_a_token_hsts_max_age(self) -> Self:
+        """``HSTS_MAX_AGE_SECONDS`` is either 0 (off) or at least a day. In every environment.
+
+        Not expressible as a ``Field`` bound, because the permitted set is ``{0} u [86400, 2y]``
+        and a ``ge=`` would either forbid "off" or permit five minutes.
+
+        Why a short value is refused rather than tolerated. HSTS is **remembered** protection:
+        its strength is exactly how long the browser keeps it, so `max-age=300` protects a user
+        for five minutes after a visit and not at all on the next one - while carrying the whole
+        lock-out risk during that window, because a certificate error inside it still has no
+        "proceed anyway". The operator who typed 300 believes HTTPS is now enforced. It is not,
+        and nothing would have told them.
+
+        Refused everywhere rather than only in production, on the same reasoning as the Argon2
+        floor (D3): a value this is read from the environment, and the environment is what differs
+        between a laptop and a server. Allowing it locally is how it reaches a deployment. The
+        honest consequence is that a developer who wants to *see* the header must set a real value;
+        the test suite sets one explicitly, which is also how it proves the value is configurable.
+        """
+        if 0 < self.hsts_max_age_seconds < MIN_HSTS_MAX_AGE_SECONDS:
+            raise InsecureConfigurationError(
+                "Refusing to start: HSTS_MAX_AGE_SECONDS must be 0 (no header) or at least "
+                f"{MIN_HSTS_MAX_AGE_SECONDS} seconds. A short max-age is protection the browser "
+                "forgets between visits, with the full lock-out risk and none of the mechanism."
             )
         return self
 
@@ -517,8 +759,44 @@ class Settings(BaseSettings):
             # incident, by somebody debugging a 429, at 3am. Refusing to start is the only
             # place that decision gets caught before it becomes permanent.
             problems.append("RATE_LIMIT_ENABLED must be true")
+        # The Host allow-list's entire strength is here, because the field's default is `["*"]`
+        # (see the field's comment for why no non-wildcard default can be right). Both halves are
+        # refused, and they are different mistakes with the same cause - somebody deployed without
+        # setting the variable:
+        #   "*"    the check is off, so this process is the default backend for any name that
+        #          resolves to it, which is how an "internal" service becomes reachable by name
+        #   empty  the check refuses everything, which is an outage dressed as a control - the
+        #          same mistake as a rate limit of 0
+        host_entries = [entry.strip() for entry in self.allowed_hosts if entry.strip()]
+        if not host_entries:
+            problems.append("ALLOWED_HOSTS must not be empty (it would refuse every request)")
+        elif ALLOW_ANY in host_entries:
+            problems.append(f'ALLOWED_HOSTS must not contain "{ALLOW_ANY}"')
         if any(origin.strip() == "*" for origin in self.cors_origins):
             problems.append('CORS_ORIGINS must not contain "*"')
+        # Beyond what Phase 4b was asked for, and included because it is the same class of
+        # mistake as the wildcard and costs one line. An allow-listed `http://` origin in
+        # production means the page this API trusts is itself served over plain HTTP - so the
+        # access token that page holds travels in cleartext on every request it makes, and an
+        # attacker on the path can rewrite the page that holds it. Allow-listing such an origin is
+        # declaring a cleartext client to be a trusted one.
+        #
+        # Flat, with no localhost exemption, and the cost is named: "production, but I want to
+        # point my local front-end at it" becomes a refusal to start rather than a convenience.
+        # That is the right way round - pointing a development page at a production API is how a
+        # real token ends up in a development browser - and the escape hatch is to run the thing
+        # you are debugging with ENVIRONMENT=development, which is what it is.
+        insecure = [
+            origin
+            for origin in (raw.strip() for raw in self.cors_origins)
+            if origin.startswith("http://")
+        ]
+        if insecure:
+            problems.append(
+                f"{len(insecure)} CORS_ORIGINS "
+                f"{'entry is' if len(insecure) == 1 else 'entries are'} http:// - a cleartext "
+                "origin cannot be a trusted one, because the token it holds travels in the clear"
+            )
 
         if problems:
             raise InsecureConfigurationError(

@@ -178,12 +178,15 @@ EXPECTED_COLUMN_GRANTS: dict[tuple[str, str], set[str]] = {
     # password_hash upgrade above is refused. Measured, not reasoned - the probe is in
     # docs/DEVELOPMENT_LOG.md (2026-12-07).
     #
-    # `is_active` has **no application writer**, and is the one entry in this inventory without a
-    # call site. It is granted because the suite's six deactivation arrangements write it as the
-    # runtime role (the 2026-12-02 decision recorded at the top of this package's conftest), and
-    # they cannot escalate: a second connection on the owner's credential cannot see an
-    # uncommitted row. Named here rather than hidden, with the follow-up in docs/ROADMAP.md.
-    ("users", "UPDATE"): {"password_hash", "is_active", "updated_at"},
+    # `is_active` was HERE until Phase 4b (migration 0013), as the one entry in this inventory
+    # without a call site - granted only because six test arrangements wrote it as the runtime
+    # role. Decision D13 set that deadline and 4b met it: deactivation is now an operator act
+    # performed with the schema owner's credential (`app/scripts/user_status.py`), the six
+    # arrangements moved to `test_deactivated_subject.py` as committing tests, and the column
+    # appears below in UNWRITABLE_USER_COLUMNS instead. The two columns that decide whether an
+    # account may act at all - `is_active` and `is_platform_admin` - are now both outside the
+    # application's reach, and this map has no exception left in it.
+    ("users", "UPDATE"): {"password_hash", "updated_at"},
 }
 
 #: Writes to `users` the runtime role may **never** make: the statement, and the reason the
@@ -205,6 +208,27 @@ UNWRITABLE_USER_COLUMNS: dict[str, tuple[str, str]] = {
         "UPDATE users SET is_platform_admin = true",
         "decision D2: platform-admin privilege is granted only by a local operator command "
         "running as the schema owner, never by anything the API's credential can do",
+    ),
+    # Phase 4b / decision D13, and the newest member of this list. `is_active` is read by
+    # `get_active_user` on EVERY authenticated request, so it is the switch that ends somebody's
+    # access now rather than at token expiry - which makes both directions of writing it
+    # dangerous for a compromised application process, and the second one is easy to miss:
+    #
+    #   deactivate  one statement with no WHERE switches off every account in the database. A
+    #               denial of service needing no volume at all, and the application writes no
+    #               audit event for a write it was never supposed to make.
+    #   reactivate  undoes the containment step an operator took against a compromised or abusive
+    #               account. A credential that can undo containment means the containment is only
+    #               as strong as the web process - which is the thing that was compromised.
+    #
+    # The statement below is the deactivating direction because it is the one whose refusal is
+    # unambiguous; the privilege is a single column grant, so refusing one UPDATE of it refuses
+    # both.
+    "is_active": (
+        "UPDATE users SET is_active = false",
+        "decision D13: an account is switched off and on by a local operator command running as "
+        "the schema owner, so a compromised application process can neither deactivate every "
+        "account in the database nor undo an operator's containment",
     ),
     # Not asked for by the brief and withheld on the same principle: there is no change-address
     # endpoint, and the address is what login resolves, so an UPDATE privilege on it would be

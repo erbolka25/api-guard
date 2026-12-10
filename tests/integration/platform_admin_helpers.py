@@ -86,12 +86,26 @@ def create_committed_user(owner_engine: Engine, email: str) -> uuid.UUID:
 def set_platform_admin(owner_engine: Engine, user_id: uuid.UUID, *, value: bool) -> None:
     """Set or clear the flag - **as the OWNER, because the application cannot.**
 
-    The contrast with `test_deleted_subject.py`'s `_deactivate_committed_user` is the point and is
-    worth reading alongside it: that helper deliberately uses the **runtime** engine, because
-    `UPDATE (is_active)` is a privilege the application genuinely holds. This one cannot, because
-    `is_platform_admin` is not in the column grant - and if it ever were, this helper would start
-    working with the runtime engine and `test_the_arrangement_needs_the_owners_credential` is the
-    test that would notice.
+    **CORRECTION (2026-12-08, Phase 4b.)** This paragraph used to read: "The contrast with
+    `test_deleted_subject.py`'s `_deactivate_committed_user` is the point and is worth reading
+    alongside it: that helper deliberately uses the **runtime** engine, because `UPDATE
+    (is_active)` is a privilege the application genuinely holds. This one cannot, because
+    `is_platform_admin` is not in the column grant." The first half stopped being true with
+    migration 0013: decision **D13** revoked the application's column-level `UPDATE (is_active)`,
+    so deactivation escalates to the owner too and that helper (now
+    `committed_helpers.deactivate_committed_user`) uses the owner's engine. The contrast is gone
+    because the two columns are now treated the same way, which was the point of D13.
+
+    What is still true, and is the reason this function exists: `is_platform_admin` is not in the
+    application's column grant, so this arrangement **cannot** be performed by the credential
+    every request runs under. The surviving example of the opposite case - a privilege the
+    application genuinely holds, so the arrangement must *not* escalate - is
+    `committed_helpers.expire_committed_token`, which writes `refresh_tokens` on the runtime
+    engine.
+
+    The corrected sentence is left visible rather than rewritten, per decision **D12**: a stale
+    claim in a comment is evidence of what we believed when we wrote it, and quietly replacing it
+    makes "what did we actually know, and when?" unanswerable.
 
     This is a direct `UPDATE` rather than a call to `app.scripts.platform_admin`, deliberately:
     the arrangement for a test of the *endpoint* should not depend on the *script* being correct,

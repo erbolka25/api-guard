@@ -18,8 +18,15 @@ Rebuilt (owner's decision, 2026-12-02) so that the **arrangement** escalates and
 - a committed `users` row is created and later deleted through the **owner's** engine, because
   deleting a user is an operator's act and no code path in the application performs one -
   `apiguard_app` deliberately holds no `DELETE` on `users`;
-- deactivation goes through the **runtime** engine, because `UPDATE on users` is a privilege the
-  application really has and really uses (`needs_rehash`, `is_active`);
+- deactivation goes through the **owner's** engine too, **as of Phase 4b**. It used to go through
+  the runtime engine, and this line used to say so: "`UPDATE on users` is a privilege the
+  application really has and really uses (`needs_rehash`, `is_active`)". Half of that is still
+  true - the `needs_rehash` upgrade is the application's own write - and the `is_active` half
+  stopped being true with migration 0013, which revoked the column-level `UPDATE (is_active)`
+  under decision **D13**. Switching an account off is now an operator act, so the arrangement
+  escalates for it as well. The contrast this module exists to draw is unchanged, only narrower;
+  the step that still runs as the runtime role is `expire_committed_token`, used by
+  `test_deactivated_subject.py`, because `UPDATE on refresh_tokens` really is the application's;
 - every request under test goes through an application built on `TEST_DATABASE_URL`, i.e. as
   `apiguard_app`, with **no `get_db` override**, so the handler opens its own session and commits
   for real.
@@ -48,32 +55,30 @@ It is worth knowing before wondering why the test database's `audit_events` grow
 from __future__ import annotations
 
 import io
-import logging
-import uuid
 from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
-from sqlalchemy import Engine, delete, func, select, update
+from sqlalchemy import Engine
 from sqlalchemy import text as text_
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
-from app.core import security
-from app.core.security import hash_password
-from app.main import create_app
-from app.models.user import User, normalize_email
-from tests.conftest import make_settings
 from tests.integration.auth_helpers import (
     AUTH_FAILURE_DETAIL,
     INVALID_REFRESH_DETAIL,
     ME_PATH,
-    PASSWORD,
     auth,
     events,
     login_pair,
     refresh,
+)
+from tests.integration.committed_helpers import (
+    count_committed_users,
+    create_committed_user,
+    deactivate_committed_user,
+    delete_committed_user,
+    purge_committed_users,
 )
 
 # writes_committed: these three really commit, for the locking reason in the docstring above.
@@ -97,46 +102,20 @@ MODULE_EMAILS = (
 
 # --------------------------------------------------------------------------------- arrangement
 #
-# Three helpers, one per role, and which role each uses is the point of the module.
-
-
-def _create_committed_user(owner_engine: Engine, email: str) -> uuid.UUID:
-    """A real, committed, active user - created as the OWNER.
-
-    The password hash comes from the application's own `hash_password`, not a placeholder, because
-    these tests log in through the real route: a hand-made hash could pass while the two halves of
-    the system disagreed about the format. It pays the real Argon2 cost (~24 ms), which decision
-    D3 says every environment pays, including this one.
-    """
-    with Session(owner_engine) as session:
-        user = User(email=normalize_email(email), password_hash=hash_password(PASSWORD))
-        session.add(user)
-        session.commit()
-        return user.id
-
-
-def _delete_committed_user(owner_engine: Engine, user_id: uuid.UUID) -> None:
-    """Delete a user - as the OWNER, because the application cannot and must not.
-
-    `apiguard_app` holds `SELECT, INSERT, UPDATE` on `users` and no `DELETE`, derived from what
-    the code actually does. This statement is arrangement, not behaviour under test; the request
-    that follows it is what runs as the runtime role.
-    """
-    with Session(owner_engine) as session:
-        session.execute(delete(User).where(User.id == user_id))
-        session.commit()
-
-
-def _deactivate_committed_user(runtime_engine: Engine, user_id: uuid.UUID) -> None:
-    """Switch an account off - as the RUNTIME role, which genuinely has this privilege.
-
-    Not an escalation, and the contrast with the function above is deliberate: deactivation is
-    something the application is granted (`UPDATE on users`) and deletion is not. Using the owner
-    here too would have blurred a distinction the privilege model exists to draw.
-    """
-    with Session(runtime_engine) as session:
-        session.execute(update(User).where(User.id == user_id).values(is_active=False))
-        session.commit()
+# The functions this module arranges with live in `tests/integration/committed_helpers.py`,
+# together with the statement of **which credential each one uses** - which is the subject of this
+# module. They moved there in Phase 4b, when `test_deactivated_subject.py` became the second
+# module needing them: a copied arrangement is two definitions of "who may do this" that are free
+# to drift, and that is exactly the fact these tests exist to pin. The `live_client` fixture moved
+# to this package's `conftest.py` at the same time and for the same reason.
+#
+# One of those functions changed in 4b, and it is named here because this module's docstring used
+# to make a point of the contrast. `deactivate_committed_user` ran as the RUNTIME role, on the
+# argument that "`UPDATE on users` is a privilege the application really has and really uses".
+# Migration 0013 made that false - decision D13 revoked the application's column-level
+# `UPDATE (is_active)` - so it is an OWNER step now, like deletion. The step that is still a
+# runtime one is `expire_committed_token` in the other module, because `UPDATE on refresh_tokens`
+# really is the application's own privilege.
 
 
 @pytest.fixture
@@ -151,66 +130,12 @@ def clean_slate(owner_engine: Engine) -> Iterator[None]:
     to `apiguard_app` to make a test fixture work would widen production's privileges to suit the
     harness. Only the cleanup escalates.
     """
-
-    def purge() -> None:
-        with Session(owner_engine) as session:
-            session.execute(delete(User).where(User.email.in_(MODULE_EMAILS)))
-            session.commit()
-
-    purge()
+    purge_committed_users(owner_engine, MODULE_EMAILS)
     yield
-    purge()
-    with Session(owner_engine) as session:
-        remaining = session.scalar(
-            select(func.count()).select_from(User).where(User.email.in_(MODULE_EMAILS))
-        )
-    assert remaining == 0, "the deleted-subject tests left users behind in the test database"
-
-
-@pytest.fixture
-def live_client(runtime_database_url: SecretStr) -> Iterator[Callable[[], TestClient]]:
-    """Build a client whose requests really commit, connected as `apiguard_app`.
-
-    The important thing is what is **absent**: there is no
-    `app.dependency_overrides[get_db] = ...`. Without the override, `get_db` takes a session from
-    the application's own factory on its own engine, so the handler's `commit()` is a real commit
-    - which is what lets the owner's connection, in a different transaction, see the rows these
-    requests create and delete the user underneath them.
-
-    A factory rather than a client, so a test can open a second client after changing the database
-    underneath the first and prove the behaviour on a *fresh* connection as well as a reused one.
-
-    Two restores, both for reasons this suite has been bitten by before:
-
-    - `create_app()` calls `configure_logging()`, which REPLACES the root logger's handlers. The
-      `captured_logs` fixture installs its buffer there, so without the save/restore, building an
-      application would throw that buffer away and every log assertion would be made against an
-      empty string.
-    - `create_app()` installs process-wide Argon2 parameters, so they are put back for the same
-      reason `app_factory` does it: building an application must not change what later tests pay
-      per hash.
-    """
-    original_params = security.current_params()
-    clients: list[TestClient] = []
-
-    def build() -> TestClient:
-        root = logging.getLogger()
-        previous_handlers, previous_level = root.handlers, root.level
-        application = create_app(
-            make_settings(database_url=runtime_database_url.get_secret_value())
-        )
-        root.handlers, root.level = previous_handlers, previous_level
-        client = TestClient(application)
-        client.__enter__()
-        clients.append(client)
-        return client
-
-    try:
-        yield build
-    finally:
-        for client in reversed(clients):
-            client.__exit__(None, None, None)
-        security.configure_password_hashing(original_params)
+    purge_committed_users(owner_engine, MODULE_EMAILS)
+    assert count_committed_users(owner_engine, MODULE_EMAILS) == 0, (
+        "the deleted-subject tests left users behind in the test database"
+    )
 
 
 # --------------------------------------------------------------------------------- the tests
@@ -231,7 +156,7 @@ def test_the_requests_under_test_really_run_as_the_runtime_role(
        `current_user`, not from the URL string, so a credential that silently resolved to
        something else would be caught.
     2. **That role genuinely cannot delete a user.** This is what makes the owner's engine in
-       `_delete_committed_user` a necessity rather than a habit. If `DELETE on users` were ever
+       `delete_committed_user` a necessity rather than a habit. If `DELETE on users` were ever
        granted, the arrangement could stop escalating - and this assertion would be the thing
        that noticed, instead of nobody noticing that production had gained the privilege.
     """
@@ -279,11 +204,11 @@ def test_a_token_for_a_deleted_user_is_refused(
     (`test_refresh.py`), which is the right place for it.
     """
     client = live_client()
-    user_id = _create_committed_user(owner_engine, DELETED_SUBJECT_EMAIL)
+    user_id = create_committed_user(owner_engine, DELETED_SUBJECT_EMAIL)
     token = login_pair(client, DELETED_SUBJECT_EMAIL)["access_token"]
     assert client.get(ME_PATH, headers=auth(token)).status_code == 200
 
-    _delete_committed_user(owner_engine, user_id)
+    delete_committed_user(owner_engine, user_id)
 
     response = client.get(ME_PATH, headers=auth(token))
 
@@ -310,11 +235,11 @@ def test_a_deleted_user_cannot_refresh(
     not a 500 - and a 500 is the plausible outcome of code that assumes the user row is still
     there.
     """
-    user_id = _create_committed_user(owner_engine, DELETED_REFRESHER_EMAIL)
+    user_id = create_committed_user(owner_engine, DELETED_REFRESHER_EMAIL)
     client = live_client()
     tokens = login_pair(client, DELETED_REFRESHER_EMAIL)
 
-    _delete_committed_user(owner_engine, user_id)
+    delete_committed_user(owner_engine, user_id)
 
     response = refresh(client, tokens["refresh_token"])
 
@@ -325,7 +250,6 @@ def test_a_deleted_user_cannot_refresh(
 def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_identically(
     live_client: Callable[[], TestClient],
     owner_engine: Engine,
-    runtime_engine: Engine,
     captured_logs: io.StringIO,
     clean_slate: None,
 ) -> None:
@@ -339,23 +263,31 @@ def test_deleted_and_deactivated_subjects_are_logged_differently_but_answered_id
     for a minute after an admin switches someone off and interesting only if it keeps happening.
     One log line for both throws that away.
 
-    The two arrangements also use two different credentials on purpose - deactivation as
-    `apiguard_app`, deletion as the owner - which is the privilege model restated as a test:
-    switching an account off is something the application does, and deleting one is not.
+    **Both arrangements now escalate to the owner, and that is the 4b change.** This docstring
+    used to say they used two different credentials on purpose - "deactivation as `apiguard_app`,
+    deletion as the owner - which is the privilege model restated as a test: switching an account
+    off is something the application does, and deleting one is not". Migration 0013 made the first
+    half false by decision D13: the application's column-level `UPDATE (is_active)` is gone, so
+    switching an account off is **not** something the application does any more. The sentence is
+    corrected rather than deleted, because the contrast it drew is the reason anybody reading this
+    test would wonder why both lines look the same now.
+
+    What the test still asserts is unchanged and is the point: two subjects we will not serve,
+    reached by two different operator acts, answered identically and logged differently.
     """
     shared = {"X-Request-ID": "identical-request-id"}
 
-    deactivated_id = _create_committed_user(owner_engine, DEACTIVATED_SUBJECT_EMAIL)
-    deleted_id = _create_committed_user(owner_engine, DELETED_SUBJECT_EMAIL)
+    deactivated_id = create_committed_user(owner_engine, DEACTIVATED_SUBJECT_EMAIL)
+    deleted_id = create_committed_user(owner_engine, DELETED_SUBJECT_EMAIL)
 
     client = live_client()
     deactivated_token = login_pair(client, DEACTIVATED_SUBJECT_EMAIL)["access_token"]
     deleted_token = login_pair(client, DELETED_SUBJECT_EMAIL)["access_token"]
 
-    _deactivate_committed_user(runtime_engine, deactivated_id)
+    deactivate_committed_user(owner_engine, deactivated_id)
     deactivated_response = client.get(ME_PATH, headers={**auth(deactivated_token), **shared})
 
-    _delete_committed_user(owner_engine, deleted_id)
+    delete_committed_user(owner_engine, deleted_id)
     deleted_response = client.get(ME_PATH, headers={**auth(deleted_token), **shared})
 
     assert deactivated_response.status_code == deleted_response.status_code == 401

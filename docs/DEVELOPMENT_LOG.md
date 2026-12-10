@@ -4,7 +4,531 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-08 (latest) — Phase 4a closed out: the full suite run to completion, CI on PR #5, and two owner decisions
+## 2026-12-09 (latest) — Phase 4b: HTTP hardening, deactivation as an operator act, and Phase 4 closed
+
+Phase 4b's four controls, the documentation for all of them, and the verification that closes
+Phase 4. One decision from the owner (history rewriting) is now a rule in `CLAUDE.md`. The branch
+is `phase-4b`; nothing was merged.
+
+### What shipped, in commit order
+
+| Commit | What |
+|---|---|
+| `3111378` | `feat(api8)`: security response headers on every response |
+| `9311a73` | `test(api8)`: the header inventory on every response type, and non-vacuity |
+| `2da3890` | `feat(api8)`: CORS reviewed — explicit allow-list, credentials off, no wildcards |
+| `88c6f99` | `feat(api8)`: a Host-header allow-list, refusing in this API's error envelope |
+| `f71734c` | `feat(api2)`: revoke `UPDATE (is_active)` from the runtime role (D13's deadline) |
+| `27ce068` | `feat(api2)`: the operator deactivation script (D13) |
+| `a52bed1` | `docs`: Phase 4b in the threat model and the architecture document |
+| `4662b8d` | `docs`: the rule on rewriting history |
+| `5a669de` | `docs`: Phase 4b in the OWASP mapping |
+| `716d4ab` | `docs`: the README for Phase 4b |
+| `7d61f7f` | `docs`: ROADMAP 4b with its DoD checked, and Phase 4 closed |
+
+One control per commit, which is the rule the 4a report earned
+([`CLAUDE.md`](../CLAUDE.md) workflow section): the headers, CORS, the Host list, the revoke and
+the script are five separable changes and each is revertible on its own.
+
+### The finding this phase produced: the 500 response bypassed every middleware
+
+Not reasoned about — **probed**. A forced-exception route was added temporarily to check the
+headers on a 500, and the headers were absent, while present on the 200 and the 404.
+
+Starlette builds its stack as `ServerErrorMiddleware` → user middleware → `ExceptionMiddleware`
+→ router, and a handler registered for `Exception` is installed on the **outermost** of those.
+So a route that raises propagates past every middleware this application adds, and the response
+is produced above all of them. The header middleware was never wrong; it was never called.
+
+The fix is one `SecurityHeaderPolicy` object on `app.state`, read by the middleware **and** by the
+500 handler, with `test_headers_for_is_the_single_source_both_call_sites_use` and
+`test_the_policy_is_frozen` to stop the two drifting apart. The same probe also re-confirmed
+Phase 1's claim that a forced 500 carries no traceback — so **one probe closed a Phase 1 claim and
+opened a Phase 4b bug**, which is the argument for probing rather than reading in one line.
+
+### What was decided, and what was deliberately not built
+
+- **`Cache-Control: no-store` on every response, not the authenticated ones.** The predicate it
+  replaces is already wrong twice: login carries no `Authorization` header and returns two tokens,
+  register carries none and returns an email address. No response here wants caching, so the
+  exemption list would be empty — **decision D16**, an exemption mechanism with no user is attack
+  surface. The deployment consequence is written in the README rather than implied: *this API
+  cannot be placed behind a cache for performance without changing that line.*
+- **The relaxed `/docs` CSP does not exist in production.** It is *built* only outside production,
+  so it is absent rather than unreachable, and the test asserts the object is `None` rather than
+  that the path 404s. An unreachable branch becomes reachable the day somebody changes a path
+  comparison.
+- **Four headers deliberately not sent**, with a reason each in `app/core/headers.py`:
+  `X-Frame-Options`, `X-XSS-Protection`, `Permissions-Policy`, COOP/COEP. A header sent because a
+  scanner asks for it is cargo cult; the scanner's opinion is not a threat model.
+- **The Host attack class was named before the middleware was written**, which the DoD required.
+  Password-reset poisoning **does not apply** — this API builds no absolute URL, sends no email,
+  returns no `Location` header. What is real: cache poisoning, routing confusion, reflection into
+  logs and metric labels (**T8.7**). The honest statement, recorded as such: *this control closes
+  no hole the API has today; it stops a future feature opening one.*
+- **`app/core/host_check.py` instead of Starlette's `TrustedHostMiddleware`**, on four measured
+  differences and not on preference: the refusal is this API's `{detail, request_id}` envelope,
+  it carries the security headers, it issues **no redirect** (Starlette 307s a bare host to the
+  `www` form, which would make an unrecognised `Host` a *reflected redirect*), and wildcard
+  patterns are refused in every environment.
+- **Deactivation revokes every live refresh-token family, and the reason is not the obvious one.**
+  `is_active = false` already refuses every request. The revocation is what makes *reactivation*
+  safe: surviving families would mean that switching the account back on — what an operator does
+  after a password reset — silently restores every session that existed at the moment of
+  deactivation, **including the attacker's**, with nothing saying so. Reactivation revokes nothing
+  and records `revoked_session_count: 0`, which is the trail stating that nothing was revived.
+- **R14, a new accepted risk:** HSTS, `ALLOWED_HOSTS` and the reverse proxy's body limit are
+  deployment facts this repository cannot observe. Production refuses to boot on `ALLOWED_HOSTS`
+  of `"*"` or empty, and on a `"*"` or `http://` CORS origin — the strongest thing a codebase can
+  do about a fact it cannot see. It deliberately does **not** cover HSTS: a deployment behind a
+  proxy that sets the header itself would then be unable to start, and a start-up refusal that
+  fires on a correct configuration is one somebody routes around.
+
+### The six tests that moved, and the rule that was followed rather than bent
+
+Migration `0013` revoked the runtime role's column-level `UPDATE (is_active)` on `users` — the one
+entry in 0012's grant inventory that 0012 itself named as having **no application call site**,
+granted only because six test arrangements wrote it.
+
+The `db_owner` marker was the wrong tool, and that mattered: it swaps the *whole* connection, so
+it would have moved the request under test to the owner as well. The six are now
+`writes_committed` tests in `tests/integration/test_deactivated_subject.py`, where the
+**arrangement** commits through the owner's engine and the **request under test** runs as
+`apiguard_app` — *escalate the setup step, not the test*, the rule at the top of
+`tests/integration/conftest.py`. Two of the six are this project's headline API2 evidence
+(`test_the_three_login_failure_responses_are_byte_identical`,
+`test_every_refresh_failure_returns_a_byte_identical_body`, **D6**), and until this phase they
+were the only tests of their kind never exercising the runtime role's grants.
+
+The full set of writes the runtime role may now make to `users` is
+`INSERT (id, email, password_hash)` and `UPDATE (password_hash, updated_at)`, with no exception
+beside them. `is_active` and `is_platform_admin` — the two columns deciding whether an account may
+act at all — are both outside the application's reach.
+
+### A local history rewrite, named rather than left in the reflog
+
+Earlier in this session a `git reset --soft` moved commit boundaries on **unpushed** work, so the
+five 4b changes became five commits instead of fewer. The commits existed nowhere but this
+machine and no content was lost. The owner accepted it and made it a rule
+(`CLAUDE.md`, commit `4662b8d`): **rewriting is allowed only while history is local and unpushed,
+and only without losing content; pushed history is never rewritten.** The reasoning is D12's and
+the append-only trigger's — a rewritten commit makes every record citing it a dangling pointer —
+and a rewrite must be named in the session report, which is what this paragraph is.
+
+### Verification, with the real output
+
+Both databases confirmed at head **first**, because a suite run against a stale schema fails in
+ways that look like code faults:
+
+```
+.venv\Scripts\alembic.exe current               ->  0013 (head)
+.venv\Scripts\alembic.exe -x db=test current    ->  0013 (head)
+.venv\Scripts\alembic.exe check                 ->  No new upgrade operations detected.
+.venv\Scripts\ruff.exe check .                  ->  All checks passed!   (ruff 0.17.6)
+```
+
+The full suite, run to completion:
+
+```
+.venv\Scripts\python.exe -m pytest -v --durations=25
+collected 1177 items
+1177 passed in 388.29s (0:06:28)
+[exited with code 0]
+```
+
+No failures, no errors, **no skips, no `xfail`, and no warnings summary**. 1177 tests against
+1032 at the end of 4a. The six new modules collect **147** between them — 42 header (unit), 23
+CORS, 49 Host allow-list, 4 header-over-HTTP, 21 `user_status`, 8 deactivated-subject — and the
+net is **+145**, because the six `is_active` arrangements left `test_login.py` and
+`test_refresh.py` as they moved.
+
+`pip-audit` was **not** re-run by hand, and the reason is that the condition for running it did
+not occur: `git diff main..HEAD -- pyproject.toml requirements.lock requirements-audit.lock` is
+empty, so no dependency was added, no pin changed and no lock regenerated. CI runs it on this PR
+and weekly regardless.
+
+### Where the suite's wall time actually goes, measured
+
+The owner asked for this with the phase's final run, on the stated premise that the suite takes
+**~35 minutes locally against ~3 in CI**. **That premise did not reproduce, and the correction
+matters more than the measurement**, so it goes first.
+
+| | tests | wall time | per test |
+|---|---|---|---|
+| This machine, `pytest -v --durations=25` | 1177 | **388.29s** (6:28) | 0.330s |
+| CI, `pytest -q`, run 48035512173 on `main` | 1032 | **226s** (3:46) | 0.219s |
+
+The pytest *step* timing was read from the API (`10:02:53` → `10:06:39`) rather than from the job
+total, which includes checkout, `pip install` and two bootstrap passes. **The real ratio is about
+1.5× per test, not 10×.**
+
+> **Corrected later the same day, and the original left in place (D12):** this row compares 1177
+> local tests against CI's 1032, so it needed normalising. CI then ran **the same 1177 in 195s**,
+> making the real figure **1.99×**, not 1.5×. See "CI on PR #6" below. The conclusion does not
+> change. Nor is 35 minutes a figure this machine has produced recently: the 4a
+entry below records `1032 passed in 672.33s (0:11:12)` on 2026-12-08, which is itself 1.7× *today's*
+run with 145 *fewer* tests. Today's run was on AC power, Balanced power plan.
+
+**No cause is offered for that spread, because none is verifiable after the fact.** The candidates
+are machine state — thermals, power plan, background load, a Docker VM that had just started — and
+all of them are gone by the time the number is read. What is worth recording is the spread itself:
+**this suite's wall time on this machine varies by ~2× between runs for reasons the repository does
+not contain**, which makes "did that change make it faster?" unanswerable without a controlled
+measurement. That is the finding, not the 6:28.
+
+#### The slowest 25, and why they are not the problem
+
+```
+6.06s call     tests/integration/test_readiness.py::test_readiness_503_when_database_unreachable
+3.27s call     tests/integration/test_database_privileges.py::test_an_unreachable_database_is_a_failed_check_in_production
+2.64s call     tests/integration/test_last_owner_concurrency.py::test_two_owners_demoting_each_other_leave_exactly_one_owner
+2.05s call     tests/integration/test_register_concurrency.py::test_second_insert_blocks_until_the_first_commits_then_fails
+2.02s call     tests/integration/test_refresh_concurrency.py::test_the_second_update_blocks_until_the_first_commits_then_matches_nothing
+1.72s setup    tests/integration/test_notes.py::test_editing_a_note_as_every_identity_and_the_row_is_unchanged_when_refused[private-a_admin]
+1.71s call     tests/integration/test_membership_actions.py::test_deleting_a_workspace_cascades_memberships_and_notes
+1.66s call     tests/integration/test_last_owner_concurrency.py::test_the_lock_does_not_serialise_unrelated_workspaces
+1.25s setup    tests/integration/test_request_body_ceiling.py::test_a_fifty_megabyte_note_body_is_refused
+... (the remaining 16 rows are all 1.10s–1.21s, almost all `setup`)
+```
+
+**The whole top 25 sums to roughly 40s of 388s — about 10%.** There is no hot spot to fix. Seven of
+the nine slowest are deliberate: two wait on an unreachable database by design, three synchronise
+real concurrent transactions, and one sends 50 MB at the body ceiling. The other sixteen are
+`setup`, all within a hundred milliseconds of each other, which is the actual shape of the problem:
+**the suite does not have slow tests, it has 1177 slightly expensive ones.**
+
+#### Argon2's share (decision D3), instrumented
+
+A second run under a profiling plugin kept in the scratchpad — **no repository file was changed** —
+wrapped `hash_password`/`verify_password` and summed per-module pytest phase durations:
+
+```
+hash_password  :  2166 calls,    77.58s (  35.8 ms each)
+verify_password:  2178 calls,    76.66s (  35.2 ms each)
+TOTAL ARGON2   :  4344 calls,   154.24s
+share of measured test time (411.9s): 37.4%
+```
+
+**Argon2 is 37.4% of the suite**, and that is the price of **D3** stated as a number for the first
+time. 4344 calls across 1177 tests is **1.84 hashes per test** — the suite's fixtures register
+their identity set through `POST /auth/register` for every test, including every parametrised case
+of the same test.
+
+The per-call figures need one honest qualification before they are compared with anything. The
+log's long-standing recorded number is **"measured verify time is 24 ms"**, and 35.2 ms is not a
+correction to it, because it is not the same measurement: it includes the bounded-semaphore
+acquire, Python wrapper overhead, and whatever contention 1177 tests create. Benchmarked directly
+on an idle machine, same parameters:
+
+```
+hash_password    n=15  min=  24.7  median=  28.4  mean=  31.0  max=  57.5  (ms)
+verify_password  n=15  min=  20.9  median=  23.1  mean=  23.7  max=  34.9  (ms)
+```
+
+**The recorded ~24 ms holds** (verify median 23.1 ms, min 20.9 ms), so no **D12** correction is
+owed. What the two measurements together say is more interesting than either: the *same* operation
+costs ~1.5× more inside the suite than on an idle machine — and `min=20.9 / max=34.9` is a 1.7×
+spread on an idle machine with nothing else running, which is what an i7-1255U looks like
+(a 15 W mobile part, 2 performance cores and 8 efficiency cores, 1.7 GHz base).
+
+#### The Phase 4a waits, which turn out to be noise
+
+| Module | Time | Share |
+|---|---|---|
+| `test_request_body_ceiling.py` | 4.83s | 1.2% |
+| `test_database_timeouts.py` | 1.83s | 0.4% |
+| `test_hashing_capacity.py` | 0.99s | 0.2% |
+| **4a's deliberate waits, total** | **7.65s** | **1.9%** |
+| …plus the three concurrency modules and `test_readiness` | 23.66s | 5.7% |
+
+**4a's waiting costs 1.9% of the suite.** The 250 ms hash-wait timeout and the two database
+timeouts are tested at tiny configured values rather than at their shipped 5 s / 2 s, which is why
+`test_hashing_capacity` — seven tests whose subject *is* waiting — costs under a second. The
+estimate that 4a's waits were a major contributor was wrong by more than an order of magnitude.
+
+#### Where the time really is
+
+```
+ 118.71s   28.8%   107 tests    1109 ms/test  tests/integration/test_notes.py
+  98.12s   23.8%   108 tests     909 ms/test  tests/integration/test_membership_actions.py
+  75.83s   18.4%    82 tests     925 ms/test  tests/integration/test_workspaces.py
+  17.96s    4.4%    22 tests     816 ms/test  tests/integration/test_admin_audit_events.py
+  11.60s    2.8%    22 tests     527 ms/test  tests/integration/test_rate_limit.py
+```
+
+**Three modules are 71% of the suite across 25% of the tests**, and they are the same three: the
+permission matrix exercised over HTTP, parametrised across every identity. Each case re-registers
+owner, admin, member and an outsider — four real Argon2 hashes — to assert one cell. That, not the
+algorithm and not 4a, is the suite's cost centre. Phase 4b's own modules are cheap by comparison:
+`test_security_headers` 2.27s, `test_host_allow_list` 0.88s, `test_security_headers_over_http`
+0.86s, `test_deactivated_subject` 2.09s, `test_user_status_script` 4.20s — **about 10.3s for 124
+of the 147 new tests**, with `test_cors` below the top-30 cutoff of 0.86s. 145 net new tests cost
+roughly 3% of the suite.
+
+Profiling overhead, for completeness: the instrumented run was `1177 passed in 413.61s`, **+25.3s
+(+6.5%)** over the plain run. CI uses `-q`; this session used `-v --durations=25`.
+
+#### Why local is slower than CI — hypothesis, not conclusion
+
+Four contributors, in the order the measurements support them:
+
+1. **CPU class, on the 37% that is pure CPU.** Argon2 is single-threaded arithmetic plus a 19 MiB
+   allocation, and the bench above shows a 1.7× spread on an *idle* i7-1255U — hybrid P/E-core
+   scheduling and boost behaviour on a 15 W part. A GitHub `ubuntu-24.04` runner is 4 vCPU of
+   server silicon at a steady clock. A 1.5× difference on a third of the runtime is most of a
+   1.5× difference overall on its own.
+2. **Every database round-trip crosses a VM boundary here and does not in CI.** PostgreSQL runs
+   inside the Docker Desktop WSL2 VM and is reached through a `127.0.0.1` port relay; on CI it is
+   a service container on the same kernel over real loopback. The ~57% of the suite that is not
+   Argon2 is almost entirely HTTP plus database round-trips, and this suite is round-trip dense
+   (a transaction per test, plus the committing arrangements).
+3. **Windows process and filesystem overhead.** Defender inspects the venv on import, and two
+   modules — `test_user_status_script` and `test_platform_admin_script`, 34 tests — spawn real
+   Python subprocesses, each paying a fresh interpreter start and a SQLAlchemy import.
+4. **Observation cost**, measured rather than assumed: +6.5% for the plugin, plus `-v` against
+   CI's `-q`.
+
+**This is a hypothesis.** Confirming it means isolating one variable at a time — the same suite on
+Linux on this hardware, or against a native PostgreSQL — and none of that was done.
+
+#### Options for Phase 5, none of which weaken a control — OPEN QUESTION
+
+The lever is **not** the Argon2 parameters. **D3** settles that, and correctly: an escape hatch for
+tests is the same escape hatch somebody reaches for in production. The lever is the *number of
+calls* — 2166 hashes to run 1177 tests, most of them re-hashing the same four fixture passwords.
+
+- **A. Register the identity set once per module instead of once per test.** Real Argon2, real
+  parameters, no test-only flag, so D3 is untouched; per-test isolation still comes from the
+  rolled-back transaction. Upper bound on the saving is most of the 154s — **~35% of the suite**.
+  *The cost to name, which is why it is a decision and not a cleanup:* a shared fixture is shared
+  state, and the first test that mutates a shared user becomes order-dependent — a flaky
+  authorization test is worse than a slow one.
+- **B. Insert `password_hash` directly for fixture users**, computing one real hash once, the way
+  the committed arrangements already write through the owner's engine. Still real Argon2. *The
+  cost:* the arrangement stops going through `POST /auth/register`, which is a real loss of
+  fidelity for any test whose subject is registration.
+- **C. `pytest-xdist` across 12 logical cores.** Attractive on a 37%-CPU-bound suite, and it
+  collides with three controls' own test assumptions: the rate limiter's state is per process
+  (**R4**), the hashing semaphore is per process (8 × 19 MiB, so N workers is N × 152 MiB), and the
+  suite shares one test database. Probably the wrong first move.
+- **D. Do nothing.** 6m28s locally and 3m46s in CI, and CI is the gate that actually blocks a
+  merge. **This is the recommendation for now**, for the reason the measurement produced: the
+  run-to-run spread on this machine is ~2×, so any improvement smaller than that cannot be
+  demonstrated, and A, B and C all pay in isolation or fidelity for minutes nobody is waiting on.
+  Revisit — with A first — if the suite crosses roughly 15 minutes or CI crosses 10.
+
+### CI on PR #6: the secrets job failed, and what it caught
+
+**The first push was not green, and that is recorded rather than smoothed over.** Run
+`48255145728` on `a91a999`:
+
+```
+test (py3.13 + postgres 18)        pass   3m15s
+audit (pip-audit, both locks)      pass     31s
+secrets (gitleaks, full history)   FAIL      8s
+```
+
+The finding, reproduced locally with the same digest-pinned image and the same config, run
+without `--redact` so the matched value could actually be read:
+
+```
+Finding:     ...uction", secret_key=strong_secret, hsts_max_age_seconds=86_400
+Secret:      hsts_max_age_seconds=86_400
+RuleID:      generic-api-key
+Entropy:     3.940073
+File:        tests/unit/test_security_headers.py
+Line:        477
+Commit:      9311a730622f0c9dba450de1342ad35eb819fe95
+```
+
+**That paste is itself the second finding of this episode, and the first attempt to handle it was
+wrong.** Quoting gitleaks' output verbatim reproduced the matching pattern, so **the next scan
+flagged this document**: `docs/DEVELOPMENT_LOG.md:335`, same rule, same entropy, on commit
+`b15b710`. The first fix elided the `Finding:` line's tail and argued that this avoided a second
+allowlist entry, on the principle that **allowlist entries are the one thing in this setup that
+can hide a real secret, so the count should stay as small as the truth allows**. The principle is
+right and the application of it was impossible: `b15b710` is **pushed**, CI scans history with
+`--log-opts=--all`, and no edit made today changes what that commit contains. Eliding the line
+would have silenced scans of future commits while the job kept failing on the one that exists -
+which is, word for word, the argument the second allowlist entry already records about
+`9311a73` three paragraphs below. It was written down and then not applied to the next instance
+of the same situation.
+
+So the paste above is **verbatim** again, and a third allowlist entry covers it, scoped the same
+way: that exact value, in that exact file, `condition = "AND"`. Nothing was gained by hiding it.
+Two general lessons, recorded because both will recur: *a write-up of a secret-scanner finding is
+itself scannable, and will be scanned*; and **once a commit is pushed, the only remedy for a
+false positive inside it is an allowlist** - which is why the entry has to be justified rather
+than merely added, and why the justification belongs in the file beside it.
+
+**The "secret" is the string `hsts_max_age_seconds=86_400`** — a Python keyword-argument name and
+the integer 86 400, which is one day, the floor on a non-zero HSTS max-age. The rule saw
+`secret_key=` as a key assignment and captured the *next* comma-separated token as its value. The
+thing actually assigned to `secret_key` is `strong_secret`, a pytest fixture that returns
+`secrets.token_urlsafe(48)` per test run, so no secret — real or fake — is in the file at all.
+Entropy 3.94 is what a long snake_case identifier scores.
+
+**Why reformatting the line was not the fix.** gitleaks scans *history*, and commit `9311a73` is
+already pushed. Changing line 477 today would silence future scans while the job kept failing on
+the commit that exists, so an allowlist entry is the only thing that can turn this green — which is
+precisely why it has to be justified rather than just added. The entry follows the rule
+`.gitleaks.toml` already states for itself: name **both** the exact value and the exact file, never
+a rule-wide or file-wide exclusion, because a broad entry hides the next real secret that lands in
+the same place.
+
+**The allowlist was then proved narrow, not taken on trust.** The existing entry (2026-12-01) set
+the precedent of a non-vacuity scan, so this one got the same. Rather than committing probe data
+to this repository, a throwaway repository was built in a scratch directory holding only
+`.gitleaks.toml` and two files, and scanned in git mode exactly as CI does:
+
+| Probe | What it was | Expected | Result |
+|---|---|---|---|
+| A | the allowlisted string in `tests/unit/test_security_headers.py` | no finding | **no finding** |
+| B | a *different* fake secret in that same file | still a finding | **`stripe-access-token`, line 9** |
+| C | the allowlisted string at a *different* path (`test_cors.py`) | still a finding | **`generic-api-key`, line 4** |
+
+```
+leaks found: 2        (exactly B and C; A is allowed)
+```
+
+So the entry is scoped in **both** directions: it does not exclude the file, and it does not
+excuse the string anywhere else. The probe repository was deleted afterwards; the fake key it
+contained never entered this repository.
+
+Then the real scan, on the real history, with the entry in place:
+
+```
+145 commits scanned.
+no leaks found
+```
+
+**What this episode is actually evidence of**, and it is the reason it gets this much space: the
+secret scanner's value is not that it is right, it is that it is *loud*. A scanner tuned until it
+never fires is a scanner nobody would notice going quiet. The cost is that every false positive
+has to be read, understood and written down — and the moment that cost is paid with a rule-wide
+exclusion instead, the control is gone while the green check remains.
+
+**A measurement correction the CI run supplies.** The entry above compared this machine's 388.29s
+to CI's 226s for 1032 tests, giving ~1.5× per test. CI has now run **the same 1177 tests in
+195s (3m15s)**, which is the comparison that does not need normalising: **388.29s against 195s is
+1.99×**, and per test 0.330s against 0.166s. So the local penalty is **about 2×, not 1.5× and not
+10×**. The conclusion is unchanged and slightly strengthened: CI is the gate, it runs the full
+suite in under four minutes, and the run-to-run spread on this machine is itself about 2×.
+
+### CI found a race in a Phase 4a test, and the first diagnosis of it was wrong
+
+The second CI run on this PR failed **two** jobs, and the `test` job's failure had nothing to do
+with the commit that triggered it:
+
+```
+FAILED tests/integration/test_database_timeouts.py::test_a_statement_timeout_during_a_request_is_a_503_and_not_a_500
+AssertionError: {"detail":"Invalid email or password","request_id":"b22ff09ce4fe417f903ebb07debae1d9"}
+assert 401 == 503
+1 failed, 1176 passed in 163.98s (0:02:43)
+```
+
+**The test was passing on timing.** Its arrangement armed `SET LOCAL statement_timeout = 1` on the
+request's session and then expected the login route's `SELECT ... FROM users WHERE email = ...` to
+be cancelled. On the CI runner that query *completed* inside the millisecond - a tiny table, a
+warm index, fast hardware - so nothing was cancelled, login legitimately answered
+`401 unknown_email`, and the captured log says `"reason": "unknown_email"` rather than
+`database_timeout`. It needed the statement under test to be **slower than the control**, which is
+a property of the machine and not of the code. It passed locally, where every query crosses a
+WSL2 boundary, and it passed on this PR's *first* CI run ten minutes earlier. That is exactly how
+a race hides: it is green until the machine changes.
+
+**The fix makes the slowness rather than hoping for it.** A `do_orm_execute` listener on the
+doomed session runs `SELECT pg_sleep(1.0)` on the session's own connection before each ORM
+statement, and the timeout moves from 1 ms to **50 ms**. The margin now runs in both directions,
+which is the part worth keeping: a 1 ms budget risked the *opposite* flake, where the
+arrangement's own `SET` or `SAVEPOINT` is the thing cancelled. 20x either way.
+
+`do_orm_execute` rather than `before_cursor_execute`, and **measured rather than assumed**: both
+work, but `before_cursor_execute` fires for every cursor execution, so a direct probe showed the
+first statement it slows is the Session's own `SAVEPOINT sa_savepoint_1` and the 57014 arrives
+from there, before the route's query is built. `do_orm_execute` fires only for ORM executions, so
+the cancellation lands inside `db.scalar(select(User)...)`. The residual cost is in the docstring:
+the statement PostgreSQL cancels is the sleep, not the `SELECT` - which the timing-based version
+never reliably achieved either.
+
+Evidence: the single test run **8 times consecutively**, then the module:
+
+```
+1 passed in 0.57s / 0.39s / 0.47s / 0.40s / 0.43s / 0.46s / 0.47s / 0.48s
+9 passed in 2.33s          (the whole module)
+```
+
+#### The misdiagnosis, recorded because it cost the most time in this session
+
+Between those two states, the test appeared to **hang**: three runs in a row timed out with no
+output. A deadlock was diagnosed - plausibly, since the first attempt did re-enter psycopg's
+cursor from inside `before_cursor_execute` - and a docstring was written asserting it. **That
+claim was false and has been removed.** The database container had stopped: `docker compose ps -a`
+read `Exited (0) 15 minutes ago`, a *clean* exit nobody in this session issued, and the hang was
+`engine.connect()` waiting on a port with nothing behind it. The probe above then showed
+`before_cursor_execute` does not deadlock at all.
+
+Two things are worth taking from that. The first is the 4a entry's own warning, which was written
+down and then not applied: **an environment failure wears a code bug's clothes**, and the
+cheapest first question when something hangs is whether the thing it talks to is running. The
+second is about the tooling used to look: all three timed-out runs were `pytest -q` piped into
+`tail`, so **nothing was ever printed** - the buffer died with the process and every run produced
+exactly zero bytes of evidence. A diagnosis was then built on the *absence* of output. The
+direct, unbuffered probe script found the real cause in one run.
+
+### One repair to an older entry, named because the log is evidence (D12)
+
+A control-character scan of this file found **two BEL bytes** in the 2026-12-02 entry, at what
+should read `.venv\Scripts\alembic.exe`: an earlier session's `\a` was interpreted as an escape
+somewhere between the shell and the file, so two pasted commands in the log's own evidence could
+not be copy-pasted. Both were repaired.
+
+**This is not a D12 case, and the distinction is worth keeping straight.** D12 governs a wrong
+*claim* — a number, a date, a statement about what happened — which is struck through and
+corrected in place with a dated note, never silently replaced. This was byte corruption: no claim
+changed, the command that ran was obviously `alembic`, and restoring it restores the content
+rather than rewriting it. It is named here anyway, in its own commit, because "I silently edited
+the evidence file and it was fine" is exactly the sentence D12 exists to prevent anybody writing.
+
+**The same mangling then hit this very paragraph, which is the useful part.** Writing the note
+through a Python replacement turned its own `\Scripts\alembic` into a BEL byte a second time, and
+the roadmap's `\Scripts\ruff.exe` into a carriage return earlier in the session — both caught by
+re-running the scan rather than by reading the diff, because a BEL byte is invisible in a diff.
+**A Windows path in these documents must be written through a quoted heredoc, never through a
+string literal in a scripted edit, and the control-character scan belongs after every such edit.**
+
+### What was NOT checked
+
+- **No adversarial testing of any 4b control.** The headers, CORS, the Host list and the revoke
+  were tested by assertion, not by attack. Phase 5 is where that happens, and until then the only
+  honest claim is the standing one: *the specific checks we ran did not find the specific issues
+  they look for.*
+- **No browser was involved.** Every CORS conclusion comes from the response headers Starlette
+  emits, not from observing a real browser refuse. The refused-preflight disclosure is measured
+  from the response; what a given browser does with it is inferred from the specification.
+- **No HSTS behaviour was tested in a browser**, and it cannot be: the control's whole effect is
+  what the browser *remembers*. The tests assert the header's value and the floor, nothing else.
+- **No real deployment, so R14 is untested in the direction that matters.** The production
+  start-up refusals are tested with constructed `Settings`; no proxy, no TLS terminator and no DNS
+  were involved anywhere.
+- **The CI/local comparison is one run against one run.** No repeats, no confidence interval, and
+  the 2× historical spread means a single pair is weak evidence for anything but the order of
+  magnitude.
+- **`pip-audit` was not re-run by hand** — correctly, because no dependency, pin or lock changed on
+  this branch. CI runs it on the PR and weekly.
+- **Nothing was merged**, and the PR's CI result is recorded separately below.
+
+### Next task
+
+**Phase 5 — the security test suite.** `tests/security/` organised by API Top 10 ID, the route
+inventory test, and mutation testing, which is the thing a hand-run non-vacuity probe cannot do
+because it proves one control at a time. The open question above (A/B/C/D) is the owner's to
+settle, and it belongs to Phase 5 rather than to 4b because it is a change to how tests are
+arranged, not to a control.
+
+---
+
+## 2026-12-08 — Phase 4a closed out: the full suite run to completion, CI on PR #5, and two owner decisions
 
 The previous session hit a usage limit with the verification unfinished. This entry is that
 verification and nothing else: no application or test code changed, and `git diff -- app tests`
@@ -1696,7 +2220,7 @@ still right: a new table grants nothing until a migration says otherwise, in a r
 shown to control them:
 
 ```
-$ .venv\Scriptslembic.exe -x db=test downgrade 0007
+$ .venv\Scripts\alembic.exe -x db=test downgrade 0007
 INFO  [alembic.runtime.migration] Running downgrade 0008 -> 0007, grants for the runtime role
 
 $ docker compose exec -T db psql -U apiguard -d apiguard_test -tA -c "<grant query>"
@@ -1706,7 +2230,7 @@ $ .venv\Scripts\python.exe -m pytest tests/integration/test_database_privileges.
 FAILED tests/integration/test_database_privileges.py::test_the_runtime_role_holds_exactly_the_expected_grants
 1 failed, 22 passed in 5.54s
 
-$ .venv\Scriptslembic.exe -x db=test upgrade head        # grants restored, test passes
+$ .venv\Scripts\alembic.exe -x db=test upgrade head        # grants restored, test passes
 ```
 
 **Fresh-volume verification (the one-line claim, actually run).** D10 claims a fresh volume now

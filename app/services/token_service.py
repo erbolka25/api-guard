@@ -447,6 +447,76 @@ def revoke_family(db: Session, family_id: uuid.UUID) -> int:
     return result.rowcount
 
 
+def revoke_all_sessions(db: Session, user_id: uuid.UUID) -> int:
+    """Revoke **every** live session of one user. Returns tokens revoked. Does not commit.
+
+    Phase 4b, used by `app/scripts/user_status.py` when an operator deactivates an account.
+
+    Why this exists when ``is_active = false`` already refuses every request
+    ------------------------------------------------------------------------
+    It does, and immediately: `get_active_user` reads ``users`` on every request, so a
+    deactivated subject's token is refused on its very next use rather than at expiry. So this
+    function is **not** what makes deactivation take effect. It is here for three reasons, and
+    the second is the one that would otherwise be a real bug:
+
+    1. **Two independent mechanisms.** The ``is_active`` check lives in one dependency; the
+       family check lives in another, keyed on the ``fid`` claim. A future route that
+       authenticated through `get_current_caller` without resolving an active user - or a bug in
+       that one branch - would still meet a revoked family. The same shape as the ``jti``
+       deny-list standing beside the family check (2c-3): neither relies on the other being
+       correct.
+
+    2. **Reactivation must not hand the sessions back.** This is the sharp one. If the families
+       stayed live, then ``is_active = true`` would silently restore *every session that existed
+       at the moment of deactivation* - including the attacker's, in the case deactivation
+       usually responds to. An operator switching a compromised account back on after a password
+       reset would be undoing the containment without being told. Revoking here is what makes
+       reactivation mean "this person may log in again" instead of "everything that was running
+       before resumes".
+
+    3. **The database should not say a dead account has live sessions.** ``refresh_tokens`` rows
+       with ``revoked_at IS NULL`` for an account that cannot use them are state that is simply
+       false, and an investigation reading that table would conclude the opposite of the truth.
+
+    Access tokens are covered without touching the deny-list: every access token carries the
+    ``fid`` of its family, and `get_current_caller` refuses a token whose family is revoked. So
+    revoking the families ends the access tokens minted from them too - which is precisely the
+    hole the ``fid`` claim was added to close in 2c-3.
+
+    Implemented as two set-based ``UPDATE``s rather than a loop over
+    :func:`revoke_family`, and the difference is not performance. A loop would issue 2N
+    statements and - more importantly - would have to *read* the family ids first, so a family
+    created between the read and the writes would survive. One predicate on ``user_id`` cannot
+    have that gap.
+
+    ``revoked_at IS NULL`` in both predicates makes it idempotent and preserves the **original**
+    revocation timestamps, which is what an investigation needs: overwriting them would erase
+    the moment each session actually died. Deactivating an already-deactivated account therefore
+    reports 0, which is the same convention :func:`revoke_family` uses.
+    """
+    now = datetime.now(tz=UTC)
+    # Families first, for the reason revoke_family gives: the family row is the authority the
+    # `fid` check and rotation consult, so the order that would survive a torn transaction - and
+    # one transaction cannot tear - is the one where the session is already refused.
+    db.execute(
+        update(RefreshTokenFamily)
+        .where(
+            RefreshTokenFamily.user_id == user_id,
+            RefreshTokenFamily.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    result = db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    # The TOKEN count, like revoke_family's, because that is the number the audit event records
+    # and the one an investigation asks of a revocation. See `UserStatusChangedMetadata` for why
+    # the field is named `revoked_session_count` rather than anything containing "token".
+    return result.rowcount
+
+
 def revoke_session(db: Session, user: User, presented: str) -> int:
     """Revoke the family of a refresh token **belonging to this user**. Does not commit.
 

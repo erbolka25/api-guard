@@ -663,3 +663,135 @@ confirmation control teaches people to pass `--yes`.
 The audit row's actor is **NULL**, deliberately: there is no authenticated caller, and inventing
 one would be a false attribution in a table that can never be corrected. What that costs is in
 §7 and in R11.
+
+---
+
+## 11. HTTP hardening and the operator deactivation script (Phase 4b)
+
+Four controls, and the thing they have in common is that **three of them are properties of every
+response rather than of any route.** That is why they live in middleware and why the test that
+matters is an inventory over response *types* rather than over endpoints.
+
+### 11.1 The security headers
+
+Five go out on every response, one is removed, and the argument for each is in
+`app/core/headers.py` rather than repeated here. The two worth restating in an architecture
+document because they shape how the API may be deployed:
+
+- **`Cache-Control: no-store` is on every response, not only the authenticated ones.** The
+  predicate it replaces - "does the request carry an `Authorization` header?" - is already wrong
+  twice: `POST /auth/login` carries no such header and returns two tokens in its body, and
+  `POST /auth/register` carries none and returns an email address. There is no response in this
+  API anybody wants cached (`/api/v1/health` is the only candidate, and a cached liveness answer
+  is a stale "ok" from a process that may have died), so the exemption list would be empty - and
+  *an exemption mechanism with no user is attack surface* (**D16**). **The consequence for a
+  deployment: this API cannot be placed behind a cache for performance without changing that
+  line.**
+- **`Content-Security-Policy` is relaxed for `/docs` and `/redoc`, and the relaxation does not
+  exist in production.** The documentation pages load executable code from a third-party CDN and
+  boot from an inline `<script>`, so under `default-src 'none'` they render blank. The wider
+  policy is built only when `ENVIRONMENT != production`, where those paths are already 404
+  (T8.1) - so it is **absent** in production, not merely unreachable. Absent and unreachable fail
+  differently: an unreachable branch becomes reachable the day somebody changes a path
+  comparison.
+
+**The one response that does not pass through the middleware is the 500**, and it was found by
+probing rather than by reading. Starlette builds its stack as
+`ServerErrorMiddleware -> user middleware -> ExceptionMiddleware -> router`, and a handler
+registered for `Exception` is installed on the *outermost* of those - so a route that raises
+propagates past every middleware this application adds. One `SecurityHeaderPolicy` object
+therefore serves two call sites: the middleware, and the 500 handler reading it off `app.state`.
+
+### 11.2 What CORS is actually relaxing
+
+The same-origin policy stops a page on another origin from **reading** a response from this API.
+It does not stop the page from **sending** the request: a cross-origin `POST` is dispatched and
+arrives here whatever the configuration says. So the allow-list governs who may read answers, and
+what stops a hostile page from *acting* is that it holds no credential to attach.
+
+That last clause is what `allow_credentials=False` preserves. With credentials allowed, a browser
+attaches cookies and HTTP authentication to a cross-origin request and lets the page read the
+response - which makes every state-changing endpoint reachable from any allow-listed origin with
+the user's ambient credential. This API has no cookie, so the setting would buy nothing and cost
+that; it is passed as a literal `False` so the day somebody needs cookies, the diff says so.
+
+**Measured and recorded:** a refused preflight does not receive an empty `Access-Control-*`
+family. Starlette omits `Access-Control-Allow-Origin` - which is what makes the browser refuse -
+and still sends `Allow-Methods` and `Allow-Headers`, so a cross-origin page learns which methods
+and request headers this API accepts. That is disclosure, not access: no response body becomes
+readable, and the same two facts are obtainable by sending the requests directly. Pinned by a test
+so a future Starlette that changes it is a visible change.
+
+### 11.3 The Host allow-list, and what the attack class is here
+
+The famous Host-header attack is **password-reset poisoning**, and it does not apply: this API
+builds no absolute URLs. No email, no reset flow, no `Location` header anywhere in the codebase,
+no link in any response body. The 4b definition of done asked for the threat to be named before
+the middleware was added, because a control for a threat you cannot state is cargo cult.
+
+What is left and is real:
+
+| | |
+|---|---|
+| **Cache poisoning** | A shared cache keys an entry on the path and on whatever `Vary` names, not on `Host` unless configured to - so a response served for a foreign `Host` can be returned to other clients. §11.1's `no-store` is the other half, and the two are independent: one asks caches not to store, this one means there is no such response to store |
+| **Routing confusion** | `Host` is how a proxy, ingress or load balancer picks a backend. A request arriving here with a `Host` this deployment does not serve was routed by accident, by a default-backend rule, or by somebody probing the origin past the proxy - and answering it normally makes this process the default backend for any name that resolves to it |
+| **Reflection** | `Host` is the one request field that names **us** rather than the caller, and it is easy to forget where it ends up: a log line, a metric label, a `WWW-Authenticate` realm, any future webhook URL |
+
+So the honest statement is that this control closes no hole the API has today; it makes sure a
+future feature cannot open one, for one header comparison per request.
+
+`ALLOWED_HOSTS` defaults to `["*"]`, which switches the check **off**, and the strength of the
+setting is therefore entirely in the production refusal: `"*"` and an empty list are both refused
+at start-up, because they are the same mistake - deploying without setting the variable - failing
+in opposite directions. The default cannot be a real host list, because the right list is a fact
+about a deployment's DNS and any fixed choice breaks somebody (`127.0.0.1` breaks `localhost`,
+`localhost` breaks a container reached by service name, either breaks the test suite). A default
+that breaks local development is a control a developer deletes rather than configures.
+
+Wildcard patterns (`*.example.com`) are refused in **every** environment, which is narrower than
+Starlette's own middleware: a wildcard makes a subdomain nobody remembers creating - including a
+dangling DNS record pointing at a provider somebody else can claim - a valid `Host` for this API.
+
+### 11.4 Deactivation is an operator act (decision D13)
+
+`python -m app.scripts.user_status deactivate|reactivate --email <address>` is the only thing that
+writes `users.is_active`. Migration **0013** revoked the application's column-level
+`UPDATE (is_active)` on `users`, so the privilege boundary and the operational boundary are the
+same line - exactly the shape §10.6 gives `is_platform_admin`. **The two columns that decide
+whether an account may act at all are now both outside the application's reach**, and the writes
+the runtime role may still make to `users` are `INSERT (id, email, password_hash)` and
+`UPDATE (password_hash, updated_at)`, with no exception beside them.
+
+What the revoke buys, in both directions, and the second is the one that is easy to miss:
+
+- a compromised application process cannot **deactivate** every account in the database with one
+  `WHERE`-less statement - a denial of service needing no volume at all, and one the application
+  writes no audit event for because it was never supposed to make the write;
+- it cannot **reactivate** an account an operator switched off. Deactivation is the containment
+  step for a compromised or abusive account, so a credential that can undo containment means the
+  containment is only as strong as the web process - which is the thing that was compromised.
+
+**Deactivation also revokes every live refresh-token family, and that is not redundant.**
+`is_active = false` already refuses every request, because the flag is read from the database on
+every one. The revocation is what makes **reactivation** safe: if the families survived, switching
+the account back on - which is what an operator does after a password reset - would silently
+restore every session that existed at the moment of deactivation, *including the attacker's*. The
+containment would be undone by the recovery step and nothing would say so. Access tokens are
+covered by the same act, because each carries its family's `fid` (2c-3).
+
+Reactivation deliberately revokes nothing and records `revoked_session_count: 0`. The zero is a
+claim rather than a formality: it is the trail stating that nothing was revived.
+
+The flag, the revocation and the audit event are **one transaction**, and the three fail in
+different directions - the flag without the revocation is the bug above, the revocation without
+the flag logs everybody out of an account that can log straight back in, and either without the
+event is a security-relevant act with no record of it.
+
+Confirmation is **retyping the address**, as in §10.6, and it matters more here: this action is
+visible to its subject immediately. The wrong person is logged out of every device mid-sentence
+and cannot log back in, whereas a promotion applied to the wrong account is quietly wrong until
+somebody notices.
+
+The audit row's actor is **NULL** for the same reason §10.6 gives, with the same cost: the row
+says what happened and to whom, never who did it. What identifies the operator is who holds
+`MIGRATION_DATABASE_URL` and the shell history of the machine it ran on.

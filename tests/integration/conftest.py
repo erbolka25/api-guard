@@ -423,6 +423,69 @@ def rate_limited(
         security.configure_hashing_concurrency(*original_concurrency)
 
 
+# ------------------------------------------------- the committing modules' client (2e, 4b)
+#
+# Shared by `test_deleted_subject.py` and `test_deactivated_subject.py`, which are the two
+# modules whose requests must really commit. It lived in the first of them until Phase 4b added
+# the second; a fixture copied into two files is two definitions of "the application, connected
+# as the runtime role, writing for real" that are free to drift - and the drift that matters here
+# is which credential the application holds, which is the whole subject of both modules.
+
+
+@pytest.fixture
+def live_client(runtime_database_url: SecretStr) -> Iterator[Callable[[], TestClient]]:
+    """Build a client whose requests really commit, connected as `apiguard_app`.
+
+    The important thing is what is **absent**: there is no
+    `app.dependency_overrides[get_db] = ...`. Without the override, `get_db` takes a session from
+    the application's own factory on its own engine, so the handler's `commit()` is a real commit
+    - which is what lets a second connection, in a different transaction, see the rows these
+    requests create and change the user underneath them.
+
+    Why these modules cannot use the rolled-back arrangement every other test uses: inserting a
+    child row (a refresh token) takes a `FOR KEY SHARE` lock on its parent `users` row, so a
+    statement issued on a *second* connection against that row would block until the first
+    transaction ended - the test would wait on itself and then time out. Separate connections
+    only see each other's committed work, so the arrangement and the application have to agree
+    about what is committed.
+
+    A factory rather than a client, so a test can open a second client after changing the
+    database underneath the first and prove the behaviour on a *fresh* connection as well as a
+    reused one.
+
+    Two restores, both for reasons this suite has been bitten by before:
+
+    - `create_app()` calls `configure_logging()`, which REPLACES the root logger's handlers. The
+      `captured_logs` fixture installs its buffer there, so without the save/restore, building an
+      application would throw that buffer away and every log assertion would be made against an
+      empty string.
+    - `create_app()` installs process-wide Argon2 parameters, so they are put back for the same
+      reason `app_factory` does it: building an application must not change what later tests pay
+      per hash.
+    """
+    original_params = security.current_params()
+    clients: list[TestClient] = []
+
+    def build() -> TestClient:
+        root = logging.getLogger()
+        previous_handlers, previous_level = root.handlers, root.level
+        application = create_app(
+            make_settings(database_url=runtime_database_url.get_secret_value())
+        )
+        root.handlers, root.level = previous_handlers, previous_level
+        client = TestClient(application)
+        client.__enter__()
+        clients.append(client)
+        return client
+
+    try:
+        yield build
+    finally:
+        for client in reversed(clients):
+            client.__exit__(None, None, None)
+        security.configure_password_hashing(original_params)
+
+
 # ---------------------------------------------------- concurrent-request fixtures (4a)
 #
 # Every other integration test in this suite shares ONE `Session` on ONE connection, which is

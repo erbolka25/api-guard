@@ -226,12 +226,19 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 - Recorded so that adding such a feature triggers a threat-model update.
 
 ### API8:2023 — Security Misconfiguration
-- **T8.1** `/docs`, `/redoc` and `/openapi.json` exposed in production → free attack-surface map.
-- **T8.2** Debug mode or stack traces in 500 responses leak file paths, SQL and versions. → A2
-- **T8.3** `CORS allow_origins=["*"]` combined with credentials.
-- **T8.4** Missing security headers (`X-Content-Type-Options`, `Cache-Control: no-store` on authenticated responses).
+- **T8.1** `/docs`, `/redoc` and `/openapi.json` exposed in production → free attack-surface map. *(Addressed in Phase 1: the three URLs are `None` when `ENVIRONMENT=production`. Phase 4b adds the consequence that matters for T8.4 - the relaxed `Content-Security-Policy` those pages need is **not built** in production, so it is absent rather than unreachable.)*
+- **T8.2** Debug mode or stack traces in 500 responses leak file paths, SQL and versions. → A2 *(Addressed in Phase 1 by the generic error handler; re-asserted in 4b on the forced 500, which is the one response that bypasses every middleware - see T8.4.)*
+- **T8.3** `CORS allow_origins=["*"]` combined with credentials. *(Addressed in Phase 4b. `allow_credentials` is a literal `False`, methods and headers are enumerated with no wildcard, the middleware is **not installed** when no origin is configured, and production refuses `"*"`. Every entry must be a bare origin in every environment, because a trailing slash silently matches nothing - it fails safe, which is what makes it dangerous: the operator believes the client is allow-listed. Production additionally refuses an `http://` origin, because a cleartext origin cannot be a trusted one.)*
+
+  **The honest limit, measured 2026-12-08:** a refused preflight still carries `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers`. Starlette omits `Allow-Origin`, which is what makes the browser refuse, so this is **disclosure and not access** - a cross-origin page learns which methods and request headers this API accepts and cannot read a single response body. The same two facts are obtainable by sending the requests directly. Pinned by a test rather than asserted away.
+- **T8.4** Missing security headers (`X-Content-Type-Options`, `Cache-Control: no-store` on authenticated responses). *(Addressed in Phase 4b. Five headers on **every** response - `nosniff`, `Referrer-Policy: no-referrer`, a `default-src 'none'` CSP with `frame-ancestors`/`base-uri`/`form-action` explicitly at `'none'` because none of the three falls back, `Cache-Control: no-store`, and `Strict-Transport-Security` only when configured. `X-Frame-Options`, `X-XSS-Protection`, `Permissions-Policy` and COOP/COEP are deliberately **not** sent, with a reason each in `app/core/headers.py`.*
+
+  *`no-store` goes on every response rather than on the authenticated ones, because the predicate it replaces is already wrong twice - login returns two tokens without an `Authorization` header and register returns an email address - and because no response here wants caching, so the exemption list would be empty (**D16**). The shared-cache risk it answers has two shapes: a cache that keyed `GET /users/me` on the URL alone serves one user's profile to another, and a refresh token written to a proxy's disk cache outlives the session by days.*
+
+  ***The 500 bypassed all of it, and that was found by probing rather than by reading.*** *Starlette installs a handler registered for `Exception` on `ServerErrorMiddleware`, outside every middleware the application adds, so a raising route produced a response the header middleware never saw - present on the 200 and the 404, absent on the 500. One policy object now serves the middleware and the 500 handler. `tests/unit/test_security_headers.py` asserts nine response types.)*
 - **T8.5** Default/placeholder `SECRET_KEY` used at runtime. → A2, A4
 - **T8.6** DB or app port published on `0.0.0.0` in Docker Compose. → A2
+- **T8.7 (added 2026-12-08, Phase 4b)** **An unrecognised `Host` header served normally.** Not password-reset poisoning - this API builds no absolute URLs, sends no email and returns no `Location` header, so that version of the attack is absent by construction. What is real: **cache poisoning** (a shared cache keys on the path, not on `Host`, so a response served for a foreign host can be returned to other clients - the independent half of `no-store`); **routing confusion** (`Host` is how a proxy picks a backend, so answering one this deployment does not serve makes this process the default backend for any name that resolves to it); and **reflection** (`Host` is the one request field that names *us*, and it lands in log lines, metric labels and any future webhook URL). *(Addressed in Phase 4b by `ALLOWED_HOSTS`, refused in this API's own error envelope rather than Starlette's plain text, with no redirect path and no wildcard patterns. The control closes no hole the API has today; it stops a future feature opening one. Honest limit: the default is `["*"]`, which switches it off - see accepted risk **R14**.)*
 
 ### API9:2023 — Improper Inventory Management
 - **T9.1** Old/unversioned routes (e.g. `/notes` alongside `/api/v1/...`) that lack the newer checks.
@@ -1286,6 +1293,55 @@ same multiplication R4 describes for the limiter, with a much more expensive uni
 latency under normal load is ever measured and found to be queueing, which would mean the cap is
 below the real concurrency and the hardware, not the number, is the thing to change.
 
+### R14 - The transport-layer controls are deployment requirements this repository cannot enforce (ACCEPTED, Phase 4b)
+
+**What it is.** Three of Phase 4b's controls are only as strong as a deployment's configuration,
+and nothing in this repository can check that configuration:
+
+- **HSTS is off by default** (`HSTS_MAX_AGE_SECONDS=0`, so no header is sent). The application
+  cannot tell whether it is being served over TLS: behind a terminating proxy it sees plain HTTP
+  while the client sees HTTPS, and `X-Forwarded-Proto` is a *claim by whoever sent it* - the same
+  reason `TRUSTED_PROXIES` is empty by default and `X-Forwarded-For` is ignored without an
+  allow-list. So "send it when the request is secure" would be a control keyed on
+  attacker-controlled input, and the honest alternative is an operator who knows the deployment
+  sets the number.
+- **`ALLOWED_HOSTS` defaults to `["*"]`**, which switches the Host check off. No fixed default can
+  be right - the correct list is a fact about a deployment's DNS - and a default that breaks local
+  development is a control a developer deletes rather than configures.
+- **`CORS_ORIGINS` defaults to empty**, which is the *safe* direction, and is listed here for
+  completeness because it is the same kind of value.
+
+**Why it is accepted rather than fixed.** The first two are refused in production at start-up:
+production will not boot with `ALLOWED_HOSTS` set to `"*"` or empty, nor with a `"*"` or `http://`
+CORS origin. That is the strongest thing a codebase can do about a fact it cannot observe. What it
+does **not** cover is HSTS, which is not refused in production - and deliberately, because a
+deployment behind a proxy that sets the header itself would then be unable to start, and a
+start-up refusal that fires on a correct configuration is one somebody routes around.
+
+**What the exposure actually is.** Without HSTS, a user who types `http://` once is subject to a
+downgrade on that first request - and this API's credentials travel in request bodies and headers,
+so that one request can carry a password. HSTS is the only control that closes the *first* visit,
+and TLS without it leaves exactly that gap. Nothing else in this phase touches it.
+
+**Why enabling it blindly would be worse**, which is the asymmetry that makes opt-in correct: the
+header's value is that the browser **remembers** it. A cached `max-age=31536000` means every
+`http://` request to that host is rewritten locally and a certificate error has no "proceed
+anyway", for a year, with no way to reach the browsers that already cached it. With
+`includeSubDomains`, every subdomain is included - including ones created afterwards. A `preload`
+directive is worse still and this project will not generate one at any setting: joining the
+preload list is a one-way door whose removal takes months and depends on browser vendors shipping
+a new list.
+
+**The same shape as the reverse-proxy body limit (Phase 4a).** That is also a deployment
+requirement stated in the README rather than a control claimed, and for the same reason: the
+middleware bounds one process and the edge bounds the network. Writing it down is the whole
+mitigation available.
+
+**Revisit when** there is a real deployment. At that point HSTS, the host list and the proxy's own
+body limit are one piece of work with one owner, and the right artifact is a deployment checklist
+that a smoke test can verify from outside - which is something a Phase 6 CLI check could do and
+no unit test can.
+
 ## 9. Recorded hardening, not scheduled
 
 Items the owner has looked at and deliberately deferred. They are here rather than in the roadmap
@@ -1359,6 +1415,19 @@ above treated this as one item. It is two, and they have opposite cost profiles:
 
 So the blast radius of a **read-only** injection is unchanged; what changed is that an injection
 with write access can no longer promote anybody. Revisit the read half with Phase 7.
+
+**Further narrowing, 2026-12-08 (Phase 4b, decision D13).** The write list above is now
+`UPDATE (password_hash, updated_at)`: migration 0013 revoked `is_active`, which 0012 had named out
+loud as the one column in the inventory **without an application call site** - granted only
+because six test arrangements wrote it as the runtime role. Those arrangements moved to the
+owner's engine as committing tests and the grant went away with them.
+
+What that buys is in both directions, and the second is the one that is easy to miss: an injection
+with write access can no longer deactivate every account in the database with one `WHERE`-less
+statement, and it can no longer **reactivate** an account an operator switched off - so
+containment of a compromised account is no longer only as strong as the web process. The two
+columns that decide whether an account may act at all, `is_active` and `is_platform_admin`, are
+now both outside the application's reach, and the write half of H3 has no exception left in it.
 
 ### H4 - The database timeouts cover one engine, not the role (recorded 2026-12-08, Phase 4a)
 

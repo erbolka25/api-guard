@@ -131,6 +131,18 @@ class AuditEventType:
     # everybody's events across every tenant, so the only thing that keeps its reader
     # accountable is that the reading is itself an event somebody else can read.
     ADMIN_AUDIT_READ = "admin_audit_read"
+    # Phase 4b, decision D13. Written by `app/scripts/user_status.py`, so `actor_user_id` is NULL
+    # for the same reason the two platform-admin events above are: an operator at a terminal
+    # holding the schema owner's credential is not an authenticated caller.
+    #
+    # These two are the first events about *one account's ability to act at all* that are not
+    # about a credential. A `logout` ends a session the user chose to end; these end every session
+    # and refuse every future one, and the subject does not get a say. That is also why the pair
+    # is symmetric: a deactivation nobody can see being undone would make the trail say an account
+    # is switched off when it is not, which is the state an investigation is most likely to read
+    # wrongly.
+    USER_DEACTIVATED = "user_deactivated"
+    USER_REACTIVATED = "user_reactivated"
 
 
 #: Every value the ``CHECK`` constraint permits. Order is the migration's order, so a diff of
@@ -138,7 +150,8 @@ class AuditEventType:
 #: ``0009_workspaces_and_memberships.py`` for the two workspace events, ``0010_notes.py``
 #: for the two note events, ``0011_destructive_membership_actions.py`` for the three
 #: destructive ones, and ``0012_platform_admin_column_grants.py`` for the three platform-admin
-#: ones; each drops and re-adds the constraint with the full list.
+#: ones, and ``0013_operator_deactivation.py`` for the two deactivation ones;
+#: each drops and re-adds the constraint with the full list.
 #: The constraint is re-created rather than widened because PostgreSQL has no
 #: ``ALTER ... CHECK``; that is the cost of a CHECK over an ENUM, and it is the cheaper cost.
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
@@ -157,6 +170,8 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     AuditEventType.PLATFORM_ADMIN_GRANTED,
     AuditEventType.PLATFORM_ADMIN_REVOKED,
     AuditEventType.ADMIN_AUDIT_READ,
+    AuditEventType.USER_DEACTIVATED,
+    AuditEventType.USER_REACTIVATED,
 )
 
 EVENT_TYPE_MAX_LENGTH = 50
