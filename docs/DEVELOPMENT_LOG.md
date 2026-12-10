@@ -341,6 +341,26 @@ Line:        477
 Commit:      9311a730622f0c9dba450de1342ad35eb819fe95
 ```
 
+**That paste is itself the second finding of this episode, and the first attempt to handle it was
+wrong.** Quoting gitleaks' output verbatim reproduced the matching pattern, so **the next scan
+flagged this document**: `docs/DEVELOPMENT_LOG.md:335`, same rule, same entropy, on commit
+`b15b710`. The first fix elided the `Finding:` line's tail and argued that this avoided a second
+allowlist entry, on the principle that **allowlist entries are the one thing in this setup that
+can hide a real secret, so the count should stay as small as the truth allows**. The principle is
+right and the application of it was impossible: `b15b710` is **pushed**, CI scans history with
+`--log-opts=--all`, and no edit made today changes what that commit contains. Eliding the line
+would have silenced scans of future commits while the job kept failing on the one that exists -
+which is, word for word, the argument the second allowlist entry already records about
+`9311a73` three paragraphs below. It was written down and then not applied to the next instance
+of the same situation.
+
+So the paste above is **verbatim** again, and a third allowlist entry covers it, scoped the same
+way: that exact value, in that exact file, `condition = "AND"`. Nothing was gained by hiding it.
+Two general lessons, recorded because both will recur: *a write-up of a secret-scanner finding is
+itself scannable, and will be scanned*; and **once a commit is pushed, the only remedy for a
+false positive inside it is an allowlist** - which is why the entry has to be justified rather
+than merely added, and why the justification belongs in the file beside it.
+
 **The "secret" is the string `hsts_max_age_seconds=86_400`** — a Python keyword-argument name and
 the integer 86 400, which is one day, the floor on a non-zero HSTS max-age. The rule saw
 `secret_key=` as a key assignment and captured the *next* comma-separated token as its value. The
@@ -394,6 +414,67 @@ to CI's 226s for 1032 tests, giving ~1.5× per test. CI has now run **the same 1
 1.99×**, and per test 0.330s against 0.166s. So the local penalty is **about 2×, not 1.5× and not
 10×**. The conclusion is unchanged and slightly strengthened: CI is the gate, it runs the full
 suite in under four minutes, and the run-to-run spread on this machine is itself about 2×.
+
+### CI found a race in a Phase 4a test, and the first diagnosis of it was wrong
+
+The second CI run on this PR failed **two** jobs, and the `test` job's failure had nothing to do
+with the commit that triggered it:
+
+```
+FAILED tests/integration/test_database_timeouts.py::test_a_statement_timeout_during_a_request_is_a_503_and_not_a_500
+AssertionError: {"detail":"Invalid email or password","request_id":"b22ff09ce4fe417f903ebb07debae1d9"}
+assert 401 == 503
+1 failed, 1176 passed in 163.98s (0:02:43)
+```
+
+**The test was passing on timing.** Its arrangement armed `SET LOCAL statement_timeout = 1` on the
+request's session and then expected the login route's `SELECT ... FROM users WHERE email = ...` to
+be cancelled. On the CI runner that query *completed* inside the millisecond - a tiny table, a
+warm index, fast hardware - so nothing was cancelled, login legitimately answered
+`401 unknown_email`, and the captured log says `"reason": "unknown_email"` rather than
+`database_timeout`. It needed the statement under test to be **slower than the control**, which is
+a property of the machine and not of the code. It passed locally, where every query crosses a
+WSL2 boundary, and it passed on this PR's *first* CI run ten minutes earlier. That is exactly how
+a race hides: it is green until the machine changes.
+
+**The fix makes the slowness rather than hoping for it.** A `do_orm_execute` listener on the
+doomed session runs `SELECT pg_sleep(1.0)` on the session's own connection before each ORM
+statement, and the timeout moves from 1 ms to **50 ms**. The margin now runs in both directions,
+which is the part worth keeping: a 1 ms budget risked the *opposite* flake, where the
+arrangement's own `SET` or `SAVEPOINT` is the thing cancelled. 20x either way.
+
+`do_orm_execute` rather than `before_cursor_execute`, and **measured rather than assumed**: both
+work, but `before_cursor_execute` fires for every cursor execution, so a direct probe showed the
+first statement it slows is the Session's own `SAVEPOINT sa_savepoint_1` and the 57014 arrives
+from there, before the route's query is built. `do_orm_execute` fires only for ORM executions, so
+the cancellation lands inside `db.scalar(select(User)...)`. The residual cost is in the docstring:
+the statement PostgreSQL cancels is the sleep, not the `SELECT` - which the timing-based version
+never reliably achieved either.
+
+Evidence: the single test run **8 times consecutively**, then the module:
+
+```
+1 passed in 0.57s / 0.39s / 0.47s / 0.40s / 0.43s / 0.46s / 0.47s / 0.48s
+9 passed in 2.33s          (the whole module)
+```
+
+#### The misdiagnosis, recorded because it cost the most time in this session
+
+Between those two states, the test appeared to **hang**: three runs in a row timed out with no
+output. A deadlock was diagnosed - plausibly, since the first attempt did re-enter psycopg's
+cursor from inside `before_cursor_execute` - and a docstring was written asserting it. **That
+claim was false and has been removed.** The database container had stopped: `docker compose ps -a`
+read `Exited (0) 15 minutes ago`, a *clean* exit nobody in this session issued, and the hang was
+`engine.connect()` waiting on a port with nothing behind it. The probe above then showed
+`before_cursor_execute` does not deadlock at all.
+
+Two things are worth taking from that. The first is the 4a entry's own warning, which was written
+down and then not applied: **an environment failure wears a code bug's clothes**, and the
+cheapest first question when something hangs is whether the thing it talks to is running. The
+second is about the tooling used to look: all three timed-out runs were `pytest -q` piped into
+`tail`, so **nothing was ever printed** - the buffer died with the process and every run produced
+exactly zero bytes of evidence. A diagnosis was then built on the *absence* of output. The
+direct, unbuffered probe script found the real cause in one run.
 
 ### One repair to an older entry, named because the log is evidence (D12)
 
