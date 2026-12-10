@@ -77,3 +77,35 @@ justified rather than just added.
 condition = "AND"
 paths = ['''tests/unit/test_security_headers\.py$''']
 regexes = ['''^hsts_max_age_seconds=86_400$''']
+
+[[allowlists]]
+description = """
+docs/DEVELOPMENT_LOG.md — the same string `hsts_max_age_seconds=86_400`, in the 2026-12-09 entry
+that WRITES UP the finding above. The entry quotes gitleaks' own output verbatim:
+
+    Finding:     ...uction", secret_key=strong_secret, hsts_max_age_seconds=86_400
+
+Why this is not a credential: it is the same non-value as the entry above — a Python
+keyword-argument name and the integer 86 400 — quoted inside a Markdown code fence in a document
+that explains why it is not a secret. Nothing is assigned, nothing is issued, nothing is
+authorised.
+
+Why a THIRD entry rather than rewording the document. Commit b15b710 is **pushed**, and CI scans
+history (`--log-opts=--all`), so no edit made today changes what that commit contains. The first
+attempt at this did elide the line, on the reasonable principle that the allowlist should stay as
+short as the truth allows — and it could not work, for exactly the reason the entry above already
+records about 9311a73. Once a commit is pushed, an allowlist is the only thing that can turn the
+job green.
+
+The general case, stated because it will recur: **a write-up of a secret-scanner finding is itself
+scannable.** Documenting a false positive honestly means quoting it, and quoting it means the
+scanner finds it again. The cost is one narrow entry per document, and the alternative — not
+quoting the evidence — would make the log less useful than the exemption is expensive.
+
+Scope is narrow in the same two ways as the entries above: condition = AND, so this applies only
+to that exact value in that exact file. Any other secret in this document is still a finding, and
+this string at any other path is still a finding.
+"""
+condition = "AND"
+paths = ['''docs/DEVELOPMENT_LOG\.md$''']
+regexes = ['''^hsts_max_age_seconds=86_400$''']
