@@ -1627,23 +1627,113 @@ them is the project's standing one: *the specific checks we ran did not find the
 they look for*. Three of 4b's controls are also only as strong as a deployment's configuration
 (**R14**), and nothing in this repository can observe that configuration.
 
-## Phase 5 — Security test suite ⚪
+## Phase 5 — Security test suite ✅ Done (2026-12-10), at a deliberately narrowed scope
 
-**Deliverable:** `tests/security/` organised by API Top 10 ID. Route inventory test. `pip-audit` in the test workflow.
+**Owner's decision, 2026-12-10: Phase 5 is MINIMAL — speed over breadth.** The original scope
+(`tests/security/` reorganised by API Top 10 ID, mutation testing, a single command against the
+lab) was cut to three deliverables, because the remaining value in this project is in Phases 6–8
+and a reorganisation of 1200 passing tests by directory moves files without testing anything new.
+What was *dropped* is recorded below with its reason, not quietly removed.
 
-**DoD:**
-- Every in-scope row in `OWASP_MAPPING.md` links to at least one passing test
-- Inventory test fails when an undocumented route is added
-- Suite runs with a single command against the lab
-- **Mutation testing**, scoped to `app/core/security.py` and `app/services/token_service.py`
-  only (owner's decision, 2026-12-01). These two modules hold the controls where a passing test
-  suite is most likely to be lying: the hashing and token-verification primitives, and the
-  conditional `UPDATE` that makes rotation atomic. Phases 2b and 2c-1 each verified non-vacuity
-  **by hand**, once, by deliberately breaking the code and watching tests fail — which is the
-  right check and the wrong mechanism, because it ran on one afternoon and nothing re-runs it.
-  Scoped rather than whole-repo deliberately: mutation testing is slow (this suite pays real
-  Argon2 cost, D3), and a run nobody waits for is a run nobody does.
-- **Secret-leak guard: pytest fails if any `.env` secret value appears in captured output.** Closes the detection gap behind the Phase 1 password leak, which was found by reading output by hand and not by any automated check (see the security note in DEVELOPMENT_LOG.md).
+**Deliverable, as shipped:** the secret-leak guard (`tests/secret_leak_guard.py`),
+`docs/TESTING_METHODOLOGY.md`, one new route-inventory non-vacuity test, and a mechanical check
+that the evidence table cites tests that exist.
+
+**DoD — what holds, and the one item that does not:**
+- [x] **Secret-leak guard: pytest fails if any live secret value appears in captured output.**
+      Closes the detection gap behind the Phase 1 password leak, which was found by a human
+      reading a terminal and by no automated check. It scans every test phase's captured
+      stdout/stderr/log sections **and** its failure report for the current value of
+      `SECRET_KEY`, every database password and every database URL, taking the union of `.env`
+      and the process environment (CI has no `.env` at all). It reports the secret's **name**,
+      never its value, and it **suppresses the output it found the value in** — including the
+      test's own failure report, which costs a real traceback and is meant to.
+      Non-vacuity is a test rather than a probe: three cases drive a real pytest subprocess over
+      a generated test that prints a throwaway secret and assert the run **fails**, that the name
+      appears and that the value does not. 24 tests, and `watching 12 value(s)` on every run so a
+      vacuous guard is visible rather than inferred.
+- [x] **Inventory test fails when an undocumented route is added.** It did for the admin surface
+      (`test_the_inventory_fails_for_an_unguarded_admin_route`, Phase 3c-2) and it did **not** for
+      the general route inventory, which had three guards against vacuity and none that performed
+      the actual mistake. `test_workspaces.py::test_the_inventory_reports_a_route_that_ships_without_authentication`
+      now adds an unauthenticated route to a throwaway application and asserts the inventory
+      reports exactly it — running the *same* probe the real test asserts is empty, not a copy.
+- [ ] **Every in-scope row in `OWASP_MAPPING.md` links to at least one passing test.** **Not met,
+      and the number is the point.** Measured on 2026-12-10: **122** rows marked ✅, of which
+      **53** name at least one test function and **69** describe their evidence in prose instead
+      (`"6 parametrised mass-assignment tests"`, `"27 tests"`, a module, a mechanism). Rewriting
+      sixty-nine rows is a larger job than this narrowed phase, so the item stays **unticked**
+      with its measurement rather than being reworded into something it does satisfy.
+      (The first count said 52/70. It was taken with a script that read only the third cell of
+      each row, and two rows carry a `|` inside their evidence text, so part of the evidence was
+      being dropped. The corrected script joins every cell after the status. Recorded because a
+      number in a definition of done is only worth as much as the thing that produced it.)
+      What *was* closed is the narrower and fully-true half, and it caught a real bug while being
+      written: `tests/unit/test_owasp_mapping_doc.py` asserts **every test name the document
+      cites is a test that exists**, and the first run found a row citing
+      `test_the_three_failure_responses_are_byte_identical`, which had not existed since Phase 4b
+      (moved and renamed). Nothing had gone red, because a document is not executed — and a stale
+      citation is worse than a missing one, because a row naming a test that does not exist
+      *reads as proof*.
+- [ ] **Suite runs with a single command against the lab.** **Not done, and deferred to Phase
+      6b**, where the lab actually comes into existence. `pytest -v` is the single command against
+      the real database today; the lab-targeted form belongs with the lab.
+- [ ] **Mutation testing — deferred to post-MVP (owner's decision, 2026-12-10).** Not dropped:
+      the gap is real, and it is the one named in the Phase 2b and 2c-1 entries. Most non-vacuity
+      evidence in this repository is a hand-run probe recorded in the log — the right check by the
+      wrong mechanism, because it ran on one afternoon and nothing re-runs it.
+      **Scope if and when it happens, four modules rather than the repository:**
+      `app/core/security.py` (the hashing and token-verification primitives, where a passing
+      suite is most likely to be lying), `app/services/token_service.py` (the conditional `UPDATE`
+      that makes rotation atomic, and reuse detection), `app/core/permissions.py` (the matrices —
+      a mutated cell is exactly the bug a matrix exists to prevent), and
+      `app/services/note_service.py` (`visible_notes_statement`, the one predicate standing
+      between tenants). Scoped deliberately: mutation testing is slow, this suite pays real Argon2
+      cost (**D3**), and **a run nobody waits for is a run nobody does.**
+- [ ] **`tests/security/` organised by API Top 10 ID — dropped, not deferred.** The suite is
+      organised by *subject* (`test_notes.py` is the API1 suite, `test_rate_limit.py` the API4
+      one), and `OWASP_MAPPING.md` is the index from Top 10 ID to evidence. A second organisation
+      by the same taxonomy would be a directory rename that tests nothing and a second place for
+      the mapping to disagree with itself.
+- [x] **`pip-audit` in the test workflow** — already done in Phase 2d, as its own CI job, on
+      every push, every PR **and weekly**, against both locks from an isolated environment. The
+      schedule is the part that matters: an advisory is published without a commit of ours.
+
+### Phase 5 — the evidence
+
+```
+.venv\Scripts\ruff.exe check .                  ->  All checks passed!
+
+.venv\Scripts\python.exe -m pytest tests/unit/test_secret_leak_guard.py -q
+24 passed in 5.42s
+
+.venv\Scripts\python.exe -m pytest -q
+1201 passed in 434.90s (0:07:14)        [exit 0; "SECRET LEAK" appears 0 times]
+secret-leak guard: watching 12 value(s) under 12 name(s)
+```
+
+The real output of a guarded run that *does* leak, with a throwaway value:
+
+```
+FAILED <tmp>/test_leaky.py::test_a_careless_test_prints_the_signing_key
+SECRET LEAK - the value of SECRET_KEY appears in the Captured stdout call of this test's call
+---------------------------- Captured stdout call -----------------------------
+[suppressed by the secret-leak guard: this text contained the value of SECRET_KEY. ...]
+1 failed in 0.08s
+```
+
+**A bug in the guard's own first version, recorded because it was a near-miss.** It hooked
+`pytest_runtest_logreport`, which fires when a report is *published* — too late to change what
+the terminal had already counted. The run printed `SECRET LEAKS` above a cheerful `1 passed`, and
+its own test went green anyway, because the non-zero exit came from the `pytest_sessionfinish`
+safety net: **the belt passed while the braces did nothing.** It is now a
+`pytest_runtest_makereport` wrapper, where the report is built. This is the argument for the
+measured, per-mechanism non-vacuity counts the methodology document insists on — "the run failed"
+was true and was not enough.
+
+**What Phase 5 did not do.** It did not test any control adversarially; nothing in this phase
+attacks the API. That is Phase 6, and until then the standing claim applies to every control in
+the project: *the specific checks we ran did not find the specific issues they look for.*
 
 ## Phase 6 — API Guard CLI ⚪
 
