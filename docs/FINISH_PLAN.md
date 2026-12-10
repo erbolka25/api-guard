@@ -22,8 +22,8 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 0 — Phase 4b closeout (PR #6).** Both red checks fixed, verified locally, pushed.
-Waiting on CI to confirm green on the exact HEAD before merging (0.5, 0.7).
+**Milestone 1 — Phase 5 (minimal).** Branch `phase-5` cut from `main` at `f34aacd`. Milestone 0
+is closed: PR #6 merged, Phase 4 done.
 
 ## BLOCKED
 
@@ -60,12 +60,12 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 0.2 The two red CI checks on PR #6 diagnosed and fixed, with the real output
 - [x] 0.3 Full local `pytest`, `ruff`, `alembic check` (both DBs) on the fix commit
 - [x] 0.4 Local gitleaks scan of full history: clean
-- [ ] 0.5 Pushed; all three CI checks green on the exact HEAD
+- [x] 0.5 Pushed; all three CI checks green on the exact HEAD
 - [x] 0.6 ROADMAP evidence block updated to the final run and commit
-- [ ] 0.7 PR #6 merged (P4); Phase 4 closed
+- [x] 0.7 PR #6 merged (P4); Phase 4 closed
 
 ### Milestone 1 — Phase 5 (minimal: owner chose speed over breadth)
-- [ ] 1.1 Branch `phase-5`
+- [x] 1.1 Branch `phase-5`
 - [ ] 1.2 Secret-leak guard: a pytest plugin scanning each test's captured output **and** its
       failure report for every live secret value, failing the run and naming the secret's
       **name** only
@@ -138,7 +138,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 
 | Phase | PR | HEAD merged | Merge commit | Date |
 |---|---|---|---|---|
-| 4b | #6 | — | — | — |
+| 4b | #6 | `9c17486` | `f34aacd` | 2026-12-10 |
 
 ---
 
@@ -146,7 +146,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 
 Short per-phase reports (10–15 lines each). The full report comes once, at the end.
 
-### 2026-12-10 — session start, Milestone 0 opened
+### 2026-12-10 — Milestone 0 closed: PR #6 merged, Phase 4 done
 
 State found: branch `phase-4b`, PR #6 OPEN at `b15b710`, two uncommitted files
 (`tests/integration/test_database_timeouts.py`, `docs/DEVELOPMENT_LOG.md`). CI run
@@ -174,3 +174,7 @@ One process note, because it is the second time it has cost real time in this pr
 previous session's three "hangs" were `pytest -q | tail`, which prints nothing when the process
 is killed, so a diagnosis was built on the absence of output. Long runs here go to a file and the
 tail is read from the file.
+
+**Merged.** CI run `48564300414` on `9c17486`: `test` pass 4m07s, `audit` pass 29s, `secrets`
+pass 9s. All four P4 conditions met, so PR #6 was squash-merged as `f34aacd` and `phase-4b`
+deleted. Phase 4 is done.
