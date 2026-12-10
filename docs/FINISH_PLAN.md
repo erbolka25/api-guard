@@ -22,9 +22,8 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 0 — Phase 4b closeout (PR #6).** In progress. PR #6 is OPEN at `b15b710` with two
-red checks (`test`, `secrets`); the fixes for both were left in the working tree by the previous
-session and are being verified now.
+**Milestone 0 — Phase 4b closeout (PR #6).** Both red checks fixed, verified locally, pushed.
+Waiting on CI to confirm green on the exact HEAD before merging (0.5, 0.7).
 
 ## BLOCKED
 
@@ -57,12 +56,12 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 ## MILESTONES
 
 ### Milestone 0 — Phase 4b closeout (PR #6)
-- [ ] 0.1 `docs/FINISH_PLAN.md` created and committed (this file)
-- [ ] 0.2 The two red CI checks on PR #6 diagnosed and fixed, with the real output
-- [ ] 0.3 Full local `pytest`, `ruff`, `alembic check` (both DBs) on the fix commit
-- [ ] 0.4 Local gitleaks scan of full history: clean
+- [x] 0.1 `docs/FINISH_PLAN.md` created and committed (this file)
+- [x] 0.2 The two red CI checks on PR #6 diagnosed and fixed, with the real output
+- [x] 0.3 Full local `pytest`, `ruff`, `alembic check` (both DBs) on the fix commit
+- [x] 0.4 Local gitleaks scan of full history: clean
 - [ ] 0.5 Pushed; all three CI checks green on the exact HEAD
-- [ ] 0.6 ROADMAP evidence block updated to the final run and commit
+- [x] 0.6 ROADMAP evidence block updated to the final run and commit
 - [ ] 0.7 PR #6 merged (P4); Phase 4 closed
 
 ### Milestone 1 — Phase 5 (minimal: owner chose speed over breadth)
@@ -153,3 +152,25 @@ State found: branch `phase-4b`, PR #6 OPEN at `b15b710`, two uncommitted files
 (`tests/integration/test_database_timeouts.py`, `docs/DEVELOPMENT_LOG.md`). CI run
 `48257407605` on that exact commit: `audit` pass, `test` fail, `secrets` fail — both failures
 real and both already diagnosed in the uncommitted log entry.
+
+Work done, with the real output:
+
+- **`test` failure** was a Phase 4a race, not a 4b regression: the statement-timeout test armed
+  `statement_timeout = 1` and hoped the route's `SELECT` would be slower. On a fast runner it was
+  not. Fixed by *producing* the slowness (`pg_sleep` on a `do_orm_execute` listener, timeout 1 ms
+  → 50 ms, a 20x margin in both directions). `43d897f`.
+- **`secrets` failure** was the log entry that quotes the gitleaks false positive. The previous
+  session's elision could not work: `b15b710` is pushed and the scan reads history. A third
+  narrow allowlist entry (value + file, `condition = "AND"`) was the only thing that could turn
+  it green, and the paste is verbatim again. `d79dd0b`.
+- `alembic current` → `0013 (head)` on both DBs · `alembic check` → no new operations ·
+  `ruff check .` → All checks passed!
+- gitleaks, same digest-pinned image and command as CI: `147 commits scanned … no leaks found`
+  (exit 0).
+- `pytest -v --durations=25` → **`1177 passed in 452.71s (0:07:32)`**, exit 0. No failures, no
+  errors, no skips, no `xfail`.
+
+One process note, because it is the second time it has cost real time in this project: the
+previous session's three "hangs" were `pytest -q | tail`, which prints nothing when the process
+is killed, so a diagnosis was built on the absence of output. Long runs here go to a file and the
+tail is read from the file.
