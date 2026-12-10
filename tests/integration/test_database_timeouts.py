@@ -44,7 +44,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine, delete, func, select, text
+from sqlalchemy import Engine, create_engine, delete, event, func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -409,6 +409,13 @@ def _build_app_preserving_log_handlers(settings: Settings) -> FastAPI:
     return application
 
 
+#: The timeout the doomed session arms, in milliseconds, and the sleep that cannot finish inside
+#: it. Two orders of magnitude apart on purpose: the gap is the margin by which this test stops
+#: depending on how fast the machine running it happens to be.
+DOOMED_TIMEOUT_MS = 50
+DOOMED_SLEEP_SECONDS = 1.0
+
+
 @contextmanager
 def _app_whose_statements_cannot_finish(url: SecretStr) -> Iterator[TestClient]:
     """A real app whose request session cannot complete **any** statement.
@@ -423,6 +430,35 @@ def _app_whose_statements_cannot_finish(url: SecretStr) -> Iterator[TestClient]:
     1 ms, not 0. In PostgreSQL `0` means **no limit**, so the value that looks like the harshest
     possible setting is the one that disables the control. It is the same trap the floors in
     `Settings` exist to keep out of a deployment's reach.
+
+    **The 1 ms alone was not enough, and CI proved it rather than reasoning doing so.** On run
+    48257407605 the login route's `SELECT ... FROM users WHERE email = ...` *completed* inside the
+    millisecond - a tiny table, a warm index, a fast runner - so nothing was cancelled and the
+    route answered `401 unknown_email`. The test had been passing on timing: it needed the real
+    statement to be slower than the timeout, which is a property of the machine and not of the
+    code under test. It passed locally (where every query crosses a WSL2 boundary) and on the
+    previous CI run, which is exactly how a race hides.
+
+    So the slowness is now **produced rather than hoped for**: a `do_orm_execute` listener runs
+    `SELECT pg_sleep(...)` on the session's own connection before each ORM statement, and a sleep
+    twenty times longer than the timeout cannot finish inside it. The timeout is also raised from
+    1 ms to 50 ms, which widens the margin in **both** directions: the sleep is reliably too slow,
+    and the arrangement's own `SET` and `SAVEPOINT` are reliably fast enough not to be cancelled
+    by accident. A 1 ms budget risked the opposite flake.
+
+    `do_orm_execute` and not `before_cursor_execute`, and the difference was measured rather than
+    assumed. Both work. `before_cursor_execute` fires for **every** cursor execution, so the first
+    thing it slows is the Session's own `SAVEPOINT sa_savepoint_1` - a direct probe confirmed the
+    57014 then comes from the savepoint, before the route's query is ever built. `do_orm_execute`
+    fires only for ORM executions, so the cancellation happens inside the route's own
+    `db.scalar(select(User)...)` call, which is where this test wants it.
+
+    What it still costs in fidelity, stated plainly: the statement PostgreSQL cancels is the
+    sleep, not the `SELECT` itself. The subject of the test is unchanged - a statement cancelled
+    *inside the route's database call* must become a clean 503 with the reason in the log - and
+    the cancellation surfaces out of `authenticate_user` through the same handler with the same
+    SQLSTATE. What is no longer claimed is that the route's specific query is the cancelled one,
+    which the timing-based version never reliably achieved either.
     """
     application = _build_app_preserving_log_handlers(
         make_settings(database_url=url.get_secret_value())
@@ -432,8 +468,19 @@ def _app_whose_statements_cannot_finish(url: SecretStr) -> Iterator[TestClient]:
     def doomed_session() -> Iterator[Session]:
         connection = engine.connect()
         transaction = connection.begin()
-        connection.execute(text("SET LOCAL statement_timeout = 1"))
+        connection.execute(text(f"SET LOCAL statement_timeout = {DOOMED_TIMEOUT_MS}"))
         session = Session(bind=connection, join_transaction_mode="create_savepoint")
+
+        # `do_orm_execute`, not `before_cursor_execute`: the latter also works, but it fires for
+        # every cursor execution, so the statement it gets cancelled on is the Session's own
+        # SAVEPOINT rather than the route's query. See the docstring. `exec_driver_sql` is a Core
+        # execution and does not re-fire this event, so there is no recursion to guard against.
+        @event.listens_for(session, "do_orm_execute")
+        def _outlast_the_timeout(state: object) -> None:
+            state.session.connection().exec_driver_sql(  # type: ignore[attr-defined]
+                f"SELECT pg_sleep({DOOMED_SLEEP_SECONDS})"
+            )
+
         try:
             yield session
         finally:
