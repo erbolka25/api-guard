@@ -22,8 +22,9 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 1 — Phase 5 (minimal).** Branch `phase-5` cut from `main` at `f34aacd`. Milestone 0
-is closed: PR #6 merged, Phase 4 done.
+**Milestone 1 — Phase 5 (minimal).** All code and docs done and verified locally
+(`1206 passed in 762.62s`, ruff clean, zero secret leaks). Remaining: open the PR, CI green,
+merge (1.6).
 
 ## BLOCKED
 
@@ -66,13 +67,13 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 
 ### Milestone 1 — Phase 5 (minimal: owner chose speed over breadth)
 - [x] 1.1 Branch `phase-5`
-- [ ] 1.2 Secret-leak guard: a pytest plugin scanning each test's captured output **and** its
+- [x] 1.2 Secret-leak guard: a pytest plugin scanning each test's captured output **and** its
       failure report for every live secret value, failing the run and naming the secret's
       **name** only
-- [ ] 1.3 Non-vacuity proof of the guard: a test that prints a secret makes the run fail, with
+- [x] 1.3 Non-vacuity proof of the guard: a test that prints a secret makes the run fail, with
       the real output recorded, and a stated decision about what happens to that test
-- [ ] 1.4 `docs/TESTING_METHODOLOGY.md`, linked from `README.md`
-- [ ] 1.5 ROADMAP: mutation testing deferred to post-MVP with its scope, as the owner's decision;
+- [x] 1.4 `docs/TESTING_METHODOLOGY.md`, linked from `README.md`
+- [x] 1.5 ROADMAP: mutation testing deferred to post-MVP with its scope, as the owner's decision;
       the rest of the original Phase 5 DoD reconciled honestly against the minimal scope
 - [ ] 1.6 Docs, CI green, merged
 
@@ -178,3 +179,30 @@ tail is read from the file.
 **Merged.** CI run `48564300414` on `9c17486`: `test` pass 4m07s, `audit` pass 29s, `secrets`
 pass 9s. All four P4 conditions met, so PR #6 was squash-merged as `f34aacd` and `phase-4b`
 deleted. Phase 4 is done.
+
+### 2026-12-10 — Milestone 1: Phase 5 at a narrowed scope
+
+Shipped: the secret-leak guard (`tests/secret_leak_guard.py`, 24 tests),
+`docs/TESTING_METHODOLOGY.md`, one route-inventory non-vacuity test, and
+`tests/unit/test_owasp_mapping_doc.py`.
+
+**Two findings, both from checking rather than reasoning.** (1) The guard's own first version
+hooked `pytest_runtest_logreport`, which fires too late to change what the terminal counted: it
+printed `SECRET LEAKS` above `1 passed`, and its own test went green because the non-zero exit
+came from the `sessionfinish` safety net — the belt passed while the braces did nothing. Now a
+`makereport` wrapper. (2) `OWASP_MAPPING.md` cited
+`test_the_three_failure_responses_are_byte_identical`, which has not existed since Phase 4b; the
+check for it is now a committed test.
+
+**Three DoD items left unticked with their measurements** rather than reworded: 122 ✅ rows of
+which only 53 name a test function; "one command against the lab" deferred to 6b where the lab
+exists; mutation testing deferred post-MVP with its four-module scope. One item dropped outright
+(`tests/security/` by Top 10 ID) with the reason.
+
+**One rule broken and left in place:** `d7dca83` was made with `git add -A` and bundled three
+subjects. Not rewritten — the rule about rewriting history is stricter than the rule it broke,
+and the cost is a less useful history rather than lost work. Written up in the log.
+
+`1206 passed in 762.62s` (exit 0), `ruff` clean, both DBs at `0013 (head)`, `alembic check`
+clean, `SECRET LEAK` appears 0 times. `pip-audit` not re-run by hand: no dependency, pin or lock
+changed on this branch.

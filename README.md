@@ -102,8 +102,11 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3** and **all of Phase 4** are done. Phase 5
-(the security test suite) is next. Full detail, including every
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4** and **Phase 5** are
+done. Phase 6 (the localhost-only security-testing CLI) is next. Phase 5 was shipped at a
+**deliberately narrowed scope** — the secret-leak guard, the testing methodology and two document
+checks — and the ROADMAP leaves three of its original definition-of-done items **unticked with
+their measurements**, which is what an honest checkbox looks like when the scope changes. Full detail, including every
 definition-of-done checkbox and everything each phase deliberately did *not* build, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -125,7 +128,8 @@ definition-of-done checkbox and everything each phase deliberately did *not* bui
 | 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | ✅ |
 | 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | ✅ |
 | 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
-| 5–8 | Security test suite, the CLI, review, documentation | ⚪ |
+| 5 | The secret-leak guard, `TESTING_METHODOLOGY.md`, and a mechanical check that the evidence table cites tests that exist — **narrowed scope**, with the dropped items named in the ROADMAP | ✅ |
+| 6–8 | The localhost-only CLI and its deliberately vulnerable lab target, security review and supply-chain hardening, documentation | ⚪ |
 
 ### What works today
 
@@ -278,8 +282,10 @@ credential, make you retype the address, and write an audit event with a `NULL` 
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: the security test suite (Phase 5) and the localhost-only security-testing CLI
-(Phase 6). Two things are deliberately **not** built
+Not built yet: the localhost-only security-testing CLI and its deliberately vulnerable lab
+target (Phase 6) — which is also the first thing in this project that will test any control
+**adversarially**, since Phases 0–5 tested each control with the inputs its author thought of.
+Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
 per-workspace audit-events endpoint** — returning audit rows to a *workspace* role needs its own
