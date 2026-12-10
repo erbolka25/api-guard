@@ -47,8 +47,16 @@ wrong the day after it is written.
   scoped query refuses the row before the policy is consulted. The method also finds things
   reasoning missed: Phase 3c-1's concurrency suite turned up an unhandled exception - a 500 - on
   two administrators acting on the same membership at the same moment, and separately proved one
-  of my own expectations wrong rather than the code. Mutation testing is Phase 5
-  precisely because a hand-run probe proves one control at a time.
+  of my own expectations wrong rather than the code. The method, and its limits, are written up
+  in [TESTING_METHODOLOGY.md](docs/TESTING_METHODOLOGY.md); **mutation testing is deferred to
+  post-MVP** with its scope recorded, because a hand-run probe proves one control at a time and
+  nothing re-runs it.
+- **A secret-leak guard, because the Phase 1 leak was caught by a human reading a terminal.**
+  A pytest plugin scans every test's captured output *and* its failure report for the current
+  value of `SECRET_KEY`, every database password and every database URL. It reports the secret's
+  **name** and never its value, and it suppresses the output it found the value in. Its own
+  non-vacuity proof runs a real pytest subprocess over a test that prints a throwaway secret and
+  asserts the run fails — so the proof re-runs on every commit instead of once.
 - **An honest threat model, with accepted risks instead of a clean bill of health.**
   [THREAT_MODEL.md](docs/THREAT_MODEL.md) names every accepted risk, each with its cost
   and its revisit condition, keeps the designs that turned out to be **wrong** next to what
@@ -283,6 +291,7 @@ page with a predicate added" is how that decision gets made by accident.
 - [Threat model](docs/THREAT_MODEL.md) — threats, trust boundaries, and every accepted risk with its revisit condition. It also keeps the **corrections**: designs that were wrong, why, and what replaced them.
 - [Security architecture](docs/SECURITY_ARCHITECTURE.md) — the authorization model, the permission matrices **generated from the code**, the 404-versus-403 rules, and what is explicitly *not* enforced yet.
 - [OWASP API Top 10 / ASVS 5.0 mapping](docs/OWASP_MAPPING.md) — each control, its status, and the test that would fail if the control were removed.
+- [Testing methodology](docs/TESTING_METHODOLOGY.md) — the seven-step method, non-vacuity probes, the fixture strategy, the inventories that keep working as the API grows, and **what the suite cannot prove**.
 
 ## What this project is (and is not)
 
@@ -707,6 +716,7 @@ Also true, and smaller:
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
+- [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
 - [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
 
