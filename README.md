@@ -94,8 +94,8 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3** and **all of Phase 4** are done; 4b is in
-review. Phase 5 (the security test suite) is next. Full detail, including every
+**Work in progress.** Phases 0–2e, **all of Phase 3** and **all of Phase 4** are done. Phase 5
+(the security test suite) is next. Full detail, including every
 definition-of-done checkbox and everything each phase deliberately did *not* build, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -116,7 +116,7 @@ definition-of-done checkbox and everything each phase deliberately did *not* bui
 | 3c-1 | Role changes, member removal and workspace deletion: a third policy table keyed on the target's role, the at-least-one-owner invariant held under real concurrency, and the first use of the freshness gate outside security-events | ✅ |
 | 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | ✅ |
 | 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | ✅ |
-| 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | 🟡 in review |
+| 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
 | 5–8 | Security test suite, the CLI, review, documentation | ⚪ |
 
 ### What works today
@@ -707,6 +707,7 @@ Also true, and smaller:
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
+- [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
 
 ## License

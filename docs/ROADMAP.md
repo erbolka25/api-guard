@@ -1592,11 +1592,11 @@ middleware's *reach*, and what differs between responses is the producer, not th
 - [x] Login test logs contain no password or token substrings ✅ 4b, extended to the Host refusal,
       whose rejected value is attacker-controlled
 
-### Phase 4 — complete (2026-12-09)
+### Phase 4 — complete (2026-12-10)
 
-**The evidence, pasted rather than summarised.** Both databases confirmed at `0013 (head)` as
-`apiguard_owner` first, because a suite run against a stale schema fails in ways that look like
-code faults:
+**The evidence, pasted rather than summarised, and taken from the commit that was actually
+merged.** Both databases confirmed at `0013 (head)` as `apiguard_owner` first, because a suite run
+against a stale schema fails in ways that look like code faults:
 
 ```
 .venv\Scripts\alembic.exe current               ->  0013 (head)
@@ -1605,11 +1605,20 @@ code faults:
 .venv\Scripts\ruff.exe check .                  ->  All checks passed!
 
 .venv\Scripts\python.exe -m pytest -v --durations=25
-1177 passed in 388.29s (0:06:28)
+1177 passed in 452.71s (0:07:32)
 [exited with code 0]
 ```
 
 No failures, no errors, no skips, no `xfail`. **1177** tests, against **1032** at the end of 4a.
+
+**Why this block was rewritten once, said rather than smoothed over.** Its first version recorded
+a run on `b15b710` (`388.29s`), and CI then failed that exact commit twice over: a Phase 4a test
+was passing on timing and the runner was fast enough to break it, and the secrets job flagged the
+log entry that *quotes* a gitleaks false positive. Both are fixed (`43d897f`, `d79dd0b`) and both
+are written up in DEVELOPMENT_LOG 2026-12-09; the numbers above come from the re-run on the fixed
+tree. The earlier figure was a real run of a tree that did not pass CI, which is exactly the
+distinction this phase-is-done rule exists to make: **a green local suite is not the gate. The
+gate is CI on the commit that merges.**
 
 **What Phase 4 did not do, stated so the phase is not read as more than it is.** It bounded what
 one request may cost this process (4a) and it fixed the shape of every response (4b). It did not
