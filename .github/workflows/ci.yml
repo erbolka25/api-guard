@@ -163,9 +163,19 @@ jobs:
         # requirements.lock, not pyproject.toml: the lock is the reproducible install (pip
         # freeze), the pins in pyproject.toml are the intent. CI must run what a deployment
         # would get.
+        #
+        # The second line installs THE PROJECT, and it was missing until Phase 6a - which CI
+        # itself found, by failing `test_the_version_is_the_installed_distributions`. Until
+        # then the suite ran against a source tree with no installed distribution: `app` and
+        # `api_guard` imported only because pytest puts the rootdir on `sys.path`, and nothing
+        # in CI exercised the packaging metadata at all. A broken `[project.scripts]`, a
+        # package missing from `packages.find`, or a project that simply does not build would
+        # all have gone green. `--no-deps` because the dependencies are already installed from
+        # the lock, exactly as the README's step 1 does it.
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.lock
+          python -m pip install --no-deps -e .
 
       - name: Generate a signing key for this run
         # Never a literal and never a repository secret. A SECRET_KEY in the workflow would be a

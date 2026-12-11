@@ -18,6 +18,7 @@ import socket
 import threading
 from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,7 @@ from api_guard.cli import (
     main,
     render_markdown,
 )
+from api_guard.cli import run as console_script_entry
 
 
 def run(*argv: str) -> tuple[int, str, str]:
@@ -65,6 +67,30 @@ def test_no_subcommand_is_a_usage_error() -> None:
     with pytest.raises(SystemExit) as exit_info:
         main([], stdout=io.StringIO(), stderr=io.StringIO())
     assert exit_info.value.code == EXIT_USAGE
+
+
+def test_the_console_script_entry_point_is_declared_and_resolves() -> None:
+    """`pip install -e .` must put an `api-guard` command on the path, and this asserts the
+    metadata that makes it one - not by shelling out, which would depend on PATH, but by reading
+    the installed distribution's entry points and loading the target.
+
+    This test exists because CI could not have caught a broken `[project.scripts]` before Phase
+    6a: the workflow installed `requirements.lock` and never installed the project, so the suite
+    ran against a source tree with no distribution metadata and `api_guard` imported only because
+    pytest puts the rootdir on `sys.path`. A typo in the entry point, or a package missing from
+    `packages.find`, would have gone green.
+
+    `cli:run` and not `cli:main`, deliberately: `main()` RETURNS an exit code so a test can read
+    it, and `run()` is the shim that turns it into a process exit status.
+    """
+    scripts = {
+        entry.name: entry
+        for entry in metadata.distribution("api-guard").entry_points
+        if entry.group == "console_scripts"
+    }
+    assert set(scripts) == {"api-guard"}, f"the declared console scripts changed: {sorted(scripts)}"
+    assert scripts["api-guard"].value == "api_guard.cli:run"
+    assert scripts["api-guard"].load() is console_script_entry
 
 
 def test_the_version_is_the_installed_distributions(capsys: pytest.CaptureFixture[str]) -> None:
