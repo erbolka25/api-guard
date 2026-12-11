@@ -1735,17 +1735,84 @@ was true and was not enough.
 attacks the API. That is Phase 6, and until then the standing claim applies to every control in
 the project: *the specific checks we ran did not find the specific issues they look for.*
 
-## Phase 6 — API Guard CLI ⚪
+## Phase 6 — API Guard CLI
 
-**Open decision:** Choose the HTTP client for the API Guard CLI (httpx vs httpx2). Decide then, not now. (`httpx2` is currently a dev/test-only dependency for Starlette's TestClient. Shipping it in the CLI would make it a runtime dependency, which is a separate risk decision.)
+Split into three sub-phases, and the split is the risk decision: **6a is the safety core and
+ships no checks at all.** A tool that can find something before it can be stopped from pointing
+somewhere is a tool whose first version is the dangerous one.
 
-**Deliverable:** `api_guard` CLI with bounded, read-mostly checks (BOLA replay with two supplied test accounts, BFLA replay, headers, CORS, docs exposure, token handling). Report output to `reports/` (JSON + Markdown).
+~~**Open decision:** Choose the HTTP client for the API Guard CLI (httpx vs httpx2).~~
+**CLOSED 2026-12-11 as decision D17 — and the framing was wrong.** `httpx` is not installed in
+this project at all: nothing requires it outside extras we do not install (`dnspython[doh]`,
+`starlette[full]`, `fastapi[standard]`). So the choice was never httpx-or-httpx2, it was **one
+HTTP stack or two**. httpx2 became a runtime dependency; it added three packages to the runtime
+set and **zero** to `requirements.lock`, which already carried all three. Full reasoning,
+including why the standard library was rejected (`urllib.request` follows redirects by *default*),
+in `CLAUDE.md` D17 and `docs/DEVELOPMENT_LOG.md` 2026-12-11.
+
+### Phase 6a — The safety core and the CLI skeleton ✅ Done (2026-12-11)
+
+**Deliverable, as shipped:** `api_guard/target_scope.py` (the scope control),
+`api_guard/http_client.py` (the only way the package opens a socket, and the only place the
+budget is enforced), `api_guard/cli.py` (four subcommands, `argparse` only), the `api-guard`
+console script, `lab/scope.example.toml`, and 159 tests across the three modules.
 
 **DoD:**
-- **Hard target allow-list:** refuses any host other than `localhost`/`127.0.0.1`/`::1`/the lab's Docker service names, with a test proving it
-- Hard request budget per run and a fixed delay between requests. No brute-force, no wordlists, no fuzzing at volume.
-- Every finding includes evidence (request/response excerpt) and is reproducible. No findings without evidence.
+- [x] **Hard target allow-list**, with tests proving it: every address a name resolves to must be
+      loopback, not merely one of them; `localhost` is resolved rather than trusted; userinfo,
+      non-http(s) schemes, paths, queries, CIDR ranges, wildcards and lists are each refused by
+      shape with a message naming the actual problem
+- [x] **A request budget and a rate cap enforced inside the client**, so a check cannot exceed
+      them — 300 requests per run, 5/second, 5s per request, with low hard ceilings on the flags
+      because the flags exist to make a run *smaller*
+- [x] **Redirects are never followed**, and the client refuses an absolute URL as a path
+- [x] **A scope file that authorises a target without exempting one**: `base_url`,
+      `authorized_by`, `purpose` and `expires` all required, an expired entry refused, and the
+      loopback rule still applied to every entry
+- [x] One profile, with no flag that turns the loopback rule off
+- [x] Report header carries the tool version, target, authorising scope entry, timestamps and the
+      request count against the budget, plus one paragraph saying what the report is **not** —
+      with no flag to suppress it, and a test asserting no report can claim the system is secure
+- [x] Exit codes distinguish "refused by the scope control" and "the target did not answer" from
+      "a Confirmed finding"
+- [ ] **No checks, so no findings and no evidence requirement yet.** The two DoD items about
+      findings carrying evidence belong to 6b and are left unticked rather than reworded.
+
+**The DoD was narrowed, not met as written (decision D18).** The original line said the allow-list
+refuses any host other than ``localhost``/``127.0.0.1``/``::1``/**the lab's Docker service
+names**. Docker service names are **not** in the allow-list and cannot usefully be: a compose
+service name resolves only *inside* the compose network, and this tool runs on the host, where
+the lab is reached at `127.0.0.1:<published port>`. A name in the list that resolves nowhere would
+be a line nobody could test.
+
+**What 6a deliberately did not build:** any check. `api-guard test-local` sends exactly one
+request — a reachability probe against `/api/v1/health` — and the ten planned checks appear in
+its own output under **Not tested**, by name, because a report whose "not tested" section is empty
+reads as a report in which everything was tested.
+
+### Phase 6b — The checks, and the deliberately vulnerable lab ⚪
+
+**Deliverable:** module A `openapi_inspector.py` (offline, with a committed `openapi.json`
+snapshot and a CI currency check), module B `authorization_checks.py` (BOLA and BFLA replay with
+two supplied test accounts, asserting the **side effect** as well as the status), module C
+`config_checks.py` (headers, CORS preflight, error disclosure, page caps, the body ceiling,
+transport), module D dependency checks wrapping `pip-audit`, and `lab/vulnerable_app/` with
+exactly three planted bugs, clearly labelled.
+
+**DoD:**
+- Every finding includes evidence (a real request/response excerpt) and is reproducible. No
+  findings without evidence.
+- Each planted bug is **Confirmed** against the lab and **Passed** against the reference API —
+  true positives and no false positives, proved by integration tests rather than argued
 - Report states what was checked and what was **not** checked. Never says "secure".
+- The suite runs with a single command against the lab (carried over from the Phase 5 DoD, where
+  it was deferred because the lab did not exist)
+
+### Phase 6c — Reporting and the CI self-check ⚪
+
+**Deliverable:** `report_generator.py` with one finding model, Markdown and JSON output, the JSON
+validated against a committed JSON Schema, redaction with a non-vacuity proof, two sample reports
+committed, and a CI job that runs the tool against the lab.
 
 ## Phase 7 — Security review ⚪
 

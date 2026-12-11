@@ -4,7 +4,330 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-10 (latest) — Phase 5 at a narrowed scope: the secret-leak guard, the methodology, and a document that lied
+## 2026-12-11 (latest) — Phase 6a: the CLI's safety core, and no checks at all
+
+Milestone 1 closed and Milestone 2 shipped. The session began by re-verifying a tick it had
+inherited rather than trusting it, which is what `docs/FINISH_PLAN.md` says to do, and ended with
+a localhost-only command-line tool that **looks for nothing** — which is the whole point of the
+ordering.
+
+### First, the inherited tick was re-run rather than believed
+
+The previous session recorded that PR #7 met every P4 merge condition and had not been merged
+only because it was stopped. Everything was re-measured on this session's clock, on the PR's exact
+HEAD `290c093`:
+
+```
+gh pr checks 7
+  audit (pip-audit, both locks)      pass   31s
+  secrets (gitleaks, full history)   pass    8s
+  test (py3.13 + postgres 18)        pass  3m22s
+gh run list --commit 290c093         ->  CI  completed  success
+
+.venv\Scripts\python.exe -m pytest -q --durations=10  ->  1206 passed in 429.52s (0:07:09)
+.venv\Scripts\ruff.exe check .                        ->  All checks passed!
+.venv\Scripts\alembic.exe current                     ->  0013 (head)
+.venv\Scripts\alembic.exe -x db=test current          ->  0013 (head)
+.venv\Scripts\alembic.exe check                       ->  No new upgrade operations detected.
+```
+
+Same tree, same count, a different number of seconds: `429.52s` against the `762.62s` the Phase 5
+PR recorded, which is the ~2× run-to-run spread on this machine that the 4b entry measured.
+Squash-merged as `61da9fc`.
+
+### The Phase 6a code was recovered from outside the repository, and that is in the history
+
+The previous session wrote `target_scope.py`, `http_client.py` and `cli.py` **in a scratchpad
+directory, not in the repository**, and ended before committing them. They were found, read line
+by line, and committed **as found** in `a62b015` — before a single edit — so that what was
+recovered is a diff a reviewer can read rather than something folded invisibly into a feature
+commit. They did not import or lint at that point: `api_guard/__init__.py` did not exist,
+`__version__` was imported from it, three lines were over the line length, and `http_client.py`
+imported a package that was still a test-only extra.
+
+The process lesson is not subtle and is worth writing down: **work that lives outside the
+repository has no history, no diff and no CI, and the only reason none of it was lost is that a
+temp directory happened to survive.** The standing rule — commit after each logical step, never
+leave a phase only in the working tree — now has a second clause by example: and never leave one
+outside the working tree at all.
+
+### D17 — the HTTP client decision, and why the question was wrong
+
+The ROADMAP had carried an open decision since Phase 0: *choose the HTTP client for the CLI (httpx
+vs httpx2)*, with the note that shipping httpx2 would make a dev-only dependency a runtime one.
+
+Measuring it first changed the question. **`httpx` is not installed in this project at all.**
+Nothing requires it: the three things that would pull either client transitively —
+`dnspython[doh]`, `starlette[full]`, `fastapi[standard]` — are extras we do not install, and
+httpx2 is here only because our own `dev` extra named it.
+
+```
+.venv\Scripts\python.exe -c "import importlib.metadata as md; md.distribution('httpx')"
+  -> PackageNotFoundError
+```
+
+So it was never httpx-or-httpx2. It was **one HTTP stack or two**:
+
+| | runtime packages added | advisory feeds |
+|---|---|---|
+| httpx2 | 3 (`httpx2`, `httpcore2`, `truststore`) — all already installed | 1 |
+| httpx | `httpx` + `httpcore`, **and** httpx2 stays for the tests | 2 |
+
+And `requirements.lock` does not change at all, which was checked rather than assumed:
+
+```
+.venv\Scripts\python.exe -m pip freeze --exclude-editable > freeze.txt
+diff <lock's package lines> freeze.txt   ->  (no output)
+```
+
+So the lock was **not** regenerated. Rewriting a file to produce the same bytes is a diff that
+teaches a reviewer nothing. (The BOM question the plan raised is real but did not arise: the
+current file starts `alembic=`, confirmed with `xxd`, and `pip` reads a leading UTF-8 BOM as part
+of the first requirement's name and fails. When the lock does need regenerating it goes through a
+redirect that does not prepend one.)
+
+**The standard library was considered and rejected, and that is the load-bearing half of the
+decision.** `urllib.request` would have cost zero packages. It also **follows redirects by
+default**, and switching that off means installing a custom opener and handler — hand-rolling the
+single safety behaviour this tool most needs to get right, in a library whose default is the wrong
+way round. `follow_redirects=False` as a constructor argument that a test reads back is worth
+three packages.
+
+#### The provenance check found a vacuous probe before it found an answer
+
+A dev-only package becoming a runtime one in a security tool is a new risk decision, so provenance
+was re-checked rather than inherited from the 2026-11-24 note. The first probe read the
+`provenance` field of `https://pypi.org/pypi/httpx2/2.16.2/json` and got `None` — for httpx2, and
+then for **PyJWT and argon2-cffi too**, both of which this project recorded as attested in Phase
+2b with the workflow names written down.
+
+A check that reports "no attestation" for every dependency we have is not a finding, it is a
+broken check. That field is not the attestation; `/integrity/<project>/<version>/<file>/provenance`
+is. The only reason it was caught is that PyJWT was run first **as a control** — the same habit
+`docs/TESTING_METHODOLOGY.md` insists on, applied to a one-off shell probe rather than to a test.
+
+Against the right endpoint:
+
+```
+pyjwt-2.15.1-py3-none-any.whl      GitHub  jpadilla/pyjwt         pypi-package.yml  release-pypi
+httpx2-2.16.2-py3-none-any.whl     GitHub  pydantic/httpx2        publish.yml       pypi
+httpx2-2.16.2.tar.gz               GitHub  pydantic/httpx2        publish.yml       pypi
+httpcore2-2.16.2-py3-none-any.whl  GitHub  pydantic/httpx2        publish.yml       pypi
+truststore-0.10.5-py3-none-any.whl GitHub  sethmlarson/truststore deploy.yml        deploy
+```
+
+The attested subject digest for the httpx2 wheel —
+`sha256:f05c13aade4c45dbf1c9060647a1058f0acad62398fad96e741269edb33d46f5` — is the digest PyPI
+serves for that file. What this does **not** establish is that the bytes in `.venv` are those
+bytes; `pip` checked that at install time from the same index, and making the assertion ours
+rather than pip's is exactly what Phase 7's hash pinning is for.
+
+### What the three modules actually are
+
+**`target_scope.py` — the safety control of the whole CLI.** Everything else in the package
+produces a finding; this decides whether a socket may be opened at all, and if it is wrong then
+every rule in `CLAUDE.md` about scope is decoration.
+
+It resolves. A host check that compares the **name** is a check whoever controls the DNS zone
+writes the answer to: `evil.test` can have an `A` record of `127.0.0.1` today and something else
+tomorrow, and a rebinding-style record that returns one loopback answer and one public one defeats
+any check that looks at the first address and connects to whichever the client picks. So **every**
+address `getaddrinfo` returns must be loopback. `localhost` is on the built-in list *as a name* and
+is still resolved, so a machine where somebody repointed it in `hosts` is refused rather than
+trusted — which is the argument for resolving, applied to the one name the list ships with.
+
+**D18 — the built-in list is three names, not "anything loopback".** `127.0.0.2` is loopback, it
+satisfies the profile's resolution rule, and it is **still refused** until somebody writes it a
+scope entry. Two independent gates with the narrow one first, and the narrow one is asserted as an
+**equality**, because the failure that matters is a host being *added*, which breaks nothing else.
+
+The corollary is a DoD narrowing, recorded rather than papered over: the original Phase 6 line said
+the allow-list refuses any host other than `localhost`/`127.0.0.1`/`::1`/**the lab's Docker service
+names**. Service names are not in the list and cannot usefully be — a compose service name resolves
+only inside the compose network, and this tool runs on the host, where the lab is reached at
+`127.0.0.1:<published port>`. A name in an allow-list that resolves nowhere is a line nobody can
+test.
+
+**`http_client.py` — the budget lives in the pipe, not in the checks.** A budget enforced by the
+caller is a budget enforced by whoever remembered: each check would hold its own counter, a new
+check would hold none, and a loop with an `except` in the wrong place would keep the counter and
+spend the requests anyway. 300 requests a run, 5 a second, 5 seconds each. When the budget runs
+out the run **stops** and the remaining checks are reported as *Not tested*, never silently
+skipped, because a check that did not run must not look like a check that passed. The constructor
+takes a resolved `ScopeEntry` rather than a URL string, so "I forgot to call the scope check" is
+not a mistake that is available.
+
+**`cli.py` — four subcommands, `argparse` only.** A click/typer dependency buys coloured help and
+shell completion and costs a runtime dependency tree in a tool whose entire argument for being
+safe to own is that its surface is small and reviewable. Five exit codes, and 3 (refused by the
+scope control) and 4 (the target did not answer) are deliberately distinct from 1 (a Confirmed
+finding): *I will not touch that host*, *nothing was listening* and *I found something* are three
+different facts, and a CI job that treats them alike will eventually read a refusal as a pass.
+
+### Three defects, all found by checking rather than by reasoning
+
+**1. `render_markdown` printed the word "None" where the honesty paragraph belongs.** It read
+`results.get("limitation", LIMITATION)`. A `dict` default only fires when the key is **absent**; a
+results document carrying `"limitation": null` — which `json.dumps` writes for a Python `None` —
+took the dict's own `None`, and the report rendered `None` in place of the one sentence that says
+the tool found nothing rather than that there is nothing to find. Valid Markdown, plausible
+header, silent. Proved before it was fixed:
+
+```
+test_the_limitation_paragraph_is_printed_even_if_the_results_omit_it
+E   assert "This is NOT a security assessment. ..." in '# api-guard report\n\n- **Tool:** ...'
+1 failed, 39 passed in 5.21s
+(after the one-line fix)  40 passed in 4.83s
+```
+
+**2. A CIDR range was refused for the wrong reason.** `urlsplit` puts everything from the slash
+onwards in `path`, so a host can never contain `/` — and the loop checking the host for one was
+dead code that nobody could notice, because the URL was refused anyway. The visible cost was the
+message: `http://10.0.0.0/8` was refused for *having a path*, which is true and says nothing about
+the mistake the person made, and a refusal that misnames the problem is one that gets argued with.
+There is now a `_looks_like_a_prefix_length` check where the slash really is, and the dead branch
+is gone with a comment saying it was there and why it could never fire.
+
+**3. A test of the committed example scope file was vacuous, and it took a red run to see it.**
+`test_the_example_scope_file_authorises_no_external_host` handed every entry a resolver that
+answers `203.0.113.7` and expected a refusal. But an IP literal never reaches the resolver — there
+is nothing to resolve, and calling it would put the common path at the mercy of DNS for no reason —
+so for the file's `127.0.0.2:8002` entry the stub was ignored and the assertion proved nothing. It
+now splits the two shapes and ends with `assert literals and names`, so an example file that stops
+showing both makes the test say so instead of quietly half-working.
+
+The same file also carried a wrong claim in a comment — that a second loopback address needs no
+entry — which is how D18 got written down. Corrected in place rather than deleted.
+
+### The tests, and the probe that made them worth having
+
+159 tests across the three modules. **No test in `test_target_scope.py` performs a real DNS lookup
+or opens a socket**, and that is not only about speed: a suite that resolved `example.com` to prove
+`example.com` is refused would be sending traffic to establish that it must not. The resolver is
+injected, and three tests assert `resolver.calls == []` rather than only that the refusal happened,
+because "refused" and "refused without touching the network" are different claims and only the
+second is this project's rule.
+
+`test_http_client.py` passed 32/32 on its first run, so it was not believed yet. The probe —
+`follow_redirects=True`, the budget check replaced with `if False:`, and the rate-cap call deleted:
+
+```
+6 failed, 26 passed in 0.40s
+FAILED test_the_budget_stops_the_run_at_the_limit
+FAILED test_a_refused_request_does_not_consume_more_of_the_budget
+FAILED test_consecutive_requests_are_spaced_by_the_rate_cap
+FAILED test_the_rate_cap_interval_follows_the_configured_rate
+FAILED test_a_redirect_is_returned_and_never_followed
+FAILED test_follow_redirects_is_off_on_the_underlying_client
+(restored)  32 passed in 0.14s
+```
+
+Two tests per removed control, which is the useful shape — the mechanism and the behaviour are
+asserted separately. That mattered most for the redirect: the behavioural test would have been
+worthless if `httpx2.MockTransport` did not re-enter on a 3xx, and the probe shows that it does.
+
+The rate cap is proved with `tests.clock.FakeClock` and a sleep recorder that **advances** the
+clock, in 0.16 seconds rather than by taking a second. A recorder that only recorded would leave
+the clock frozen, every request would compute the same shortfall, and the test would pass while the
+limiter looped.
+
+### The whole tool, run against the real reference API
+
+Not only against fixtures. uvicorn on 127.0.0.1:8000, then:
+
+```
+api-guard scope show --target http://127.0.0.1:8000
+  http://127.0.0.1:8000 is IN SCOPE: http://127.0.0.1:8000
+    [built-in; authorised by built-in (loopback); never expires]            exit 0
+
+api-guard scope show --target http://example.com
+  http://example.com is REFUSED: http://example.com is not an authorised target. The built-in
+  targets are ['127.0.0.1', '::1', 'localhost'] on any port; anything else needs an entry in a
+  scope file naming base_url, authorized_by, purpose and expires.           exit 3
+
+api-guard test-local --out reports\results.json                             exit 0
+  requests_made: 1 · reachability: {"path": "/api/v1/health", "status_code": 200}
+  not_tested: 10 checks, each with a reason
+
+api-guard test-local   (with nothing listening on the port)
+  the target did not answer: GET /api/v1/health could not be completed: ConnectError:
+  [WinError 10061] ...
+  Nothing was checked. Start the reference API on 127.0.0.1 and run this again.
+                                                                            exit 4
+
+api-guard inspect-openapi <openapi.json>                                    exit 0
+  title: API Guard · paths: 15 · operations: 21
+```
+
+The refusal of `example.com` sends no packet and performs no lookup: a target with no scope entry
+is rejected at the allow-list, which runs before resolution. That ordering is itself a tested
+property, not a hope.
+
+### One rule broken by a script, and corrected visibly rather than amended
+
+Commit `76f11a5` claims in its message that it added a README setup step for the CLI. It did not.
+The edit was one of several in a scripted patch; its anchor failed to match because of how
+backslashes in the Windows paths survived the shell, and the script aborted **after** writing the
+other edits to disk, so the commit was made on a half-applied result.
+
+Fixed by a following commit that adds the step and says so — `a5a6b46` — and **not** by
+`git commit --amend`, although the commit was local and unpushed and the history rule would have
+allowed it. Decision D12 says a correction to the record is visible and never a silent rewrite,
+because a document quietly edited to match today's belief cannot answer *what did we actually
+know, and when?* A commit message is that kind of record. An amend leaves a history in which the
+claim was always true; this leaves one in which it was wrong for exactly one commit and says so.
+
+The underlying mistake will recur, so: a multi-edit patch script must assert **every** anchor
+before writing **any** of them. The remaining scripts in this session do.
+
+### Verification
+
+```
+.venv\Scripts\ruff.exe check .                        ->  All checks passed!
+.venv\Scripts\alembic.exe current                     ->  0013 (head)
+.venv\Scripts\alembic.exe -x db=test current          ->  0013 (head)
+.venv\Scripts\alembic.exe check                       ->  No new upgrade operations detected.
+
+.venv\Scripts\python.exe -m pytest tests/unit/test_target_scope.py \
+    tests/unit/test_http_client.py tests/unit/test_cli.py -q
+  ->  159 passed in 5.35s
+
+.venv\Scripts\python.exe -m pytest -q --durations=10
+  ->  1365 passed in 395.51s (0:06:35)        [exit 0]
+```
+
+**1365** against **1206** at the end of Phase 5: +159, every one of them a test of the CLI
+itself rather than of the API. No failures, no errors, no skips, no `xfail`.
+
+`pip-audit` was re-run by hand, because a dependency **did** move between sections of
+`pyproject.toml` this phase even though no package set changed — and the rule is to run it at the
+moment the answer could change rather than to wait for CI to say so afterwards:
+
+```
+.venv-audit\Scripts\pip-audit.exe -r requirements.lock        ->  No known vulnerabilities found
+.venv-audit\Scripts\pip-audit.exe -r requirements-audit.lock  ->  No known vulnerabilities found
+```
+
+The full-suite figure and the CI run on the merge commit are in the PR and in `FINISH_PLAN.md`.
+
+### What Phase 6a did not do, so it is not read as more than it is
+
+**It built no check and therefore found nothing.** `api-guard test-local` sends one request. The
+first thing in this project that attacks the API from outside is Phase 6b, and the deliberately
+vulnerable lab app is what will prove the CLI can find anything at all — until it exists, a clean
+run from this tool means only that it looked for nothing. The scope control also has one window it
+does not close, now written up as accepted risk **R15**: it resolves a name, and the HTTP client
+resolves it again when it connects.
+
+### Next
+
+Milestone 3 — Phase 6b: the four check modules, `lab/vulnerable_app/` with exactly three planted
+bugs, and the integration tests that confirm each bug against the lab and *pass* against the
+reference API. True positives and no false positives, proved rather than argued.
+
+---
+
+## 2026-12-10 — Phase 5 at a narrowed scope: the secret-leak guard, the methodology, and a document that lied
 
 The owner put the project into "FINISH MODE" — complete Phase 4b's closeout through Phase 8 in
 one continuous, resumable run — and narrowed Phase 5 explicitly: **minimal, speed over breadth.**
