@@ -13,6 +13,7 @@ check that `example.com` is refused would be sending traffic to establish that i
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 from datetime import date
 from pathlib import Path
@@ -613,6 +614,68 @@ def test_a_profile_without_the_loopback_rule_is_not_reachable_from_the_cli() -> 
         resolver=never_called_resolver(),
     )
     assert entry.base_url == "http://example.com"
+
+
+# ------------------------------------------------------- the committed example scope file
+
+
+def test_the_committed_example_scope_file_parses_and_every_entry_is_complete() -> None:
+    """`lab/scope.example.toml` is the template a person copies to `lab/scope.toml`.
+
+    A template that does not parse is worse than no template: the person who copies it gets a
+    refusal about TOML, decides the scope control is broken, and the next thing they try is
+    whatever looks like a way around it. Nothing resolves it - the file names a host that only
+    exists in somebody's hosts file - so this asserts the record, not the target.
+    """
+    entries = load_scope_file(Path("lab/scope.example.toml"))
+    assert entries, "the example file authorises nothing, so it shows nothing"
+    for entry in entries:
+        assert entry.expires is not None
+        assert len(entry.authorized_by) >= MIN_FIELD_LENGTH
+        assert len(entry.purpose) >= MIN_FIELD_LENGTH
+        assert entry.base_url == normalise_base_url(entry.base_url)
+
+
+def test_the_example_scope_file_authorises_no_external_host() -> None:
+    """The one thing a committed example must never do is model the mistake.
+
+    Each entry is either an IP literal, which must be loopback on its face, or a name, which
+    must be refused the moment it answers with anything that is not. The resolver is injected
+    either way, so this test asserts the FILE and performs no lookup of its own.
+
+    The split is not cosmetic: an IP literal never reaches the resolver at all, so a single
+    loop that handed every entry a hostile resolver would have "passed" for the literal while
+    testing nothing about it. The first version of this test did exactly that and went red.
+    """
+    entries = load_scope_file(Path("lab/scope.example.toml"))
+    literals = names = 0
+    for entry in entries:
+        host = host_of(entry.base_url)
+        allowed = resolve_target(
+            entry.base_url,
+            scope_entries=[entry],
+            today=TODAY,
+            resolver=resolver_returning("127.0.0.1"),
+        )
+        assert allowed.base_url == entry.base_url
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            names += 1
+            with pytest.raises(ScopeRefusal, match="not loopback"):
+                resolve_target(
+                    entry.base_url,
+                    scope_entries=[entry],
+                    today=TODAY,
+                    resolver=resolver_returning("203.0.113.7"),
+                )
+        else:
+            literals += 1
+            assert address.is_loopback, f"{host} is in the example file and is not loopback"
+    assert literals and names, (
+        "the example file no longer shows both shapes (an address and a name), so one half of "
+        "this test is now vacuous"
+    )
 
 
 # ------------------------------------------------------------------------- normalisation

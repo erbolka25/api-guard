@@ -25,6 +25,12 @@ env/
 .coverage
 htmlcov/
 
+# --- The CLI's target scope: a local authorisation record, never a committed one ---
+# An entry says "this person authorised this machine until this date". Committing one would
+# authorise it for everybody who clones the repository, which is the opposite of what the
+# authorised_by field is for. lab/scope.example.toml is the committed template.
+lab/scope.toml
+
 # --- Generated security reports (may contain target details; keep out of git) ---
 reports/*.json
 reports/*.md
