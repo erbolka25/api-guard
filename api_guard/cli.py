@@ -1,0 +1,445 @@
+"""The `api-guard` command line. `argparse` only, and that is a decision rather than inertia.
+
+WHY NO CLI FRAMEWHORK
+---------------------
+A click/typer dependency would buy coloured help and shell completion, and would cost a runtime
+dependency (plus its own) in a security tool whose entire argument for being safe to own is that
+its surface is small and reviewable. `argparse` is in the standard library, it has done
+subcommands since 2.7, and the thing this tool needs from its CLI is that `--target` cannot be
+set to something the scope control never saw. None of that is easier with a framework.
+
+EXIT CODES, BECAUSE A TOOL IN A SCRIPT IS READ BY ITS EXIT CODE
+---------------------------------------------------------------
+    0  the run completed and no Confirmed finding was produced
+    1  the run completed and at least one Confirmed finding was produced
+    2  usage error (argparse's own code; kept rather than remapped)
+    3  refused by the scope control - the target is out of scope, or a scope file is unusable
+    4  the target did not answer
+
+3 and 4 are deliberately distinct, and distinct from 1. "I will not touch that host", "nothing
+was listening" and "I found something" are three different facts, and a CI job that treats them
+alike will eventually treat a refusal as a pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TextIO
+
+from api_guard import __version__
+from api_guard.http_client import (
+    DEFAULT_MAX_REQUESTS,
+    DEFAULT_MAX_REQUESTS_PER_SECOND,
+    BoundedClient,
+    Budget,
+    BudgetExhausted,
+    ServiceUnavailable,
+)
+from api_guard.target_scope import (
+    BUILT_IN_HOSTS,
+    DEFAULT_SCOPE_FILE,
+    LOCAL_LAB,
+    PROFILES,
+    ScopeRefusal,
+    load_scope_file,
+    resolve_target,
+)
+
+EXIT_OK = 0
+EXIT_FINDINGS = 1
+EXIT_USAGE = 2
+EXIT_OUT_OF_SCOPE = 3
+EXIT_SERVICE_UNAVAILABLE = 4
+
+#: The default target: the reference API as the README's own instructions start it.
+DEFAULT_TARGET = "http://127.0.0.1:8000"
+
+#: Printed in the header of every report, every time, with no flag to suppress it. The sentence
+#: this tool exists to not overstate.
+LIMITATION = (
+    "This is NOT a security assessment. These checks look for a fixed, small list of specific "
+    "issues against a single localhost target, with a fixed request budget and no fuzzing, no "
+    "brute force and no load. The only claim supported by a clean result is that *the specific "
+    "checks listed below did not find the specific issues they look for.* Checks marked "
+    "'Not tested' were not run at all, and nothing here says anything about the issues no check "
+    "looks for."
+)
+
+#: The checks that land in Phase 6b. Listed by name here from 6a onwards, because a report whose
+#: 'Not tested' section is empty reads as a report in which everything was tested.
+PLANNED_CHECKS: tuple[tuple[str, str], ...] = (
+    ("openapi-inventory", "the offline OpenAPI inventory and drift check (Phase 6b, module A)"),
+    ("cross-tenant-authorization", "BOLA and BFLA scenarios against the lab (Phase 6b, module B)"),
+    ("mass-assignment", "mass-assignment scenarios (Phase 6b, module B)"),
+    ("security-headers", "security headers over a sample of response types (Phase 6b, module C)"),
+    ("cors-preflight", "a preflight from an unapproved origin (Phase 6b, module C)"),
+    ("error-disclosure", "error bodies checked for traces, SQL and file paths (Phase 6b, module C)"),
+    ("page-caps", "the documented page-size cap enforced (Phase 6b, module C)"),
+    ("body-ceiling", "one oversized body, one request (Phase 6b, module C)"),
+    ("transport", "plain HTTP noted for manual review (Phase 6b, module C)"),
+    ("dependencies", "pip-audit against the committed locks (Phase 6b, module D)"),
+)
+
+
+# ------------------------------------------------------------------------------------- plumbing
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="api-guard",
+        description=(
+            "Bounded, localhost-only security checks against the API Guard reference API. "
+            "Targets 127.0.0.1 / localhost / ::1 only; never an external host."
+        ),
+        epilog=(
+            "Exit codes: 0 no Confirmed finding, 1 a Confirmed finding, 2 usage, "
+            "3 refused by the scope control, 4 target did not answer."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"api-guard {__version__}")
+    subcommands = parser.add_subparsers(dest="command", required=True)
+
+    inspect = subcommands.add_parser(
+        "inspect-openapi",
+        help="inspect an openapi.json FILE (offline; no network, no URL fetching)",
+        description=(
+            "Reads an OpenAPI document from disk. A path only, deliberately: fetching a schema "
+            "over the network would be a request, and a request needs a resolved target and a "
+            "budget. Use `test-local` for anything that talks to a server."
+        ),
+    )
+    inspect.add_argument("path", type=Path, help="path to an openapi.json file")
+
+    test_local = subcommands.add_parser(
+        "test-local",
+        help="run the live checks against a localhost target",
+    )
+    test_local.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        default=LOCAL_LAB.name,
+        help="the rule set to run under (default: %(default)s, which requires loopback)",
+    )
+    test_local.add_argument(
+        "--target", default=DEFAULT_TARGET, help="base URL of the target (default: %(default)s)"
+    )
+    test_local.add_argument(
+        "--max-requests",
+        type=int,
+        default=DEFAULT_MAX_REQUESTS,
+        help="hard request budget for the whole run (default: %(default)s)",
+    )
+    test_local.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_MAX_REQUESTS_PER_SECOND,
+        help="maximum requests per second (default: %(default)s)",
+    )
+    test_local.add_argument(
+        "--scope-file",
+        type=Path,
+        default=DEFAULT_SCOPE_FILE,
+        help="TOML file authorising targets other than the built-in ones (default: %(default)s)",
+    )
+    test_local.add_argument(
+        "--out", type=Path, default=None, help="write the results JSON here instead of stdout"
+    )
+
+    report = subcommands.add_parser(
+        "report", help="render a results file as markdown or json"
+    )
+    report.add_argument("--input", type=Path, required=True, help="a results JSON file")
+    report.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    report.add_argument("--out", type=Path, default=None, help="write here instead of stdout")
+
+    scope = subcommands.add_parser("scope", help="inspect the target scope")
+    scope_actions = scope.add_subparsers(dest="scope_command", required=True)
+    show = scope_actions.add_parser("show", help="print the profile, the targets and the budget")
+    show.add_argument("--scope-file", type=Path, default=DEFAULT_SCOPE_FILE)
+    show.add_argument(
+        "--target",
+        default=None,
+        help="also resolve this target and print the verdict (it is not contacted)",
+    )
+    return parser
+
+
+def _write(text: str, destination: Path | None, stdout: TextIO) -> None:
+    if destination is None:
+        stdout.write(text if text.endswith("\n") else text + "\n")
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    stdout.write(f"written to {destination}\n")
+
+
+# ------------------------------------------------------------------------------------- commands
+
+
+def _command_scope_show(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    profile = LOCAL_LAB
+    stdout.write(f"profile: {profile.name}\n")
+    stdout.write(
+        f"  every resolved address must be loopback: {profile.require_loopback}\n"
+        f"  redirects are followed: False (a 3xx is reported, never fetched)\n"
+    )
+    stdout.write(f"built-in hosts (any port): {', '.join(sorted(BUILT_IN_HOSTS))}\n")
+    stdout.write(f"default budget: {Budget().describe()}\n")
+
+    scope_file: Path = args.scope_file
+    stdout.write(f"scope file: {scope_file}")
+    try:
+        entries = load_scope_file(scope_file)
+    except ScopeRefusal as refusal:
+        stdout.write("\n")
+        stderr.write(f"refused: {refusal}\n")
+        return EXIT_OUT_OF_SCOPE
+    if not scope_file.exists():
+        stdout.write(" (absent, which is the normal state: the built-in hosts need none)\n")
+    else:
+        stdout.write(f" ({len(entries)} entr{'y' if len(entries) == 1 else 'ies'})\n")
+        for entry in entries:
+            stdout.write(f"  - {entry.describe()}\n")
+            stdout.write(f"    purpose: {entry.purpose}\n")
+
+    if args.target is None:
+        return EXIT_OK
+    try:
+        entry = resolve_target(args.target, profile=profile, scope_entries=entries)
+    except ScopeRefusal as refusal:
+        stderr.write(f"\n{args.target} is REFUSED: {refusal}\n")
+        return EXIT_OUT_OF_SCOPE
+    stdout.write(f"\n{args.target} is IN SCOPE: {entry.describe()}\n")
+    return EXIT_OK
+
+
+def _command_inspect_openapi(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    path: Path = args.path
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        stderr.write(f"cannot read {path}: {exc}\n")
+        return EXIT_USAGE
+    except json.JSONDecodeError as exc:
+        stderr.write(f"{path} is not valid JSON: {exc}\n")
+        return EXIT_USAGE
+
+    paths = document.get("paths")
+    if not isinstance(paths, dict):
+        stderr.write(f"{path} has no 'paths' object, so it is not an OpenAPI document\n")
+        return EXIT_USAGE
+
+    methods = {"get", "put", "post", "delete", "patch", "options", "head", "trace"}
+    operations = [
+        (method.upper(), route)
+        for route, item in paths.items()
+        if isinstance(item, dict)
+        for method in item
+        if method.lower() in methods
+    ]
+    info = document.get("info", {})
+    stdout.write(f"{path}\n")
+    stdout.write(f"  title:      {info.get('title', '(none)')}\n")
+    stdout.write(f"  version:    {info.get('version', '(none)')}\n")
+    stdout.write(f"  paths:      {len(paths)}\n")
+    stdout.write(f"  operations: {len(operations)}\n")
+    for method, route in sorted(operations, key=lambda pair: (pair[1], pair[0])):
+        stdout.write(f"    {method:<7} {route}\n")
+    stdout.write(
+        "\nThis is the 6a inventory: it counts and lists. The checks that turn this into "
+        "findings - operations with no security declared, missing descriptions, deprecated "
+        "operations, and drift against the committed snapshot - land in Phase 6b.\n"
+    )
+    return EXIT_OK
+
+
+def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    profile = PROFILES[args.profile]
+    try:
+        budget = Budget(
+            max_requests=args.max_requests, max_requests_per_second=args.rate
+        )
+    except ValueError as exc:
+        stderr.write(f"usage error: {exc}\n")
+        return EXIT_USAGE
+
+    try:
+        entries = load_scope_file(args.scope_file)
+        entry = resolve_target(args.target, profile=profile, scope_entries=entries)
+    except ScopeRefusal as refusal:
+        stderr.write(f"refused: {refusal}\n")
+        return EXIT_OUT_OF_SCOPE
+
+    started = datetime.now(UTC)
+    not_tested = [{"check": name, "reason": reason} for name, reason in PLANNED_CHECKS]
+    reachability: dict[str, object]
+
+    with BoundedClient(entry, budget) as client:
+        try:
+            response = client.request("GET", "/api/v1/health")
+        except ServiceUnavailable as exc:
+            # A clean result and a non-zero exit, with no traceback: "nothing is listening" is a
+            # fact about the operator's machine, and a stack trace would make it look like a bug
+            # in this tool.
+            stderr.write(f"the target did not answer: {exc}\n")
+            stderr.write(
+                "Nothing was checked. Start the reference API on 127.0.0.1 and run this again; "
+                "see lab/README.md.\n"
+            )
+            return EXIT_SERVICE_UNAVAILABLE
+        except BudgetExhausted as exc:  # pragma: no cover - needs max_requests=0, which Budget refuses
+            stderr.write(f"{exc}\n")
+            return EXIT_USAGE
+        reachability = {
+            "path": "/api/v1/health",
+            "status_code": response.status_code,
+            "reachable": True,
+        }
+        requests_made = client.requests_made
+        slept = client.slept_seconds
+
+    results = {
+        "tool": {"name": "api-guard", "version": __version__},
+        "profile": profile.name,
+        "target": entry.base_url,
+        "scope_entry": {
+            "base_url": entry.base_url,
+            "authorized_by": entry.authorized_by,
+            "purpose": entry.purpose,
+            "expires": None if entry.expires is None else entry.expires.isoformat(),
+            "source": entry.source,
+        },
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now(UTC).isoformat(),
+        "budget": {
+            "max_requests": budget.max_requests,
+            "max_requests_per_second": budget.max_requests_per_second,
+            "timeout_seconds": budget.timeout_seconds,
+        },
+        "requests_made": requests_made,
+        "seconds_spent_waiting_for_the_rate_cap": round(slept, 3),
+        "reachability": reachability,
+        "limitation": LIMITATION,
+        "findings": [],
+        "not_tested": not_tested,
+    }
+    _write(json.dumps(results, indent=2, sort_keys=True), args.out, stdout)
+    return EXIT_OK
+
+
+def render_markdown(results: dict[str, object]) -> str:
+    """A minimal renderer. The finding schema, the JSON Schema and redaction land in Phase 6c.
+
+    The *header* is already complete, because the header is the honesty: tool version, target,
+    the scope entry that authorised it, the timestamp, the request count against the budget, and
+    the limitation paragraph. A report that omitted any of those would be a report whose reader
+    could not tell how much was looked at.
+    """
+    tool = results.get("tool", {})
+    scope_entry = results.get("scope_entry", {})
+    budget = results.get("budget", {})
+    lines = [
+        "# api-guard report",
+        "",
+        f"- **Tool:** {tool.get('name', 'api-guard')} {tool.get('version', '?')}",
+        f"- **Profile:** {results.get('profile', '?')}",
+        f"- **Target:** `{results.get('target', '?')}`",
+        f"- **Authorised by:** {scope_entry.get('authorized_by', '?')} "
+        f"({scope_entry.get('source', '?')}; expires {scope_entry.get('expires') or 'never'})",
+        f"- **Purpose of this target:** {scope_entry.get('purpose', '?')}",
+        f"- **Started:** {results.get('started_at', '?')}",
+        f"- **Finished:** {results.get('finished_at', '?')}",
+        f"- **Requests made:** {results.get('requests_made', '?')} of "
+        f"{budget.get('max_requests', '?')} "
+        f"(cap {budget.get('max_requests_per_second', '?')}/s, "
+        f"{budget.get('timeout_seconds', '?')}s per request)",
+        "",
+        "## What this report is not",
+        "",
+        str(results.get("limitation", LIMITATION)),
+        "",
+    ]
+
+    findings = results.get("findings") or []
+    lines += ["## Findings", ""]
+    if not findings:
+        lines += [
+            "None of the checks that ran produced a finding. That is not a clean bill of "
+            "health: see the **Not tested** list below for what did not run.",
+            "",
+        ]
+    else:
+        for finding in findings:
+            lines += [f"### {finding}", ""]
+
+    not_tested = results.get("not_tested") or []
+    lines += ["## Not tested", ""]
+    if not not_tested:
+        lines += ["Every check in this tool's list ran.", ""]
+    else:
+        lines += ["| Check | Why it did not run |", "|---|---|"]
+        for item in not_tested:
+            lines.append(f"| `{item.get('check', '?')}` | {item.get('reason', '?')} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _command_report(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    try:
+        results = json.loads(args.input.read_text(encoding="utf-8"))
+    except OSError as exc:
+        stderr.write(f"cannot read {args.input}: {exc}\n")
+        return EXIT_USAGE
+    except json.JSONDecodeError as exc:
+        stderr.write(f"{args.input} is not valid JSON: {exc}\n")
+        return EXIT_USAGE
+    if not isinstance(results, dict):
+        stderr.write(f"{args.input} does not hold a results object\n")
+        return EXIT_USAGE
+
+    if args.format == "json":
+        _write(json.dumps(results, indent=2, sort_keys=True), args.out, stdout)
+    else:
+        _write(render_markdown(results), args.out, stdout)
+    return EXIT_FINDINGS if results.get("findings") else EXIT_OK
+
+
+# ----------------------------------------------------------------------------------------- main
+
+_COMMANDS = {
+    "inspect-openapi": _command_inspect_openapi,
+    "test-local": _command_test_local,
+    "report": _command_report,
+}
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """The entry point. Returns an exit code rather than calling `sys.exit`, so it is testable.
+
+    Streams are injectable for the same reason: a test should read what the command printed, not
+    capture the process's stdout and hope nothing else wrote to it.
+    """
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+    args = _build_parser().parse_args(argv)
+
+    if args.command == "scope":
+        return _command_scope_show(args, out, err)
+    return _COMMANDS[args.command](args, out, err)
+
+
+def run() -> None:  # pragma: no cover - the console-script shim
+    sys.exit(main())
+
+
+if __name__ == "__main__":  # pragma: no cover
+    run()
