@@ -82,7 +82,7 @@ DEFAULT_SCOPE_FILE = Path("lab") / "scope.toml"
 
 
 class ScopeRefusal(Exception):
-    """A target is out of scope, or a scope file cannot be trusted. Always a refusal, never a warning.
+    """A target is out of scope, or a scope file cannot be trusted. Always a refusal.
 
     Carries a human-readable reason and no remediation advice: "how to get this host approved"
     is not a question this tool should be answering, because the answer is "you do not".

@@ -1,7 +1,7 @@
 """The `api-guard` command line. `argparse` only, and that is a decision rather than inertia.
 
-WHY NO CLI FRAMEWHORK
----------------------
+WHY NO CLI FRAMEWORK
+--------------------
 A click/typer dependency would buy coloured help and shell completion, and would cost a runtime
 dependency (plus its own) in a security tool whose entire argument for being safe to own is that
 its surface is small and reviewable. `argparse` is in the standard library, it has done
@@ -78,7 +78,7 @@ PLANNED_CHECKS: tuple[tuple[str, str], ...] = (
     ("mass-assignment", "mass-assignment scenarios (Phase 6b, module B)"),
     ("security-headers", "security headers over a sample of response types (Phase 6b, module C)"),
     ("cors-preflight", "a preflight from an unapproved origin (Phase 6b, module C)"),
-    ("error-disclosure", "error bodies checked for traces, SQL and file paths (Phase 6b, module C)"),
+    ("error-disclosure", "error bodies read for traces, SQL and paths (Phase 6b, module C)"),
     ("page-caps", "the documented page-size cap enforced (Phase 6b, module C)"),
     ("body-ceiling", "one oversized body, one request (Phase 6b, module C)"),
     ("transport", "plain HTTP noted for manual review (Phase 6b, module C)"),
@@ -292,7 +292,8 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
                 "see lab/README.md.\n"
             )
             return EXIT_SERVICE_UNAVAILABLE
-        except BudgetExhausted as exc:  # pragma: no cover - needs max_requests=0, which Budget refuses
+        # pragma below: unreachable, because Budget refuses max_requests=0 at construction.
+        except BudgetExhausted as exc:  # pragma: no cover
             stderr.write(f"{exc}\n")
             return EXIT_USAGE
         reachability = {
