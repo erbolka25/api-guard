@@ -28,14 +28,22 @@ def test_the_committed_snapshot_is_byte_for_byte_what_the_application_renders() 
     or a required flag is a change to what this document tells a client generator, a gateway and
     a reviewer. Comparing only the route list would let every one of those drift silently.
 
+    **`read_bytes()`, not `read_text()`, and the distinction is not pedantic.** `read_text` opens
+    in universal-newlines mode and silently turns `\\r\\n` into `\\n`, so a test written that way
+    is comparing characters and calling it bytes - it would pass on a Windows working tree whose
+    checkout had been converted to CRLF while the repository stored LF, and the file the CLI
+    actually reads would differ from the one this test blessed. `.gitattributes` pins this file to
+    `eol=lf` so one commit means one file on every machine, and this assertion is what would
+    notice if that pin were removed.
+
     If this fails, the fix is to run the renderer, not to edit the file:
 
         .venv\\Scripts\\python.exe -m app.scripts.render_openapi --write
     """
     assert SNAPSHOT.exists(), f"{SNAPSHOT.as_posix()} is missing; run the renderer with --write"
-    committed = SNAPSHOT.read_text(encoding="utf-8")
-    assert committed == render(), (
-        f"{SNAPSHOT.as_posix()} is stale. Regenerate it with:\n"
+    assert SNAPSHOT.read_bytes() == render().encode("utf-8"), (
+        f"{SNAPSHOT.as_posix()} is stale, or its line endings were converted on checkout. "
+        "Regenerate it with:\n"
         "    .venv\\Scripts\\python.exe -m app.scripts.render_openapi --write"
     )
 
@@ -162,6 +170,37 @@ def test_the_renderer_is_idempotent_and_reports_it(
     assert "already current; nothing written" in second
 
     assert destination.read_text(encoding="utf-8") == render_openapi.render()
+
+
+def test_the_renderer_repairs_a_file_whose_line_endings_were_converted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CRLF copy of the right content must be *rewritten*, not reported as current.
+
+    This is a real defect that happened, not a hypothetical. The renderer first compared
+    `read_text()` against the rendered string; `read_text` normalises `\\r\\n` to `\\n`, so a CRLF
+    file read back as identical, `--write` answered "already current; nothing written", and the
+    only state left was a red currency test with no tool that could fix it short of deleting the
+    file by hand.
+
+    The control and the repair tool have to agree about what "current" means, or the repair tool
+    is a trap. Both now compare bytes.
+    """
+    from app.scripts import render_openapi
+
+    destination = tmp_path / "docs" / "openapi.json"
+    monkeypatch.setattr(render_openapi, "SNAPSHOT", destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    expected = render_openapi.render().encode("utf-8")
+    destination.write_bytes(expected.replace(b"\n", b"\r\n"))
+
+    assert render_openapi.main(["--write"]) == 0
+    assert "updated" in capsys.readouterr().out
+    assert destination.read_bytes() == expected
+    assert b"\r\n" not in destination.read_bytes()
 
 
 def test_without_write_the_renderer_prints_and_touches_nothing(

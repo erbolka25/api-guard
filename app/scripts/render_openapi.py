@@ -95,19 +95,23 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(rendered)
         return 0
 
-    previous = SNAPSHOT.read_text(encoding="utf-8") if SNAPSHOT.exists() else None
-    if previous == rendered:
+    # BYTES, not text. `read_text` opens in universal-newlines mode and turns `\r\n` into `\n`,
+    # so comparing text makes this script blind to exactly the difference the currency test
+    # rejects: a CRLF copy of the right content read back as identical, reported "already
+    # current", and left on disk with a red test and no way to fix it but to delete the file.
+    # That happened once, which is why the comparison is spelled out rather than tidy.
+    expected = rendered.encode("utf-8")
+    previous = SNAPSHOT.read_bytes() if SNAPSHOT.exists() else None
+    if previous == expected:
         sys.stdout.write(f"{SNAPSHOT.as_posix()} is already current; nothing written\n")
         return 0
     SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
-    SNAPSHOT.write_text(rendered, encoding="utf-8", newline="\n")
+    SNAPSHOT.write_bytes(expected)
     verb = "created" if previous is None else "updated"
     # Bytes, not `len(rendered)`. With ensure_ascii=False a non-ASCII character in a docstring
     # is several bytes, so the character count and the file size differ - and this line's whole
     # job is to say what landed on disk. The first version printed 100185 for a 100189-byte file.
-    sys.stdout.write(
-        f"{verb} {SNAPSHOT.as_posix()} ({len(rendered.encode('utf-8'))} bytes)\n"
-    )
+    sys.stdout.write(f"{verb} {SNAPSHOT.as_posix()} ({len(expected)} bytes)\n")
     return 0
 
 

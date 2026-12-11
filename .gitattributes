@@ -2,3 +2,9 @@
 * text=auto
 # Shell scripts run inside Linux containers: CRLF would break them ("/bin/sh^M: not found").
 *.sh text eol=lf
+
+# A generated artifact that is compared byte-for-byte and read by the api-guard CLI as input.
+# Without eol=lf, `* text=auto` above plus core.autocrlf=true hands a Windows working tree CRLF
+# while the repository stores LF, so the same commit would produce two different files on two
+# machines - and tests/unit/test_openapi_snapshot.py asserts the bytes, not the characters.
+docs/openapi.json text eol=lf
