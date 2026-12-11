@@ -168,15 +168,27 @@ def normalise_base_url(raw: str) -> str:
         raise ScopeRefusal(f"{raw!r} names no host")
     host = host.lower()
 
-    # A CIDR range, a wildcard or a comma-separated list is not a host, and each of them would
-    # be a way to approve targets nobody has looked at. Refused by shape, before resolution.
-    for bad, what in (("/", "a CIDR range or a path"), ("*", "a wildcard"), (",", "a list")):
+    # A wildcard or a comma-separated list is not a host, and each is a way to approve targets
+    # nobody has looked at. Refused by shape, before resolution.
+    #
+    # `/` is deliberately NOT checked here, and the first version of this loop did check for it:
+    # `urlsplit` puts everything from the slash onwards in `path`, so a host can never contain
+    # one and that branch was dead code. The visible cost of the dead branch was the message -
+    # `http://10.0.0.0/8` was refused for "having a path", which does not name the mistake the
+    # person actually made. The CIDR case is now detected below, where the slash really is.
+    for bad, what in (("*", "a wildcard"), (",", "a list")):
         if bad in host:
             raise ScopeRefusal(
                 f"{host!r} looks like {what}; a scope entry is exactly one host, never a set"
             )
 
     if parts.path not in ("", "/"):
+        if _looks_like_a_prefix_length(host, parts.path):
+            raise ScopeRefusal(
+                f"{host}{parts.path} looks like a CIDR range; a scope entry is exactly one "
+                "host, never a set. 10.0.0.0/8 is sixteen million targets approved by one line, "
+                "and nobody has looked at any of them."
+            )
         raise ScopeRefusal(
             f"a target is a base URL, not a path: {parts.path!r} must be empty or '/'"
         )
@@ -193,6 +205,24 @@ def normalise_base_url(raw: str) -> str:
     # Re-bracket an IPv6 literal so the normalised form is a valid URL again.
     rendered_host = f"[{host}]" if ":" in host else host
     return f"{scheme}://{rendered_host}" + (f":{port}" if port is not None else "")
+
+
+def _looks_like_a_prefix_length(host: str, path: str) -> bool:
+    """Is this `address/bits` - a CIDR range wearing a URL's clothes?
+
+    An IP literal followed by a path of nothing but digits. Deliberately not a parse with
+    `ipaddress.ip_network`: the job here is to RECOGNISE the mistake so the refusal can name it,
+    not to decide whether the range is well formed. `http://10.0.0.0/8` and `http://10.0.0.0/999`
+    are the same mistake and get the same answer.
+    """
+    suffix = path.lstrip("/")
+    if not suffix.isdigit():
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def host_of(base_url: str) -> str:
