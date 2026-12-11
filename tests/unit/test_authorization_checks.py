@@ -24,13 +24,13 @@ from api_guard.authorization_checks import (
     CHECK_MASS_ASSIGNMENT,
     CROSS_TENANT_COST,
     MASS_ASSIGNMENT_COST,
-    PROBE_EMAIL_DOMAIN,
     check_cross_tenant_authorization,
     check_mass_assignment,
     run_live_checks,
 )
 from api_guard.findings import Status, Subject
 from api_guard.http_client import MAX_ALLOWED_RATE, BoundedClient, Budget
+from api_guard.probes import PROBE_EMAIL_DOMAIN
 from api_guard.target_scope import ScopeEntry
 
 ENTRY = ScopeEntry(
@@ -345,16 +345,24 @@ def test_no_probe_credential_or_token_appears_in_any_finding() -> None:
         assert user["email"] not in rendered
 
 
-def test_every_probe_account_is_created_at_a_reserved_invalid_domain() -> None:
-    """RFC 2606 reserves `.invalid`, so it can never be delegated and a probe account can never
-    receive mail anywhere. These are real rows in the target's database; the one thing they must
-    not be is a usable mailbox."""
+def test_every_probe_account_is_created_at_a_reserved_domain() -> None:
+    """These are real rows in the target's database; the one thing they must not be is a usable
+    mailbox.
+
+    `example.com` is reserved by RFC 2606 - IANA holds it, nobody can register it, and it accepts
+    no mail. The first version used `.invalid`, a stronger reservation, and the reference API
+    **refused it**: `email-validator` rejects reserved names precisely because they cannot carry
+    mail, so the two most important checks in the suite reported `Not tested` on every run. That
+    was the API being right and this tool being wrong, and it was found by running the thing. See
+    `api_guard/probes.py` for the full note.
+    """
     target = FakeTarget()
     check_cross_tenant_authorization(client_with(target))
     assert target.emails, "no accounts were created, so this proves nothing"
     for email in target.emails:
         assert email.endswith(f"@{PROBE_EMAIL_DOMAIN}")
-        assert email.endswith(".invalid")
+        assert email.endswith(".example.com")
+        assert "api-guard-probe" in email, "a row must say which tool created it"
 
 
 def test_two_runs_do_not_collide_on_an_account() -> None:

@@ -25,6 +25,7 @@ import pytest
 
 from api_guard import __version__
 from api_guard.cli import (
+    ALL_CHECK_NAMES,
     DEFAULT_TARGET,
     EXIT_FINDINGS,
     EXIT_OK,
@@ -399,6 +400,12 @@ def test_test_local_writes_a_results_document_against_a_real_loopback_target(
         loopback_server,
         "--scope-file",
         str(tmp_path / "absent.toml"),
+        # `--check cors-preflight` narrows the run to the one check a bare stub server can
+        # actually answer. Unnarrowed, this stub legitimately produces findings - it has no
+        # security headers and no body ceiling - and asserting EXIT_OK there would have meant
+        # weakening a check to keep an old test green.
+        "--check",
+        "cors-preflight",
         "--out",
         str(out_path),
     )
@@ -415,7 +422,10 @@ def test_test_local_writes_a_results_document_against_a_real_loopback_target(
         "status_code": 200,
         "reachable": True,
     }
-    assert results["requests_made"] == 1
+    # The reachability probe plus the one narrowed check. Asserted exactly, because the request
+    # count is what the budget is spent from and a check that quietly made extra requests would
+    # be a check whose cost nobody could predict from the report.
+    assert results["requests_made"] == 2
     assert results["findings"] == []
     assert results["limitation"] == LIMITATION
     assert datetime.fromisoformat(results["started_at"]).tzinfo is not None
@@ -425,7 +435,12 @@ def test_a_results_document_names_every_check_that_did_not_run(
     tmp_path: Path, loopback_server: str
 ) -> None:
     """A report whose 'Not tested' section is empty reads as a report in which everything was
-    tested. The 6b checks are listed by name from 6a onwards for exactly that reason."""
+    tested, so every check reports a status and every skipped one carries a reason.
+
+    The exit code here is EXIT_FINDINGS, not EXIT_OK: the stub server answers only
+    `/api/v1/health`, so it genuinely has no security headers and no body ceiling, and those are
+    real findings about it. Asserting EXIT_OK would mean weakening a check to keep a test green.
+    """
     code, _, _ = run(
         "test-local",
         "--target",
@@ -435,18 +450,27 @@ def test_a_results_document_names_every_check_that_did_not_run(
         "--out",
         str(tmp_path / "results.json"),
     )
-    assert code == EXIT_OK
+    assert code == EXIT_FINDINGS, (
+        "the stub server really has no security headers and no body ceiling; those are findings "
+        "about it, and this test runs the whole suite on purpose"
+    )
     results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
-    not_tested = {item["check"] for item in results["not_tested"]}
-    assert not_tested == {name for name, _ in PLANNED_CHECKS}
+    # Every check reports a status, and every Not tested one carries a reason. The stub server
+    # answers only /api/v1/health, so most checks cannot complete against it - which is exactly
+    # the shape this assertion is for: a reason per skipped check, never a silent omission.
+    reported = {item["check"] for item in results["checks"]}
+    assert reported == set(ALL_CHECK_NAMES), reported
     assert all(item["reason"] for item in results["not_tested"])
-    # No literal count. The list SHRINKS as checks ship - module A's entry left it the moment
-    # module A existed - and a hardcoded number here would have to be edited in every one of the
-    # next commits, which is how it ends up asserting something nobody checked.
-    assert not_tested, "the planned-check list is empty, so this test proved nothing"
-    assert "openapi-inventory" not in not_tested, (
-        "module A has shipped; a planned-check list that outlives its checks claims a check did "
-        "not run when it did, which is the same lie as the reverse and harder to notice"
+    not_tested = {item["check"] for item in results["not_tested"]}
+    assert not_tested, "nothing was skipped against a stub server, so this proved nothing"
+    assert PLANNED_CHECKS == (), (
+        "every named check now exists; a planned-check list that outlives its checks claims a "
+        "check did not run when it did, which is the same lie as the reverse and harder to notice"
+    )
+    # Module D is reported, never run, by a target command.
+    assert "dependencies" in not_tested
+    assert "PyPI" in next(
+        item["reason"] for item in results["not_tested"] if item["check"] == "dependencies"
     )
 
 
@@ -459,6 +483,12 @@ def test_test_local_writes_to_stdout_when_no_out_is_given(
         loopback_server,
         "--scope-file",
         str(tmp_path / "absent.toml"),
+        # `--check cors-preflight` narrows the run to the one check a bare stub server can
+        # actually answer. Unnarrowed, this stub legitimately produces findings - it has no
+        # security headers and no body ceiling - and asserting EXIT_OK there would have meant
+        # weakening a check to keep an old test green.
+        "--check",
+        "cors-preflight",
     )
     assert code == EXIT_OK
     assert json.loads(out)["target"] == loopback_server

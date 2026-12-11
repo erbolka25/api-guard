@@ -32,6 +32,13 @@ from pathlib import Path
 from typing import TextIO
 
 from api_guard import __version__
+from api_guard.authorization_checks import LIVE_CHECKS, run_live_checks
+from api_guard.config_checks import CHECK_TRANSPORT, CONFIG_CHECKS, run_config_checks
+from api_guard.dependency_checks import (
+    CHECK_DEPENDENCIES,
+    check_dependencies,
+    not_part_of_a_target_run,
+)
 from api_guard.findings import CheckResult, Status
 from api_guard.http_client import (
     DEFAULT_MAX_REQUESTS,
@@ -47,6 +54,7 @@ from api_guard.openapi_inspector import (
     inspect,
     load_document,
 )
+from api_guard.probes import PROBE_EMAIL_DOMAIN, Probe, SeedFailed, seed_two_tenants
 from api_guard.target_scope import (
     BUILT_IN_HOSTS,
     DEFAULT_SCOPE_FILE,
@@ -84,16 +92,16 @@ LIMITATION = (
 #: here until they existed; they are gone from it now and are reported by name with a real status
 #: instead. A planned-check list that outlived its checks would claim a check had not run when it
 #: had, which is the same lie as the reverse and is harder to notice.
-PLANNED_CHECKS: tuple[tuple[str, str], ...] = (
-    ("cross-tenant-authorization", "BOLA and BFLA scenarios against the lab (Phase 6b, module B)"),
-    ("mass-assignment", "mass-assignment scenarios (Phase 6b, module B)"),
-    ("security-headers", "security headers over a sample of response types (Phase 6b, module C)"),
-    ("cors-preflight", "a preflight from an unapproved origin (Phase 6b, module C)"),
-    ("error-disclosure", "error bodies read for traces, SQL and paths (Phase 6b, module C)"),
-    ("page-caps", "the documented page-size cap enforced (Phase 6b, module C)"),
-    ("body-ceiling", "one oversized body, one request (Phase 6b, module C)"),
-    ("transport", "plain HTTP noted for manual review (Phase 6b, module C)"),
-    ("dependencies", "pip-audit against the committed locks (Phase 6b, module D)"),
+PLANNED_CHECKS: tuple[tuple[str, str], ...] = ()
+
+#: Every check a target run performs or reports on, in the order the report prints them. Built
+#: from the modules themselves rather than retyped, so a check cannot exist without appearing
+#: here and a name here cannot refer to a check that does not exist.
+ALL_CHECK_NAMES: tuple[str, ...] = (
+    *LIVE_CHECKS,
+    *CONFIG_CHECKS,
+    CHECK_TRANSPORT,
+    CHECK_DEPENDENCIES,
 )
 
 
@@ -176,8 +184,41 @@ def _build_parser() -> argparse.ArgumentParser:
         help="TOML file authorising targets other than the built-in ones (default: %(default)s)",
     )
     test_local.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        choices=ALL_CHECK_NAMES,
+        metavar="NAME",
+        help=(
+            "run only this check; repeatable. Default: every check. Names: "
+            + ", ".join(ALL_CHECK_NAMES)
+        ),
+    )
+    test_local.add_argument(
         "--out", type=Path, default=None, help="write the results JSON here instead of stdout"
     )
+
+    audit = subcommands.add_parser(
+        "audit-dependencies",
+        help="audit the committed lock files with pip-audit (CONTACTS PyPI, not the target)",
+        description=(
+            "Audit requirements.lock and requirements-audit.lock against PyPI's advisory "
+            "service. This is the only command in this tool that talks to a host other than a "
+            "loopback target, which is why it is a command of its own rather than part of "
+            "test-local: a run aimed at localhost does not quietly open a connection to the "
+            "internet."
+        ),
+    )
+    audit.add_argument(
+        "--pip-audit",
+        default=None,
+        metavar="PATH",
+        help=(
+            "the pip-audit executable to use. Default: this project's isolated .venv-audit, "
+            "then PATH"
+        ),
+    )
+    audit.add_argument("--out", type=Path, default=None, help="write the results JSON here")
 
     report = subcommands.add_parser(
         "report", help="render a results file as markdown or json"
@@ -247,7 +288,34 @@ def _command_scope_show(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
     return EXIT_OK
 
 
-def _render_check_results(results: Sequence[CheckResult], stdout: TextIO) -> int:
+#: What a zero-finding run says. Generic, because the specific reason a clean result is not a
+#: clean bill of health DIFFERS by command - an offline run read a document, a target run tried a
+#: fixed list of scenarios - and a single sentence covering both would be true of neither. Each
+#: command passes its own; this is the fallback and it still refuses to say "secure".
+NOTHING_FOUND_NOTE = (
+    "No check produced a finding. That is not a clean bill of health: it means the checks that "
+    "ran did not find the specific issues they look for. Read the 'Not tested' lines above for "
+    "what was not checked."
+)
+
+NOTHING_FOUND_OFFLINE = (
+    "No check produced a finding. That is not a clean bill of health: these checks read a "
+    "DOCUMENT, and a document can be right about an API that is wrong."
+)
+
+NOTHING_FOUND_TARGET = (
+    "No check produced a finding. That is not a clean bill of health: it means these specific "
+    "scenarios, on this build, behaved as they should. Checks not in this tool, and everything "
+    "in the 'Not tested' lines above, were not examined."
+)
+
+
+def _render_check_results(
+    results: Sequence[CheckResult],
+    stdout: TextIO,
+    *,
+    nothing_found: str = NOTHING_FOUND_NOTE,
+) -> int:
     """Print one line per check, then every finding in full. Returns the exit code.
 
     The one-line-per-check summary comes first and includes the Passed ones, deliberately: a
@@ -264,10 +332,7 @@ def _render_check_results(results: Sequence[CheckResult], stdout: TextIO) -> int
 
     findings = [finding for result in results for finding in result.findings]
     if not findings:
-        stdout.write(
-            "\nNo check produced a finding. That is not a clean bill of health: these checks read "
-            "a DOCUMENT, and a document can be right about an API that is wrong.\n"
-        )
+        stdout.write("\n" + nothing_found + "\n")
         return EXIT_OK
 
     stdout.write(f"\n{len(findings)} finding(s):\n")
@@ -307,7 +372,7 @@ def _command_inspect_openapi(args: argparse.Namespace, stdout: TextIO, stderr: T
         stdout.write(f"  operations: {len(document.operations)}\n")
 
     results = inspect(document, public_allow_list=args.public)
-    code = _render_check_results(results, stdout)
+    code = _render_check_results(results, stdout, nothing_found=NOTHING_FOUND_OFFLINE)
     if any(result.status is Status.CONFIRMED for result in results) and not args.public:
         stdout.write(
             "\nNote: nothing was named public. If an operation above is meant to be reachable "
@@ -315,6 +380,20 @@ def _command_inspect_openapi(args: argparse.Namespace, stdout: TextIO, stderr: T
             "list is yours to curate, because this tool cannot know it.\n"
         )
     return code
+
+
+#: The checks that need an account on the target before they can ask anything.
+SEEDED_CHECKS: frozenset[str] = frozenset({*LIVE_CHECKS, "page-caps"})
+
+
+def _needs_seeded_state(only: tuple[str, ...]) -> bool:
+    """Is any selected check one that needs an account? If not, nothing is written to the target.
+
+    This is what makes `--check security-headers` a read-only run: the seeding is skipped
+    entirely rather than performed and left unused, so an operator who selects only the cheap
+    checks creates no rows at all.
+    """
+    return not only or any(name in SEEDED_CHECKS for name in only)
 
 
 def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
@@ -334,9 +413,24 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
         stderr.write(f"refused: {refusal}\n")
         return EXIT_OUT_OF_SCOPE
 
+    only = tuple(args.check)
     started = datetime.now(UTC)
-    not_tested = [{"check": name, "reason": reason} for name, reason in PLANNED_CHECKS]
     reachability: dict[str, object]
+    results_list: list[CheckResult] = []
+
+    # Said before the first write, not in a footnote after it. The live checks register two
+    # throwaway accounts and create a workspace and a note for each, through the public API; an
+    # operator who pointed this at a database they cared about deserves to have been told.
+    if _needs_seeded_state(only):
+        # The domain is interpolated, not retyped: this sentence is the only warning an operator
+        # gets before the tool writes, and a hardcoded copy of the domain is exactly the kind of
+        # detail that goes stale silently. It already did once - it still said `.invalid` after
+        # the domain moved to `example.com`.
+        stderr.write(
+            "note: the live checks WRITE to the target - they register throwaway accounts at "
+            f"{PROBE_EMAIL_DOMAIN} and create a workspace and one note for each. Point this at "
+            "a lab or a dev database, never at anything whose data matters.\n"
+        )
 
     with BoundedClient(entry, budget) as client:
         try:
@@ -360,8 +454,67 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
             "status_code": response.status_code,
             "reachable": True,
         }
+        # Seeded ONCE for the whole run, then shared. Per-check seeding meant five
+        # registrations in a full run and the fifth got HTTP 429 from the target's own
+        # registration rate limit - so a check reported `Not tested` in a full run and `Passed`
+        # when run alone, which reads as a property of the target rather than a bug in the tool.
+        # A checker whose own housekeeping trips a rate limit cannot be run against anything
+        # that has one, and rate limiting is a control this project tests FOR.
+        probes: tuple[Probe, Probe] | None = None
+        seed_failure: str | None = None
+        if _needs_seeded_state(only):
+            try:
+                probes = seed_two_tenants(client)
+            except SeedFailed as exc:
+                seed_failure = str(exc)
+            except ServiceUnavailable as exc:
+                seed_failure = f"the target stopped answering while seeding: {exc}"
+        if seed_failure is not None:
+            stderr.write(f"note: no probe state could be created - {seed_failure}\n")
+
+        results_list.extend(run_live_checks(client, only=only, probes=probes))
+        results_list.extend(
+            run_config_checks(
+                client, entry, only=only, probe=None if probes is None else probes[0]
+            )
+        )
         requests_made = client.requests_made
         slept = client.slept_seconds
+
+    # Module D is reported, never run, by a target command. See `dependency_checks` for why.
+    if not only or CHECK_DEPENDENCIES in only:
+        results_list.append(not_part_of_a_target_run())
+
+    findings = [
+        {
+            "check": finding.check,
+            "title": finding.title,
+            "subject": finding.subject.value,
+            "detail": finding.detail,
+            "evidence": {
+                "what_was_examined": finding.evidence.what_was_examined,
+                "excerpt": finding.evidence.excerpt,
+                "how_to_reproduce": finding.evidence.how_to_reproduce,
+            },
+            "does_not_establish": finding.does_not_establish,
+        }
+        for result in results_list
+        for finding in result.findings
+    ]
+    not_tested = [
+        {"check": result.check, "reason": result.not_tested_because}
+        for result in results_list
+        if result.status is Status.NOT_TESTED
+    ]
+    checks = [
+        {
+            "check": result.check,
+            "status": result.status.value,
+            "description": result.description,
+            "requests_spent": result.requests_spent,
+        }
+        for result in results_list
+    ]
 
     results = {
         "tool": {"name": "api-guard", "version": __version__},
@@ -385,11 +538,63 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
         "seconds_spent_waiting_for_the_rate_cap": round(slept, 3),
         "reachability": reachability,
         "limitation": LIMITATION,
-        "findings": [],
+        "checks": checks,
+        "findings": findings,
         "not_tested": not_tested,
     }
     _write(json.dumps(results, indent=2, sort_keys=True), args.out, stdout)
-    return EXIT_OK
+    _render_check_results(results_list, stderr, nothing_found=NOTHING_FOUND_TARGET)
+    # The exit code is read by scripts, so it reflects Confirmed findings only. A Not tested
+    # check is NOT a failure: collapsing "we could not look" into "we found something" would make
+    # a broken run indistinguishable from a bad result.
+    return EXIT_FINDINGS if findings else EXIT_OK
+
+
+def _command_audit_dependencies(
+    args: argparse.Namespace, stdout: TextIO, stderr: TextIO
+) -> int:
+    """Module D, on its own, because it is the one check that leaves this machine."""
+    stderr.write(
+        "note: this contacts PyPI's advisory service. It sends no traffic to any API "
+        "target.\n"
+    )
+    result = check_dependencies(executable=args.pip_audit)
+    if args.out is not None:
+        payload = {
+            "tool": {"name": "api-guard", "version": __version__},
+            "generated_at": datetime.now(UTC).isoformat(),
+            "limitation": LIMITATION,
+            "checks": [
+                {
+                    "check": result.check,
+                    "status": result.status.value,
+                    "description": result.description,
+                }
+            ],
+            "findings": [
+                {
+                    "check": finding.check,
+                    "title": finding.title,
+                    "subject": finding.subject.value,
+                    "detail": finding.detail,
+                    "evidence": {
+                        "what_was_examined": finding.evidence.what_was_examined,
+                        "excerpt": finding.evidence.excerpt,
+                        "how_to_reproduce": finding.evidence.how_to_reproduce,
+                    },
+                    "does_not_establish": finding.does_not_establish,
+                }
+                for finding in result.findings
+            ],
+            "not_tested": (
+                [{"check": result.check, "reason": result.not_tested_because}]
+                if result.status is Status.NOT_TESTED
+                else []
+            ),
+        }
+        _write(json.dumps(payload, indent=2, sort_keys=True), args.out, stdout)
+        return _render_check_results([result], stderr)
+    return _render_check_results([result], stdout)
 
 
 def render_markdown(results: dict[str, object]) -> str:
@@ -477,6 +682,7 @@ def _command_report(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) ->
 _COMMANDS = {
     "inspect-openapi": _command_inspect_openapi,
     "test-local": _command_test_local,
+    "audit-dependencies": _command_audit_dependencies,
     "report": _command_report,
 }
 

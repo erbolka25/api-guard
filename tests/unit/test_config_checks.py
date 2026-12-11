@@ -35,6 +35,7 @@ from api_guard.config_checks import (
 )
 from api_guard.findings import Status, Subject
 from api_guard.http_client import MAX_ALLOWED_RATE, BoundedClient, Budget
+from api_guard.probes import SEED_COST_PER_PROBE
 from api_guard.target_scope import ScopeEntry
 
 
@@ -75,7 +76,16 @@ GOOD_HEADERS = {
 
 
 def hardened(request: httpx2.Request) -> httpx2.Response:
-    status = 404 if "does-not-exist" in request.url.path else 200
+    path = request.url.path
+    # Enough of the API for `check_page_caps` to seed a probe; everything else answers 200 or 404
+    # with the full header set.
+    if path == "/api/v1/auth/register":
+        return httpx2.Response(201, json={"id": "1"}, headers=GOOD_HEADERS)
+    if path == "/api/v1/auth/login":
+        return httpx2.Response(200, json={"access_token": "t"}, headers=GOOD_HEADERS)
+    if path in ("/api/v1/workspaces", "/api/v1/notes") and request.method == "POST":
+        return httpx2.Response(201, json={"id": "2"}, headers=GOOD_HEADERS)
+    status = 404 if "does-not-exist" in path else 200
     return httpx2.Response(status, json={"detail": "x"}, headers=GOOD_HEADERS)
 
 
@@ -238,39 +248,95 @@ def test_the_finding_admits_it_only_looks_for_a_fixed_list_of_markers() -> None:
 
 # ------------------------------------------------------------------------------ page caps
 
+def seeding(list_response: Callable[[httpx2.Request], httpx2.Response]):
+    """A target that lets a probe be seeded, then answers the list request as given.
+
+    `check_page_caps` needs a token - against the reference API an anonymous list request is a
+    401, so the first version of the check reported `Not tested` on every run. These tests
+    therefore have to let it register, log in and create a workspace before the question under
+    test is even asked.
+    """
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if path == "/api/v1/auth/register":
+            return httpx2.Response(201, json={"id": "11111111-1111-1111-1111-111111111111"})
+        if path == "/api/v1/auth/login":
+            return httpx2.Response(200, json={"access_token": "t", "token_type": "bearer"})
+        if path == "/api/v1/workspaces":
+            return httpx2.Response(201, json={"id": "22222222-2222-2222-2222-222222222222"})
+        if path == "/api/v1/notes" and request.method == "POST":
+            return httpx2.Response(201, json={"id": "33333333-3333-3333-3333-333333333333"})
+        return list_response(request)
+
+    return handler
+
+
+
 
 def test_an_unenforced_page_cap_is_confirmed() -> None:
     def ignores_the_limit(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"items": [{"id": n} for n in range(500)]})
 
-    result = check_page_caps(client_with(ignores_the_limit))
+    result = check_page_caps(client_with(seeding(ignores_the_limit)))
     assert result.status is Status.CONFIRMED
     assert "returned 500 items" in result.findings[0].title
+    assert result.requests_spent == SEED_COST_PER_PROBE + 1
 
 
 def test_a_validation_refusal_passes() -> None:
     def refuses(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(422, json={"detail": [{"type": "less_than_equal"}]})
 
-    assert check_page_caps(client_with(refuses)).status is Status.PASSED
+    assert check_page_caps(client_with(seeding(refuses))).status is Status.PASSED
 
 
-def test_a_401_is_not_tested_rather_than_passed() -> None:
-    """The common case, and the one that would quietly make this check vacuous: an API that
-    authenticates before validating answers 401 here and has said nothing about its cap."""
+def test_a_target_that_will_not_issue_a_token_is_not_tested() -> None:
+    """Without a token the question cannot be asked at all, so the honest status is Not tested.
+
+    This replaces a test that asserted the same status for a 401 on the list request - which was
+    the symptom of the check being unauthenticated, not a property worth keeping.
+    """
+    def refuses_to_register(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(403, json={"detail": "registration is closed"})
+
+    result = check_page_caps(client_with(refuses_to_register))
+    assert result.status is Status.NOT_TESTED
+    assert "no token could be obtained" in (result.not_tested_because or "")
+    assert result.findings == []
+
+
+def test_a_401_on_the_list_request_is_not_tested_rather_than_passed() -> None:
+    """A token was obtained and the list request was still refused: nothing was established
+    about the cap, and a green line there would be a green line for having learned nothing."""
     def unauthenticated(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(401, json={"detail": "Could not validate credentials"})
 
-    result = check_page_caps(client_with(unauthenticated))
+    result = check_page_caps(client_with(seeding(unauthenticated)))
     assert result.status is Status.NOT_TESTED
-    assert "authenticates before validating" in (result.not_tested_because or "")
+    assert "rather than a validation refusal or a page" in (result.not_tested_because or "")
+
+
+def test_the_page_cap_request_is_scoped_to_the_probes_own_workspace() -> None:
+    """The reference API requires `workspace_id` on the list endpoint, so a request without one
+    is a 422 about the missing parameter rather than about the limit - which would make the check
+    pass for entirely the wrong reason."""
+    seen: list[str] = []
+
+    def record(request: httpx2.Request) -> httpx2.Response:
+        seen.append(str(request.url))
+        return httpx2.Response(422, json={"detail": []})
+
+    check_page_caps(client_with(seeding(record)))
+    assert seen, "the list request was never made"
+    assert "workspace_id=22222222-2222-2222-2222-222222222222" in seen[0]
+    assert "limit=10000" in seen[0]
 
 
 def test_an_oversized_limit_that_does_not_widen_the_page_passes() -> None:
     def clamps(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json={"items": [{"id": n} for n in range(20)]})
 
-    result = check_page_caps(client_with(clamps))
+    result = check_page_caps(client_with(seeding(clamps)))
     assert result.status is Status.PASSED
     assert "did not widen the page" in result.description
 

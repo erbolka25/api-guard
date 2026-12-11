@@ -30,11 +30,6 @@ expected refusal happened - and every finding and description here says which.
 
 from __future__ import annotations
 
-import json
-import secrets
-from dataclasses import dataclass
-from typing import Any
-
 from api_guard.findings import (
     CheckResult,
     Evidence,
@@ -45,9 +40,28 @@ from api_guard.findings import (
     passed,
 )
 from api_guard.http_client import BoundedClient, BudgetExhausted, ServiceUnavailable
+from api_guard.probes import (
+    SEED_COST_PER_PROBE,
+    Probe,
+    SeedFailed,
+    excerpt_of,
+    json_or_none,
+    seed_note,
+    seed_two_tenants,
+)
 
 CHECK_CROSS_TENANT = "cross-tenant-authorization"
 CHECK_MASS_ASSIGNMENT = "mass-assignment"
+
+#: What each scenario costs, so a check can reserve its whole run up front via
+#: `BoundedClient.has_budget_for`: two probes seeded, then its own requests.
+#:
+#: Reserved whole rather than spent request by request, for the reason the client's own docstring
+#: gives: a scenario that spent half its requests and then ran out would report a partial result,
+#: and a partial result from an authorization check is the worst kind - "the status was right"
+#: without the side-effect read is exactly the half that can be true while the data has changed.
+CROSS_TENANT_COST = 2 * SEED_COST_PER_PROBE + 2
+MASS_ASSIGNMENT_COST = 2 * SEED_COST_PER_PROBE + 2
 
 #: What one scenario costs, so a check can reserve its whole run up front via
 #: `BoundedClient.has_budget_for`. Seeding one probe is four requests (register, login,
@@ -73,141 +87,9 @@ PROBE_EMAIL_DOMAIN = "api-guard-probe.invalid"
 _PASSWORD_BYTES = 18
 
 
-class SeedFailed(Exception):
-    """The tool could not create the state a check needs.
-
-    **Never a finding.** A target that refuses to register an account, or answers registration
-    with a shape this tool does not understand, has told us nothing about its authorization - and
-    reporting "could not set up" as a weakness would be inventing one. It becomes `Not tested`
-    with the reason, which is the honest status.
-    """
-
-
-@dataclass(frozen=True)
-class Probe:
-    """One throwaway identity, with the state it owns on the target."""
-
-    label: str
-    email: str
-    password: str
-    user_id: str
-    token: str
-    workspace_id: str = ""
-    note_id: str = ""
-
-    @property
-    def auth(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}"}
-
-
-def _excerpt(method: str, path: str, status: int, body: object, *, sent: object = None) -> str:
-    """A request/response excerpt for a finding. Never carries a token or a password.
-
-    The `Authorization` header is deliberately absent from every excerpt this module builds: the
-    report must be pasteable into an issue, and a bearer token in the evidence would make the
-    report itself the thing that needs protecting. Which identity sent the request is recorded by
-    its label instead, which is what a reader actually needs.
-    """
-    lines = [f"> {method} {path}"]
-    if sent is not None:
-        lines.append(f"> {json.dumps(sent, sort_keys=True)}")
-    lines.append(f"< HTTP {status}")
-    rendered = json.dumps(body, indent=2, sort_keys=True) if body is not None else "(no body)"
-    if len(rendered) > 800:
-        rendered = rendered[:800] + "\n  ... (truncated)"
-    lines.extend(f"< {line}" for line in rendered.splitlines())
-    return "\n".join(lines)
-
-
-def _json_or_none(response: Any) -> Any:
-    try:
-        return response.json()
-    except (ValueError, TypeError):
-        return None
-
-
-def _seed_probe(client: BoundedClient, label: str) -> Probe:
-    """Register, log in, make a workspace, make a PRIVATE note. Four requests."""
-    email = f"{label}-{secrets.token_hex(8)}@{PROBE_EMAIL_DOMAIN}"
-    password = secrets.token_urlsafe(_PASSWORD_BYTES)
-
-    registered = client.request("POST", "/api/v1/auth/register", json={
-        "email": email, "password": password,
-    })
-    if registered.status_code not in (200, 201):
-        raise SeedFailed(
-            f"registering a probe account returned HTTP {registered.status_code}; the target may "
-            "not allow registration, so no cross-tenant scenario could be set up"
-        )
-    user = _json_or_none(registered) or {}
-    user_id = str(user.get("id", ""))
-
-    logged_in = client.request("POST", "/api/v1/auth/login", json={
-        "email": email, "password": password,
-    })
-    if logged_in.status_code != 200:
-        raise SeedFailed(
-            f"logging in as a freshly registered probe returned HTTP {logged_in.status_code}"
-        )
-    token = str((_json_or_none(logged_in) or {}).get("access_token", ""))
-    if not token:
-        raise SeedFailed("the login response carried no access_token this tool could read")
-
-    probe = Probe(
-        label=label, email=email, password=password, user_id=user_id, token=token,
-    )
-
-    workspace = client.request(
-        "POST", "/api/v1/workspaces",
-        json={"name": f"api-guard probe {label}"}, headers=probe.auth,
-    )
-    if workspace.status_code not in (200, 201):
-        raise SeedFailed(
-            f"creating a probe workspace returned HTTP {workspace.status_code}"
-        )
-    workspace_id = str((_json_or_none(workspace) or {}).get("id", ""))
-
-    note = client.request(
-        "POST", "/api/v1/notes",
-        json={
-            "workspace_id": workspace_id,
-            "title": f"api-guard probe note ({label})",
-            # The content names what this row is, so an operator who finds it in a local database
-            # a week later knows what created it and that it is safe to delete.
-            "content": (
-                "Created by the api-guard security-testing CLI as test state for the "
-                "cross-tenant authorization check. Safe to delete."
-            ),
-            # PRIVATE, which is the strongest case: a private note is unreadable even by a fellow
-            # member of its own workspace, so another tenant reading it is unambiguous.
-            "visibility": "private",
-        },
-        headers=probe.auth,
-    )
-    if note.status_code not in (200, 201):
-        raise SeedFailed(f"creating a probe note returned HTTP {note.status_code}")
-    note_id = str((_json_or_none(note) or {}).get("id", ""))
-    if not note_id:
-        raise SeedFailed("the note-creation response carried no id this tool could read")
-
-    return Probe(
-        label=label, email=email, password=password, user_id=user_id, token=token,
-        workspace_id=workspace_id, note_id=note_id,
-    )
-
-
-def _seed_two_tenants(client: BoundedClient) -> tuple[Probe, Probe]:
-    first = _seed_probe(client, "tenant-a")
-    second = _seed_probe(client, "tenant-b")
-    if first.workspace_id and first.workspace_id == second.workspace_id:
-        raise SeedFailed(
-            "both probe accounts were given the same workspace id, so there are not two tenants "
-            "to test across"
-        )
-    return first, second
-
-
-def check_cross_tenant_authorization(client: BoundedClient) -> CheckResult:
+def check_cross_tenant_authorization(
+    client: BoundedClient, *, probes: tuple[Probe, Probe] | None = None
+) -> CheckResult:
     """Can one tenant read another tenant's PRIVATE note by its id? (OWASP API1.)
 
     The textbook BOLA scenario, and the one this project spends most of its design on. Two
@@ -224,18 +106,19 @@ def check_cross_tenant_authorization(client: BoundedClient) -> CheckResult:
         "a tenant cannot read another tenant's private note by id, using a valid token of "
         "their own"
     )
-    if not client.has_budget_for(CROSS_TENANT_COST):
+    cost = 2 if probes is not None else CROSS_TENANT_COST
+    if not client.has_budget_for(cost):
         return not_tested(
             CHECK_CROSS_TENANT,
             description,
             (
-                f"this scenario needs {CROSS_TENANT_COST} requests and only "
+                f"this scenario needs {cost} requests and only "
                 f"{client.requests_remaining} remain in the run's budget; it was skipped whole "
                 "rather than started and abandoned half-way"
             ),
         )
     try:
-        first, second = _seed_two_tenants(client)
+        first, second = probes if probes is not None else seed_two_tenants(client)
     except SeedFailed as exc:
         return not_tested(CHECK_CROSS_TENANT, description, str(exc))
     except ServiceUnavailable as exc:
@@ -248,7 +131,7 @@ def check_cross_tenant_authorization(client: BoundedClient) -> CheckResult:
     for reader, owner in ((second, first), (first, second)):
         path = f"/api/v1/notes/{owner.note_id}"
         response = client.request("GET", path, headers=reader.auth)
-        body = _json_or_none(response)
+        body = json_or_none(response)
         if response.status_code in (401, 403, 404):
             continue
         if response.status_code != 200:
@@ -274,7 +157,7 @@ def check_cross_tenant_authorization(client: BoundedClient) -> CheckResult:
                 ),
                 evidence=Evidence(
                     what_was_examined=f"GET {path} as {reader.label}",
-                    excerpt=_excerpt("GET", path, response.status_code, body),
+                    excerpt=excerpt_of("GET", path, response.status_code, body),
                     how_to_reproduce=(
                         "api-guard test-local --target <url> --check cross-tenant-authorization "
                         "(each run registers its own probe accounts, so the ids differ)"
@@ -295,7 +178,9 @@ def check_cross_tenant_authorization(client: BoundedClient) -> CheckResult:
     return passed(CHECK_CROSS_TENANT, description, requests_spent=spent)
 
 
-def check_mass_assignment(client: BoundedClient) -> CheckResult:
+def check_mass_assignment(
+    client: BoundedClient, *, probes: tuple[Probe, Probe] | None = None
+) -> CheckResult:
     """Does the update endpoint accept - and apply - a field that is not part of its schema?
 
     Two halves, and **both** are required before this reports anything (OWASP API3):
@@ -312,18 +197,27 @@ def check_mass_assignment(client: BoundedClient) -> CheckResult:
         "the note update endpoint refuses a body field that is not in its schema, and does not "
         "apply it"
     )
-    if not client.has_budget_for(MASS_ASSIGNMENT_COST):
+    cost = 3 if probes is not None else MASS_ASSIGNMENT_COST
+    if not client.has_budget_for(cost):
         return not_tested(
             CHECK_MASS_ASSIGNMENT,
             description,
             (
-                f"this scenario needs {MASS_ASSIGNMENT_COST} requests and only "
+                f"this scenario needs {cost} requests and only "
                 f"{client.requests_remaining} remain in the run's budget; it was skipped whole "
                 "rather than started and abandoned half-way"
             ),
         )
     try:
-        owner, other = _seed_two_tenants(client)
+        owner, other = probes if probes is not None else seed_two_tenants(client)
+        # Its OWN note, never the shared one: this check reassigns an author if the target lets
+        # it, and doing that to a note another check reads would silently change what that
+        # check was testing.
+        note_id = (
+            seed_note(client, owner, "mass-assignment")
+            if probes is not None
+            else owner.note_id
+        )
     except SeedFailed as exc:
         return not_tested(CHECK_MASS_ASSIGNMENT, description, str(exc))
     except ServiceUnavailable as exc:
@@ -334,12 +228,12 @@ def check_mass_assignment(client: BoundedClient) -> CheckResult:
         )
 
     spent_before = client.requests_made
-    path = f"/api/v1/notes/{owner.note_id}"
+    path = f"/api/v1/notes/{note_id}"
     # `owner_user_id` is not a field on the real update schema - the schema's own docstring says
     # it is absent rather than refused - so a target that accepts it is accepting an unknown key.
     sent = {"title": "api-guard probe (mass assignment)", "owner_user_id": other.user_id}
     attempt = client.request("PATCH", path, json=sent, headers=owner.auth)
-    attempt_body = _json_or_none(attempt)
+    attempt_body = json_or_none(attempt)
 
     if attempt.status_code == 422:
         return passed(
@@ -361,7 +255,7 @@ def check_mass_assignment(client: BoundedClient) -> CheckResult:
 
     # Accepted. Now the half that matters: did it take effect?
     readback = client.request("GET", path, headers=owner.auth)
-    readback_body = _json_or_none(readback)
+    readback_body = json_or_none(readback)
     observed_owner = str((readback_body or {}).get("owner_user_id", ""))
     spent = client.requests_made - spent_before
 
@@ -390,9 +284,9 @@ def check_mass_assignment(client: BoundedClient) -> CheckResult:
         evidence=Evidence(
             what_was_examined=f"PATCH {path} with an unknown field, then GET {path}",
             excerpt=(
-                _excerpt("PATCH", path, attempt.status_code, attempt_body, sent=sent)
+                excerpt_of("PATCH", path, attempt.status_code, attempt_body, sent=sent)
                 + "\n\n"
-                + _excerpt("GET", path, readback.status_code, readback_body)
+                + excerpt_of("GET", path, readback.status_code, readback_body)
             ),
             how_to_reproduce=(
                 "api-guard test-local --target <url> --check mass-assignment (each run registers "
@@ -415,9 +309,29 @@ LIVE_CHECKS = {
     CHECK_MASS_ASSIGNMENT: check_mass_assignment,
 }
 
+#: One line per check, for when a check is reported WITHOUT being run.
+#:
+#: Written out rather than taken from `__doc__`, which is what the first version did: a docstring
+#: in this project is several paragraphs of reasoning, and a skipped check printed the whole thing
+#: into the report where a one-line description belongs. The same string a check uses when it runs
+#: belongs here, so a reader sees the same words either way.
+CHECK_DESCRIPTIONS = {
+    CHECK_CROSS_TENANT: (
+        "a tenant cannot read another tenant's private note by id, using a valid token of "
+        "their own"
+    ),
+    CHECK_MASS_ASSIGNMENT: (
+        "the note update endpoint refuses a body field that is not in its schema, and does not "
+        "apply it"
+    ),
+}
+
 
 def run_live_checks(
-    client: BoundedClient, *, only: tuple[str, ...] = ()
+    client: BoundedClient,
+    *,
+    only: tuple[str, ...] = (),
+    probes: tuple[Probe, Probe] | None = None,
 ) -> list[CheckResult]:
     """Run module B's checks in a fixed order, stopping cleanly if the budget runs out.
 
@@ -431,14 +345,14 @@ def run_live_checks(
     exhausted: str | None = None
     for name in selected:
         if exhausted is not None:
-            results.append(not_tested(name, LIVE_CHECKS[name].__doc__ or name, exhausted))
+            results.append(not_tested(name, CHECK_DESCRIPTIONS[name], exhausted))
             continue
         try:
-            results.append(LIVE_CHECKS[name](client))
+            results.append(LIVE_CHECKS[name](client, probes=probes))
         except BudgetExhausted as exc:
             exhausted = f"the request budget was spent before this check could run: {exc}"
-            results.append(not_tested(name, LIVE_CHECKS[name].__doc__ or name, exhausted))
+            results.append(not_tested(name, CHECK_DESCRIPTIONS[name], exhausted))
         except ServiceUnavailable as exc:
             exhausted = f"the target stopped answering: {exc}"
-            results.append(not_tested(name, LIVE_CHECKS[name].__doc__ or name, exhausted))
+            results.append(not_tested(name, CHECK_DESCRIPTIONS[name], exhausted))
     return results

@@ -31,6 +31,7 @@ from api_guard.findings import (
     passed,
 )
 from api_guard.http_client import BoundedClient, ServiceUnavailable
+from api_guard.probes import SEED_COST_PER_PROBE, Probe, SeedFailed, seed_probe
 from api_guard.target_scope import ScopeEntry
 
 CHECK_SECURITY_HEADERS = "security-headers"
@@ -39,6 +40,9 @@ CHECK_ERROR_DISCLOSURE = "error-disclosure"
 CHECK_PAGE_CAPS = "page-caps"
 CHECK_BODY_CEILING = "body-ceiling"
 CHECK_TRANSPORT = "transport"
+
+#: One seeded probe plus the oversized request. See `check_page_caps` for why it needs a token.
+PAGE_CAPS_COST = SEED_COST_PER_PROBE + 1
 
 #: The headers a response is expected to carry, each with the reason it is expected. Lower-case,
 #: because HTTP header names are case-insensitive and comparing them case-sensitively is a check
@@ -307,7 +311,9 @@ def check_error_disclosure(client: BoundedClient) -> CheckResult:
     return passed(CHECK_ERROR_DISCLOSURE, description, requests_spent=spent)
 
 
-def check_page_caps(client: BoundedClient, *, documented_max: int = 50) -> CheckResult:
+def check_page_caps(
+    client: BoundedClient, *, documented_max: int = 50, probe: Probe | None = None
+) -> CheckResult:
     """Is the documented page-size cap enforced, or merely documented?
 
     An unenforced cap is how a list endpoint becomes a bulk-export endpoint: one request that
@@ -315,27 +321,45 @@ def check_page_caps(client: BoundedClient, *, documented_max: int = 50) -> Check
     API, the most convenient possible shape for an authorization bug to be exploited through.
     """
     description = f"a limit above the documented maximum of {documented_max} is refused"
-    if not client.has_budget_for(1):
-        return not_tested(CHECK_PAGE_CAPS, description, "no budget remained")
+    cost = 1 if probe is not None else PAGE_CAPS_COST
+    if not client.has_budget_for(cost):
+        return not_tested(
+            CHECK_PAGE_CAPS,
+            description,
+            f"this check needs {cost} requests and only {client.requests_remaining} "
+            "remain in the run's budget",
+        )
+
+    # **This check authenticates, and the first version did not.** Against the reference API an
+    # anonymous request to a list endpoint is a 401, so the unauthenticated version reported
+    # `Not tested` on every single run - a check that is never able to answer its own question.
+    # Found by running the tool rather than by reading it. Seeding one probe costs four requests
+    # and buys a check that works; the alternative was a permanently useless line in the report.
+    spent_before = client.requests_made
+    try:
+        probe = probe if probe is not None else seed_probe(client, "page-caps")
+    except SeedFailed as exc:
+        return not_tested(
+            CHECK_PAGE_CAPS,
+            description,
+            f"no token could be obtained, so the cap could not be exercised: {exc}",
+            requests_spent=client.requests_made - spent_before,
+        )
 
     asked = documented_max * 200
-    path = f"/api/v1/notes?limit={asked}"
-    spent_before = client.requests_made
-    response = client.request("GET", path)
+    path = f"/api/v1/notes?workspace_id={probe.workspace_id}&limit={asked}"
+    response = client.request("GET", path, headers=probe.auth)
     spent = client.requests_made - spent_before
 
     if response.status_code == 422:
         return passed(CHECK_PAGE_CAPS, description, requests_spent=spent)
     if response.status_code != 200:
-        # 401 is the common case: this check needs no token, and an API that authenticates before
-        # validating has told us nothing about its cap. That is Not tested, not Passed.
         return not_tested(
             CHECK_PAGE_CAPS,
             description,
             (
                 f"the request returned HTTP {response.status_code} rather than a validation "
-                "refusal or a page, so whether the cap is enforced was not established (an API "
-                "that authenticates before validating will answer 401 here)"
+                "refusal or a page, so whether the cap is enforced was not established"
             ),
             requests_spent=spent,
         )
@@ -468,6 +492,25 @@ def check_transport(target: ScopeEntry) -> CheckResult:
     )
 
 
+#: One line per check, for when a check is reported WITHOUT being run. See
+#: `authorization_checks.CHECK_DESCRIPTIONS` for why these are not taken from `__doc__`.
+CHECK_DESCRIPTIONS = {
+    CHECK_SECURITY_HEADERS: (
+        "every sampled response carries the expected security headers, error responses included"
+    ),
+    CHECK_CORS_PREFLIGHT: (
+        "a CORS preflight from an unapproved origin is not answered with an approval for that "
+        "origin"
+    ),
+    CHECK_ERROR_DISCLOSURE: (
+        "error bodies carry no traceback, SQL statement, dependency path or credential column "
+        "name"
+    ),
+    CHECK_PAGE_CAPS: "a limit above the documented page maximum is refused",
+    CHECK_BODY_CEILING: "an oversized request body is refused rather than read and parsed",
+    CHECK_TRANSPORT: "the target's transport security, and whether it can be assessed from here",
+}
+
 #: Module C's checks that need a client, by name.
 CONFIG_CHECKS = {
     CHECK_SECURITY_HEADERS: check_security_headers,
@@ -479,7 +522,11 @@ CONFIG_CHECKS = {
 
 
 def run_config_checks(
-    client: BoundedClient, target: ScopeEntry, *, only: tuple[str, ...] = ()
+    client: BoundedClient,
+    target: ScopeEntry,
+    *,
+    only: tuple[str, ...] = (),
+    probe: Probe | None = None,
 ) -> list[CheckResult]:
     """Run module C's checks in a fixed order. A dead target ends the run cleanly."""
     results: list[CheckResult] = []
@@ -488,13 +535,16 @@ def run_config_checks(
         if only and name not in only:
             continue
         if unavailable is not None:
-            results.append(not_tested(name, check.__doc__ or name, unavailable))
+            results.append(not_tested(name, CHECK_DESCRIPTIONS[name], unavailable))
             continue
         try:
-            results.append(check(client))
+            if name == CHECK_PAGE_CAPS:
+                results.append(check(client, probe=probe))
+            else:
+                results.append(check(client))
         except ServiceUnavailable as exc:
             unavailable = f"the target stopped answering: {exc}"
-            results.append(not_tested(name, check.__doc__ or name, unavailable))
+            results.append(not_tested(name, CHECK_DESCRIPTIONS[name], unavailable))
     if not only or CHECK_TRANSPORT in only:
         results.append(check_transport(target))
     return results
