@@ -1,0 +1,58 @@
+# An EXAMPLE scope file. Copy it to `lab/scope.toml` and edit it; `lab/scope.toml` is
+# .gitignore'd, because an authorisation record is a statement by a particular person about a
+# particular machine and committing one would authorise it for everybody who clones the repo.
+#
+# WHAT THIS FILE IS FOR
+# ---------------------
+# Nothing, usually. `127.0.0.1`, `localhost` and `::1` are built in on ANY port, so the
+# reference API on :8000 and the lab on :8001 need no entry and no file. A scope file exists
+# only to authorise a target that is NOT one of those three names - which, under the one profile
+# this tool has, still has to resolve entirely to loopback. See below.
+#
+# WHAT AN ENTRY CANNOT DO
+# -----------------------
+# It cannot authorise an external host. The `local-lab` profile requires EVERY address the host
+# resolves to be a loopback address, and the profile is not a flag: there is no second profile
+# and no `--allow-external`. An entry naming `staging.example.com`, signed and dated by whoever
+# you like, is refused at resolution. The scope file authorises a target; it does not exempt one.
+#
+# It also cannot name a set. No CIDR ranges, no wildcards, no comma-separated lists: `10.0.0.0/8`
+# is sixteen million targets approved by one line and `*.internal` approves a name somebody
+# creates next year. One entry is exactly one `scheme://host[:port]`. Authorising a second target
+# means writing a second entry, which is the correct amount of friction.
+#
+# EVERY FIELD IS REQUIRED
+# -----------------------
+#   base_url       one target: scheme://host[:port]. No path, no query, no userinfo.
+#   authorized_by  who said yes, in a form a stranger could follow up. At least 3 characters,
+#                  because a field satisfiable with one character is a field people fill in to
+#                  get past the check.
+#   purpose        what this target is being touched for.
+#   expires        a date. An expired entry is REFUSED, never renewed automatically - the date
+#                  is there so that somebody has to look again.
+#
+# An entry missing any of them is refused, because an authorisation record without its
+# authoriser, its purpose or its expiry date is not an authorisation record.
+
+# A host name that resolves to 127.0.0.1 - for instance an entry you added to your own
+# hosts file so the lab's URL reads like a real one. Still resolved, and still refused if any
+# answer is not loopback.
+[[target]]
+base_url = "http://api-guard-lab.localtest"
+authorized_by = "the repository owner (local machine only), 2026-12-11"
+purpose = "the deliberately vulnerable lab app, reached by name instead of by address"
+expires = 2027-03-31
+
+# A second loopback ADDRESS. This one does need an entry, and the reason is worth knowing: the
+# built-in list is three NAMES - 127.0.0.1, localhost, ::1 - and not "anything that turns out to
+# be loopback". 127.0.0.2 is loopback and would satisfy the profile's resolution rule; it is
+# refused anyway until somebody writes this record. Two independent gates, narrow one first.
+# (An earlier draft of this file claimed the opposite. The claim was wrong, a test caught it -
+# tests/unit/test_target_scope.py::test_a_loopback_address_that_is_not_127_0_0_1_still_needs_a_scope_entry
+# - and it is corrected here rather than deleted, because "what did this file tell people" is a
+# question worth being able to answer.)
+[[target]]
+base_url = "http://127.0.0.2:8002"
+authorized_by = "the repository owner, 2026-12-11"
+purpose = "a second lab instance on a second loopback address"
+expires = 2027-03-31

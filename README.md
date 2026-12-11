@@ -102,13 +102,20 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4** and **Phase 5** are
-done. Phase 6 (the localhost-only security-testing CLI) is next. Phase 5 was shipped at a
-**deliberately narrowed scope** — the secret-leak guard, the testing methodology and two document
-checks — and the ROADMAP leaves three of its original definition-of-done items **unticked with
-their measurements**, which is what an honest checkbox looks like when the scope changes. Full detail, including every
-definition-of-done checkbox and everything each phase deliberately did *not* build, is in
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5** and
+**Phase 6a** are done. Phase 6b — the checks themselves and the deliberately vulnerable lab app
+they are proved against — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
+secret-leak guard, the testing methodology and two document checks — and the ROADMAP leaves three
+of its original definition-of-done items **unticked with their measurements**, which is what an
+honest checkbox looks like when the scope changes. Full detail, including every definition-of-done
+checkbox and everything each phase deliberately did *not* build, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
+
+Phase 6a built the **safety core** of the security-testing CLI and **no checks at all**, which is
+the order the risk demands: a tool that can find something before it can be stopped from pointing
+somewhere is a tool whose first version is the dangerous one. `api-guard test-local` today sends
+exactly one request — a reachability probe — and every check it will eventually run is already
+listed in its output under **Not tested**, by name.
 
 | Phase | | |
 |---|---|---|
@@ -129,7 +136,8 @@ definition-of-done checkbox and everything each phase deliberately did *not* bui
 | 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | ✅ |
 | 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
 | 5 | The secret-leak guard, `TESTING_METHODOLOGY.md`, and a mechanical check that the evidence table cites tests that exist — **narrowed scope**, with the dropped items named in the ROADMAP | ✅ |
-| 6–8 | The localhost-only CLI and its deliberately vulnerable lab target, security review and supply-chain hardening, documentation | ⚪ |
+| 6a | The CLI's safety core and **no checks**: loopback-only resolution of every address a target name answers with, a signed-and-dated scope file that cannot exempt an external host, a request budget and rate cap inside the client, and redirects reported but never followed | ✅ |
+| 6b–8 | The checks themselves, the deliberately vulnerable lab target, security review and supply-chain hardening, documentation | ⚪ |
 
 ### What works today
 
@@ -275,6 +283,57 @@ credential, make you retype the address, and write an audit event with a `NULL` 
   and nothing would say so. Reactivation revokes nothing and records `revoked_session_count: 0`,
   which is the trail stating that nothing was revived
 
+**The security-testing CLI (Phase 6a — the safety core, not the checks)**
+
+`pip install -e .` installs an `api-guard` command. Four subcommands, `argparse` only, no CLI
+framework — a security tool whose argument for being safe to own is that its surface is small and
+reviewable should not buy coloured help with a dependency tree.
+
+- `api-guard scope show` — the profile, the built-in hosts, the budget, and the scope file's
+  entries. `--target <url>` prints the verdict for one target **without contacting it**
+- `api-guard inspect-openapi <path>` — counts and lists the operations in an OpenAPI document
+  **from disk**. A path only, deliberately: fetching a schema would be a request, and a request
+  needs a resolved target and a budget
+- `api-guard test-local` — one reachability probe today, and a results document whose
+  **Not tested** list names all ten planned checks. A report whose "not tested" section is empty
+  reads as a report in which everything was tested
+- `api-guard report --input <results.json>` — Markdown or JSON
+
+What makes it safe to own, each with the threat it addresses:
+
+- **Every address a target resolves to must be loopback, not merely one of them.** A host check
+  that compares the *name* is a check whoever controls the DNS zone writes the answer to, and a
+  rebinding-style record that returns one loopback answer and one public one defeats any check
+  that looks at the first address and then connects to whichever the client picks. `localhost` is
+  on the built-in list **as a name and is still resolved**, so a machine where somebody repointed
+  it in `hosts` is refused rather than trusted
+- **The built-in allow-list is three names** — `127.0.0.1`, `localhost`, `::1`, on any port — and a
+  test asserts it as an **equality**, because the failure that matters is a host being *added*,
+  which breaks nothing else. `127.0.0.2` is loopback and is still refused until somebody writes it
+  a scope entry: two independent gates, the narrow one first
+- **A scope file authorises a target; it does not exempt one.** An entry must carry `base_url`,
+  `authorized_by`, `purpose` and `expires` — an authorisation record without its authoriser,
+  purpose or expiry date is not one — and an expired entry is *refused*, never renewed, because
+  the date exists so that somebody has to look again. There are **no CIDR ranges, no wildcards and
+  no lists**: `10.0.0.0/8` is sixteen million targets approved by one line
+- **One profile, and it is not a flag.** `local-lab` requires loopback; turning that off means
+  asking for a profile that does not exist. There is no `--allow-external`, for the same reason
+  decision D16 refused an unused streaming exemption
+- **The budget, the rate cap and the timeout live in the client, not in the checks.** 300 requests
+  per run, 5 per second, 5 seconds each — a budget enforced by the caller is a budget enforced by
+  whoever remembered, and a check here *cannot* exceed it because a check cannot send a request
+  except through that object. The ceilings on the flags are low on purpose: the flags exist to
+  make a run smaller
+- **Redirects are never followed.** A `3xx` is returned to the check and reported with its
+  `Location`; following one would let the **target** choose the next target, which is the scope
+  control handing its decision to the thing it is checking. The client also refuses an absolute
+  URL as a path, which is the same hole opened from the inside
+- **Nothing in the package can open a socket without a resolved scope entry**, because the client's
+  constructor takes a `ScopeEntry` rather than a URL string — so "I forgot to call the scope check"
+  is not a mistake that is available
+- **Every report carries one paragraph saying what it is not**, with no flag to suppress it, and a
+  test asserts no report can claim the system is secure
+
 **Platform**
 
 - `GET /api/v1/health` and the readiness probe
@@ -282,9 +341,11 @@ credential, make you retype the address, and write an audit event with a `NULL` 
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: the localhost-only security-testing CLI and its deliberately vulnerable lab
-target (Phase 6) — which is also the first thing in this project that will test any control
-**adversarially**, since Phases 0–5 tested each control with the inputs its author thought of.
+Not built yet: **the checks** the CLI will run, and the deliberately vulnerable lab app that is
+how we will know they can find anything at all (Phase 6b) — which is also the first thing in this
+project that will test any control **adversarially**, since Phases 0–6a tested each control with
+the inputs its author thought of. Until that lab exists, the CLI has found nothing, because it
+looks for nothing.
 Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
@@ -386,7 +447,22 @@ docker compose ps        # wait until the db service shows "healthy"
 #    reconnaissance (OWASP API8), and this flag is the only thing that stops it.
 .venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header
 
-# 7. Tests and lint
+# 7. The security-testing CLI (Phase 6a). Step 1 already installed it - `pip install -e .`
+#     puts an `api-guard` command in .venv\Scripts. Nothing here needs a scope file: 127.0.0.1,
+#     localhost and ::1 are built in on ANY port, and a scope file exists ONLY to authorise a
+#     target that is not one of those three names. lab/scope.example.toml is the template.
+.venv\Scripts\api-guard.exe scope show                      # the profile, the hosts, the budget
+.venv\Scripts\api-guard.exe scope show --target http://127.0.0.1:8000  # a verdict, no request
+.venv\Scripts\api-guard.exe scope show --target http://example.com     # refused, exit code 3
+.venv\Scripts\api-guard.exe test-local --out reports\results.json      # needs step 6 running
+.venv\Scripts\api-guard.exe report --input reports\results.json
+#     Exit codes, because a tool in a script is read by its exit code: 0 no Confirmed finding,
+#     1 a Confirmed finding, 2 usage, 3 refused by the scope control, 4 the target did not
+#     answer. 3 and 4 are deliberately distinct from each other and from 1 - "I will not touch
+#     that host", "nothing was listening" and "I found something" are three different facts,
+#     and a CI job that treats them alike will eventually read a refusal as a pass.
+
+# 8. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
 .venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-4)
 .venv\Scripts\ruff.exe check .
@@ -398,6 +474,14 @@ Dependencies:
 - **`requirements.lock`** lists **every** installed package, transitive ones included, at the exact versions we tested. It's the reproducible install.
 - After changing a dependency, run `pip install -e ".[dev]"`, run the full test suite, then regenerate the lock with `.venv\Scripts\python.exe -m pip freeze --exclude-editable > requirements.lock` and keep its header comment.
 - The lock does **not** yet pin hashes. Hash pinning (`--require-hashes`) is planned for Phase 7.
+- **`httpx2` became a runtime dependency in Phase 6a** (decision D17), where before it was a
+  test-only extra for Starlette's TestClient. The question recorded in the roadmap was "httpx or
+  httpx2"; the answer is that **httpx is not installed here at all**, so choosing it would have
+  added a *second* HTTP stack beside the one every environment already has. Promoting httpx2 added
+  three packages to the runtime set and **zero** to `requirements.lock`, which already carried all
+  three. Rejecting the standard library was the harder call: `urllib.request` follows redirects by
+  **default**, and switching that off means hand-rolling the one safety behaviour this tool most
+  needs to get right, in a library whose default is the wrong way round.
 
 Notes:
 
@@ -473,6 +557,19 @@ grows both tables forever, and nothing inside the application can detect that.
 
 Written out rather than left in the threat model, because a reader deciding whether to trust this
 code should not have to go looking. Each one links to its full write-up.
+
+**The security-testing CLI checks for nothing yet, and its scope control has one window it does
+not close.** Phase 6a shipped the safety core and no checks: `api-guard test-local` sends one
+reachability probe, and the ten checks it will run are listed in its own output as **Not tested**.
+The window is a check-then-connect gap — the scope control resolves a target's name and refuses
+unless every answer is loopback, and the HTTP client then resolves it again when it opens the
+connection, so a name whose DNS answer changes in that instant passes the check and connects
+elsewhere. It is not closed because closing it means pinning the approved address in a custom
+transport, which is a larger and more delicate mechanism than the gap it closes. What keeps the
+gap small: the default target is an **IP literal**, so the ordinary path performs no DNS at all
+and has no window; a *name* can only enter through a scope-file entry somebody wrote on their own
+machine in a file git never carries; and the profile still requires that name to resolve entirely
+to loopback. Full statement in [THREAT_MODEL](docs/THREAT_MODEL.md) as accepted risk **R15**.
 
 **Erasing the audit trail still only requires the migration credential — which the application
 never loads.** Phase 2e closed the version of this that mattered: the application connects as
@@ -723,6 +820,7 @@ Also true, and smaller:
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
 - [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
+- [The isolated lab](lab/README.md) — what the CLI is allowed to point at, and `scope.example.toml`, the template for authorising anything else
 - [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
 

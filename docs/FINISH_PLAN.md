@@ -22,9 +22,35 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 1 — Phase 5 (minimal).** All code and docs done and verified locally
-(`1206 passed in 762.62s`, ruff clean, zero secret leaks). Remaining: open the PR, CI green,
-merge (1.6).
+**Milestone 2 — Phase 6a: code, tests and docs complete; the PR is the only step left (2.7).**
+Milestone 1 closed: PR #7 merged as `61da9fc` after its P4 conditions were **re-verified on this
+session's clock** rather than taken from the previous session's note (`1206 passed in 429.52s`,
+exit 0; ruff clean; both databases `0013 (head)`; `alembic check` clean; all three CI checks green
+on the exact HEAD `290c093`).
+
+Phase 6a shipped the safety core and **no checks**. Its three modules were recovered from the
+previous session's scratchpad — they had been written outside the repository and never committed —
+read line by line, and committed **as found** in `a62b015` so that the recovery is a readable diff
+rather than something folded into a feature commit. Three defects came out of reviewing and
+testing them, all recorded in `docs/DEVELOPMENT_LOG.md` 2026-12-11: a null `limitation` printing
+the word "None" in place of the honesty paragraph, a CIDR range refused with the wrong message,
+and one vacuous test of the committed example scope file.
+
+Local verification on this branch:
+
+```
+pytest -q --durations=10                  ->  1365 passed in 395.51s (0:06:35)
+pytest (the three new modules only)       ->  159 passed in 5.35s
+ruff check .                              ->  All checks passed!
+alembic current / -x db=test current      ->  0013 (head) / 0013 (head)
+alembic check                             ->  No new upgrade operations detected.
+pip-audit -r requirements.lock            ->  No known vulnerabilities found
+pip-audit -r requirements-audit.lock      ->  No known vulnerabilities found
+api-guard against the live local API      ->  exit 0, 1 request, 10 checks Not tested
+api-guard against a closed loopback port  ->  exit 4, a sentence, no traceback
+api-guard --target http://example.com     ->  exit 3, refused with no lookup
+```
+
 
 ## BLOCKED
 
@@ -75,19 +101,19 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 1.4 `docs/TESTING_METHODOLOGY.md`, linked from `README.md`
 - [x] 1.5 ROADMAP: mutation testing deferred to post-MVP with its scope, as the owner's decision;
       the rest of the original Phase 5 DoD reconciled honestly against the minimal scope
-- [ ] 1.6 Docs, CI green, merged
+- [x] 1.6 Docs, CI green, merged
 
 ### Milestone 2 — Phase 6a: CLI skeleton and target scope (the safety core)
-- [ ] 2.1 Branch `phase-6a`
-- [ ] 2.2 HTTP client decision for the CLI (httpx vs httpx2) as a **runtime** dependency, with
+- [x] 2.1 Branch `phase-6a`
+- [x] 2.2 HTTP client decision for the CLI (httpx vs httpx2) as a **runtime** dependency, with
       provenance and reasoning; locks regenerated without a BOM
-- [ ] 2.3 `api-guard` entry point, `argparse` only: `inspect-openapi`, `test-local`, `report`,
+- [x] 2.3 `api-guard` entry point, `argparse` only: `inspect-openapi`, `test-local`, `report`,
       `scope show`
-- [ ] 2.4 `api_guard/target_scope.py`: loopback-only resolution of **every** address, scope file
+- [x] 2.4 `api_guard/target_scope.py`: loopback-only resolution of **every** address, scope file
       with `authorized_by` / `purpose` / `expires`, no CIDR, no wildcards, redirects reported
       and never followed
-- [ ] 2.5 Request budget and rate cap enforced inside the client wrapper
-- [ ] 2.6 Tests for the tool itself (external host, private non-loopback, userinfo, scheme,
+- [x] 2.5 Request budget and rate cap enforced inside the client wrapper
+- [x] 2.6 Tests for the tool itself (external host, private non-loopback, userinfo, scheme,
       expired scope, budget, rate with a fake clock, redirect, connection refused)
 - [ ] 2.7 Docs, CI green, merged
 
@@ -140,6 +166,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 | Phase | PR | HEAD merged | Merge commit | Date |
 |---|---|---|---|---|
 | 4b | #6 | `9c17486` | `f34aacd` | 2026-12-10 |
+| 5 | #7 | `290c093` | `61da9fc` | 2026-12-11 |
 
 ---
 
@@ -179,6 +206,51 @@ tail is read from the file.
 **Merged.** CI run `48564300414` on `9c17486`: `test` pass 4m07s, `audit` pass 29s, `secrets`
 pass 9s. All four P4 conditions met, so PR #6 was squash-merged as `f34aacd` and `phase-4b`
 deleted. Phase 4 is done.
+
+### 2026-12-11 — Milestone 1 merged, Milestone 2 shipped (Phase 6a)
+
+PR #7 merged as `61da9fc` after re-running every P4 condition rather than trusting the inherited
+tick. `phase-6a` branched from it.
+
+**The three Phase 6a modules were written outside the repository by the previous session** and
+recovered from its scratchpad. Committed as found (`a62b015`) before any edit — the recovery is a
+diff, not a claim. The lesson is recorded in the development log: work outside the repository has
+no history, no diff and no CI, and nothing but a surviving temp directory saved it.
+
+**D17** closed the ROADMAP's long-standing "httpx vs httpx2" question by first measuring it: httpx
+is not installed here at all, so the choice was one HTTP stack or two. httpx2 became a runtime
+dependency; `requirements.lock` did not change, checked with `pip freeze` and a diff. The standard
+library was rejected because `urllib.request` follows redirects by **default**. The provenance
+re-check caught its own vacuity first — PyPI's `/pypi/.../json` `provenance` field is `null` for
+every file including PyJWT's, and only running PyJWT as a control revealed that the field is not
+the attestation.
+
+**D18** records that the built-in allow-list is three *names*, not "anything loopback", and that
+the original DoD line naming "the lab's Docker service names" cannot be met as written — a compose
+service name resolves only inside the compose network, and this tool runs on the host.
+
+**Three defects, all from checking rather than reasoning**, each with its own commit and test: a
+null `limitation` rendered as the string "None" where the only sentence that says the tool found
+nothing rather than that there is nothing to find belongs; a CIDR range refused for "having a
+path" because the host can never contain a slash and that branch was dead code; and a vacuous
+test of the example scope file that an IP literal walked straight past.
+
+**One rule broken and corrected visibly, not amended.** `76f11a5`'s message claims a README setup
+step it does not contain: a multi-edit patch script half-applied, having written some edits before
+an anchor failed. Fixed by `a5a6b46`, which says so, rather than by `git commit --amend` — D12's
+argument about the development log applies to a commit message too. Patch scripts in this session
+now assert every anchor before writing any.
+
+**CI found a gap older than the phase.** The first run on PR #8 failed
+`test_the_version_is_the_installed_distributions`: the workflow installed `requirements.lock` and
+**never installed the project**, so no distribution metadata existed on the runner and nothing in
+CI had ever exercised the packaging metadata, in any phase since 2d. Fixed with
+`pip install --no-deps -e .`, plus the entry-point test the gap had allowed, probed twice — one
+assertion at a time.
+
+`1365 passed in 395.51s (0:06:35)`, ruff clean, both DBs at `0013 (head)`, `alembic check` clean, `pip-audit` clean on both
+locks, and the tool run end to end against the live local API (exit 0), a closed loopback port
+(exit 4) and an external host (exit 3, no lookup).
 
 ### 2026-12-10 — Milestone 1: Phase 5 at a narrowed scope
 
