@@ -447,7 +447,22 @@ docker compose ps        # wait until the db service shows "healthy"
 #    reconnaissance (OWASP API8), and this flag is the only thing that stops it.
 .venv\Scripts\python.exe -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header
 
-# 7. Tests and lint
+# 7. The security-testing CLI (Phase 6a). Step 1 already installed it - `pip install -e .`
+#     puts an `api-guard` command in .venv\Scripts. Nothing here needs a scope file: 127.0.0.1,
+#     localhost and ::1 are built in on ANY port, and a scope file exists ONLY to authorise a
+#     target that is not one of those three names. lab/scope.example.toml is the template.
+.venv\Scripts\api-guard.exe scope show                      # the profile, the hosts, the budget
+.venv\Scripts\api-guard.exe scope show --target http://127.0.0.1:8000  # a verdict, no request
+.venv\Scripts\api-guard.exe scope show --target http://example.com     # refused, exit code 3
+.venv\Scripts\api-guard.exe test-local --out reports\results.json      # needs step 6 running
+.venv\Scripts\api-guard.exe report --input reports\results.json
+#     Exit codes, because a tool in a script is read by its exit code: 0 no Confirmed finding,
+#     1 a Confirmed finding, 2 usage, 3 refused by the scope control, 4 the target did not
+#     answer. 3 and 4 are deliberately distinct from each other and from 1 - "I will not touch
+#     that host", "nothing was listening" and "I found something" are three different facts,
+#     and a CI job that treats them alike will eventually read a refusal as a pass.
+
+# 8. Tests and lint
 .venv\Scripts\python.exe -m pytest -m "not integration"   # unit tests, no Docker needed
 .venv\Scripts\python.exe -m pytest                         # everything (needs steps 3-4)
 .venv\Scripts\ruff.exe check .
