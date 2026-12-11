@@ -22,35 +22,21 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 2 — Phase 6a: code, tests and docs complete; the PR is the only step left (2.7).**
-Milestone 1 closed: PR #7 merged as `61da9fc` after its P4 conditions were **re-verified on this
-session's clock** rather than taken from the previous session's note (`1206 passed in 429.52s`,
-exit 0; ruff clean; both databases `0013 (head)`; `alembic check` clean; all three CI checks green
-on the exact HEAD `290c093`).
+**Milestone 3 — Phase 6b: the checks, and the lab that proves they find anything.** Milestones 1
+and 2 are closed and merged (`61da9fc`, `4d76b34`).
 
-Phase 6a shipped the safety core and **no checks**. Its three modules were recovered from the
-previous session's scratchpad — they had been written outside the repository and never committed —
-read line by line, and committed **as found** in `a62b015` so that the recovery is a readable diff
-rather than something folded into a feature commit. Three defects came out of reviewing and
-testing them, all recorded in `docs/DEVELOPMENT_LOG.md` 2026-12-11: a null `limitation` printing
-the word "None" in place of the honesty paragraph, a CIDR range refused with the wrong message,
-and one vacuous test of the committed example scope file.
-
-Local verification on this branch:
+Phase 6a's P4 conditions were met on the PR's exact HEAD `ba22f9f` and re-measured on that commit
+rather than on an earlier one:
 
 ```
-pytest -q --durations=10                  ->  1365 passed in 395.51s (0:06:35)
-pytest (the three new modules only)       ->  159 passed in 5.35s
-ruff check .                              ->  All checks passed!
-alembic current / -x db=test current      ->  0013 (head) / 0013 (head)
-alembic check                             ->  No new upgrade operations detected.
-pip-audit -r requirements.lock            ->  No known vulnerabilities found
-pip-audit -r requirements-audit.lock      ->  No known vulnerabilities found
-api-guard against the live local API      ->  exit 0, 1 request, 10 checks Not tested
-api-guard against a closed loopback port  ->  exit 4, a sentence, no traceback
-api-guard --target http://example.com     ->  exit 3, refused with no lookup
+gh pr checks 8     ->  test pass 3m0s · audit pass 38s · secrets pass 6s   (all on ba22f9f)
+pytest -q          ->  1366 passed in 501.29s (0:08:21)     [exit 0]
+ruff check .       ->  All checks passed!
+alembic current / -x db=test current / check  ->  0013 (head) / 0013 (head) / no new operations
 ```
 
+Next: branch `phase-6b`, and the first decision to make before any code is written is **where
+Module B's two test accounts come from** — see the open decision below.
 
 ## BLOCKED
 
@@ -71,6 +57,34 @@ The owner has granted permission to merge a phase PR without waiting for them, *
 Then `git checkout main && git pull` before cutting the next branch. Every merge is recorded in
 the MERGE RECORD below. Branch protection is never bypassed, nothing is force-pushed, and a red
 PR is never merged. This grant covers merging only; it does not relax any rule in `CLAUDE.md`.
+
+## OPEN DECISION for Milestone 3 (recorded before the code, not after)
+
+**Where do Module B's two test accounts come from?** The BOLA and BFLA replays need two real
+credentials on the target: user A must try to reach user B's note and be refused, and a member
+must try an owner-only action and be refused. There is no way to test an authorization boundary
+without two identities on either side of it.
+
+**Decided: a gitignored `lab/accounts.toml`, the same shape and the same rule as `lab/scope.toml`.**
+Not CLI flags. `--account-a user:password` puts a credential in the shell's history file and in
+the process list, where on a shared machine every other user can read it with `ps`, and in this
+project's own terms that is a secret reaching output. Not environment variables either, as the
+primary path: they are better than argv but they are inherited by every child process the tool
+starts and they show up in a crash dump.
+
+The file carries the same three properties the scope file established, for the same reasons: it is
+**never committed** (a credential in a repository is a credential for everybody who clones it), it
+is validated on load with a refusal rather than a warning, and `lab/accounts.example.toml` is the
+committed template that explains what it is for.
+
+Two further rules this implies, to be written as tests in 6b:
+
+- **The accounts file must refuse to be used against a non-loopback target**, even if one were
+  somehow authorised. Sending a credential somewhere is a larger act than sending a probe.
+- **No credential may appear in a report, a log line or a finding's evidence excerpt**, which is
+  the redaction requirement of Milestone 4 arriving early because module B is the first thing
+  that holds a secret. The Phase 5 secret-leak guard scans the *test suite's* output; the CLI's
+  report needs its own, and a non-vacuity proof with it.
 
 ## STOP-AND-ASK conditions (P5)
 
@@ -115,7 +129,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 2.5 Request budget and rate cap enforced inside the client wrapper
 - [x] 2.6 Tests for the tool itself (external host, private non-loopback, userinfo, scheme,
       expired scope, budget, rate with a fake clock, redirect, connection refused)
-- [ ] 2.7 Docs, CI green, merged
+- [x] 2.7 Docs, CI green, merged
 
 ### Milestone 3 — Phase 6b: the checks
 - [ ] 3.1 Branch `phase-6b`
@@ -167,6 +181,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 |---|---|---|---|---|
 | 4b | #6 | `9c17486` | `f34aacd` | 2026-12-10 |
 | 5 | #7 | `290c093` | `61da9fc` | 2026-12-11 |
+| 6a | #8 | `ba22f9f` | `4d76b34` | 2026-12-11 |
 
 ---
 
@@ -206,6 +221,28 @@ tail is read from the file.
 **Merged.** CI run `48564300414` on `9c17486`: `test` pass 4m07s, `audit` pass 29s, `secrets`
 pass 9s. All four P4 conditions met, so PR #6 was squash-merged as `f34aacd` and `phase-4b`
 deleted. Phase 4 is done.
+
+### 2026-12-11 — Milestone 2 merged (Phase 6a), and a CI gap older than the phase
+
+PR #8 squash-merged as `4d76b34` with all four P4 conditions met on its exact HEAD `ba22f9f`:
+three CI checks green on that commit, `1366 passed in 501.29s` locally **on that same commit**
+(the earlier 1365-test run was two commits older and did not count), ruff clean, both databases
+`0013 (head)` with `alembic check` clean, and the PR carrying the phase summary.
+
+The phase's most useful output was not the tool. **CI failed this PR and the failure was correct:**
+the workflow installed `requirements.lock` and never installed the project, so no distribution
+metadata existed on the runner. Nothing in CI had ever exercised the packaging metadata, in any
+phase since 2d — a broken `[project.scripts]`, a package missing from `packages.find`, or a
+`pyproject.toml` that would not build would all have gone green. Fixed with
+`pip install --no-deps -e .`, plus the entry-point test the gap had allowed, probed twice with one
+assertion changed at a time.
+
+Phase 6a shipped the safety core and **no checks**: `api-guard test-local` sends one reachability
+probe and lists all ten planned checks as *Not tested*. Decisions D17 (httpx2 as a runtime
+dependency, after measuring that httpx is not installed here at all) and D18 (the built-in
+allow-list is three *names*) are in `CLAUDE.md`; accepted risk R15 (the check-then-connect DNS
+window) is in the threat model; three defects and both non-vacuity probes are in
+`docs/DEVELOPMENT_LOG.md` 2026-12-11.
 
 ### 2026-12-11 — Milestone 1 merged, Milestone 2 shipped (Phase 6a)
 
