@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TextIO
 
 from api_guard import __version__
+from api_guard.findings import CheckResult, Status
 from api_guard.http_client import (
     DEFAULT_MAX_REQUESTS,
     DEFAULT_MAX_REQUESTS_PER_SECOND,
@@ -39,6 +40,12 @@ from api_guard.http_client import (
     Budget,
     BudgetExhausted,
     ServiceUnavailable,
+)
+from api_guard.openapi_inspector import (
+    DocumentUnusable,
+    describe_inventory,
+    inspect,
+    load_document,
 )
 from api_guard.target_scope import (
     BUILT_IN_HOSTS,
@@ -70,10 +77,14 @@ LIMITATION = (
     "looks for."
 )
 
-#: The checks that land in Phase 6b. Listed by name here from 6a onwards, because a report whose
-#: 'Not tested' section is empty reads as a report in which everything was tested.
+#: The checks that have not landed yet. Listed by name because a report whose 'Not tested'
+#: section is empty reads as a report in which everything was tested.
+#:
+#: **This tuple shrinks as checks ship, and that is the point.** Module A's three checks were
+#: here until they existed; they are gone from it now and are reported by name with a real status
+#: instead. A planned-check list that outlived its checks would claim a check had not run when it
+#: had, which is the same lie as the reverse and is harder to notice.
 PLANNED_CHECKS: tuple[tuple[str, str], ...] = (
-    ("openapi-inventory", "the offline OpenAPI inventory and drift check (Phase 6b, module A)"),
     ("cross-tenant-authorization", "BOLA and BFLA scenarios against the lab (Phase 6b, module B)"),
     ("mass-assignment", "mass-assignment scenarios (Phase 6b, module B)"),
     ("security-headers", "security headers over a sample of response types (Phase 6b, module C)"),
@@ -114,6 +125,24 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     inspect.add_argument("path", type=Path, help="path to an openapi.json file")
+    inspect.add_argument(
+        "--public",
+        action="append",
+        default=[],
+        metavar="'METHOD /path'",
+        help=(
+            "an operation that is public on purpose, e.g. --public 'GET /api/v1/health'. "
+            "Repeatable. There is deliberately NO built-in list: a public endpoint is a "
+            "legitimate design and this tool cannot know which of yours are intended to be one, "
+            "so a built-in default would be silently right for one API and silently wrong for "
+            "every other."
+        ),
+    )
+    inspect.add_argument(
+        "--inventory",
+        action="store_true",
+        help="also print the operation list, marking each one OPEN or auth",
+    )
 
     test_local = subcommands.add_parser(
         "test-local",
@@ -218,44 +247,74 @@ def _command_scope_show(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
     return EXIT_OK
 
 
+def _render_check_results(results: Sequence[CheckResult], stdout: TextIO) -> int:
+    """Print one line per check, then every finding in full. Returns the exit code.
+
+    The one-line-per-check summary comes first and includes the Passed ones, deliberately: a
+    report that prints only what it found cannot be distinguished from a report in which nothing
+    ran. Reading "Passed" next to the check's own description is the only way a reader learns
+    what was looked for.
+    """
+    width = max((len(result.check) for result in results), default=0)
+    stdout.write("\n")
+    for result in results:
+        stdout.write(f"  {result.status.value:<11} {result.check:<{width}}  {result.description}\n")
+        if result.not_tested_because:
+            stdout.write(f"  {'':<11} {'':<{width}}  -> not tested: {result.not_tested_because}\n")
+
+    findings = [finding for result in results for finding in result.findings]
+    if not findings:
+        stdout.write(
+            "\nNo check produced a finding. That is not a clean bill of health: these checks read "
+            "a DOCUMENT, and a document can be right about an API that is wrong.\n"
+        )
+        return EXIT_OK
+
+    stdout.write(f"\n{len(findings)} finding(s):\n")
+    for number, finding in enumerate(findings, start=1):
+        stdout.write(f"\n[{number}] {finding.title}\n")
+        stdout.write(f"    check:    {finding.check}\n")
+        stdout.write(f"    subject:  {finding.subject.value}\n")
+        stdout.write(f"    detail:   {finding.detail}\n")
+        stdout.write(f"    examined: {finding.evidence.what_was_examined}\n")
+        stdout.write("    evidence:\n")
+        for line in finding.evidence.excerpt.splitlines():
+            stdout.write(f"      {line}\n")
+        stdout.write(f"    reproduce: {finding.evidence.how_to_reproduce}\n")
+        # Last, and never omitted. A reader's instinct is to over-read a security finding, and
+        # this is the sentence that stops it - so it goes where the eye stops, not in a footnote.
+        stdout.write(f"    DOES NOT ESTABLISH: {finding.does_not_establish}\n")
+    return EXIT_FINDINGS
+
+
 def _command_inspect_openapi(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
-    path: Path = args.path
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        stderr.write(f"cannot read {path}: {exc}\n")
-        return EXIT_USAGE
-    except json.JSONDecodeError as exc:
-        stderr.write(f"{path} is not valid JSON: {exc}\n")
-        return EXIT_USAGE
-
-    paths = document.get("paths")
-    if not isinstance(paths, dict):
-        stderr.write(f"{path} has no 'paths' object, so it is not an OpenAPI document\n")
+        document = load_document(args.path)
+    except DocumentUnusable as exc:
+        # Not a finding, and not a traceback. "This is not an OpenAPI document" is a fact about
+        # the input; reporting it as a weakness in the API it was meant to describe would be
+        # inventing one.
+        stderr.write(f"{exc}\n")
         return EXIT_USAGE
 
-    methods = {"get", "put", "post", "delete", "patch", "options", "head", "trace"}
-    operations = [
-        (method.upper(), route)
-        for route, item in paths.items()
-        if isinstance(item, dict)
-        for method in item
-        if method.lower() in methods
-    ]
-    info = document.get("info", {})
-    stdout.write(f"{path}\n")
-    stdout.write(f"  title:      {info.get('title', '(none)')}\n")
-    stdout.write(f"  version:    {info.get('version', '(none)')}\n")
-    stdout.write(f"  paths:      {len(paths)}\n")
-    stdout.write(f"  operations: {len(operations)}\n")
-    for method, route in sorted(operations, key=lambda pair: (pair[1], pair[0])):
-        stdout.write(f"    {method:<7} {route}\n")
-    stdout.write(
-        "\nThis is the 6a inventory: it counts and lists. The checks that turn this into "
-        "findings - operations with no security declared, missing descriptions, deprecated "
-        "operations, and drift against the committed snapshot - land in Phase 6b.\n"
-    )
-    return EXIT_OK
+    if args.inventory:
+        stdout.write(describe_inventory(document) + "\n")
+    else:
+        stdout.write(f"{document.source}\n")
+        stdout.write(f"  title:      {document.title}\n")
+        stdout.write(f"  version:    {document.version}\n")
+        stdout.write(f"  paths:      {len(document.paths)}\n")
+        stdout.write(f"  operations: {len(document.operations)}\n")
+
+    results = inspect(document, public_allow_list=args.public)
+    code = _render_check_results(results, stdout)
+    if any(result.status is Status.CONFIRMED for result in results) and not args.public:
+        stdout.write(
+            "\nNote: nothing was named public. If an operation above is meant to be reachable "
+            "without a credential, say so with --public 'METHOD /path' and run this again - the "
+            "list is yours to curate, because this tool cannot know it.\n"
+        )
+    return code
 
 
 def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:

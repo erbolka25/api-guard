@@ -190,16 +190,75 @@ def openapi_document() -> dict[str, object]:
     }
 
 
-def test_inspect_openapi_counts_and_lists_the_operations(tmp_path: Path) -> None:
+def test_inspect_openapi_counts_the_operations_and_runs_module_as_checks(
+    tmp_path: Path,
+) -> None:
+    """The counts, and the three module A checks reported by name with a status each.
+
+    Every check appears, Passed ones included. A report that prints only what it found cannot be
+    told apart from a report in which nothing ran.
+    """
     path = tmp_path / "openapi.json"
     path.write_text(json.dumps(openapi_document()), encoding="utf-8")
     code, out, _ = run("inspect-openapi", str(path))
-    assert code == EXIT_OK
+    assert code == EXIT_FINDINGS, "the fixture declares no security, so there are findings"
     assert "title:      API Guard" in out
     assert "paths:      3" in out
     assert "operations: 6" in out, "a non-method key such as 'parameters' was counted"
-    assert "DELETE  /api/v1/notes/{note_id}" in out
-    assert "Phase 6b" in out, "the inventory must say what it does not yet check"
+    for check in (
+        "openapi-security-declared",
+        "openapi-security-explicitly-disabled",
+        "openapi-deprecated-operations",
+    ):
+        assert check in out, f"{check} is missing from the summary"
+    assert "Passed" in out and "Confirmed" in out
+    assert "DOES NOT ESTABLISH:" in out
+
+
+def test_inspect_openapi_lists_each_operation_as_open_or_authenticated_with_inventory(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    code, out, _ = run("inspect-openapi", str(path), "--inventory")
+    assert code == EXIT_FINDINGS
+    assert "[OPEN] DELETE  /api/v1/notes/{note_id}" in out
+    assert "security schemes: (none)" in out
+
+
+def test_the_public_allow_list_turns_the_findings_into_a_clean_run(tmp_path: Path) -> None:
+    """And the exit code goes with it: 1 while there is a Confirmed finding, 0 once the operations
+    are named as public on purpose. A tool in a script is read by its exit code."""
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    public = [
+        arg
+        for name in (
+            "GET /api/v1/health",
+            "GET /api/v1/notes",
+            "POST /api/v1/notes",
+            "GET /api/v1/notes/{note_id}",
+            "PATCH /api/v1/notes/{note_id}",
+            "DELETE /api/v1/notes/{note_id}",
+        )
+        for arg in ("--public", name)
+    ]
+    code, out, _ = run("inspect-openapi", str(path), *public)
+    assert code == EXIT_OK
+    assert "No check produced a finding" in out
+    assert "not a clean bill of health" in out, (
+        "a zero-finding offline run must still say a document can be right about a wrong API"
+    )
+
+
+def test_a_run_with_findings_and_no_public_list_says_the_list_is_the_callers_to_curate(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    _, out, _ = run("inspect-openapi", str(path))
+    assert "nothing was named public" in out
+    assert "this tool cannot know it" in out
 
 
 def test_inspect_openapi_reads_the_real_applications_schema(tmp_path: Path) -> None:
@@ -212,10 +271,13 @@ def test_inspect_openapi_reads_the_real_applications_schema(tmp_path: Path) -> N
 
     path = tmp_path / "openapi.json"
     path.write_text(json.dumps(create_app().openapi()), encoding="utf-8")
-    code, out, _ = run("inspect-openapi", str(path))
-    assert code == EXIT_OK
-    assert "GET     /api/v1/health" in out
-    assert "POST    /api/v1/auth/login" in out
+    code, out, _ = run("inspect-openapi", str(path), "--inventory")
+    assert code == EXIT_FINDINGS, "five operations of this API are public, and none was named"
+    assert "[OPEN] GET     /api/v1/health" in out
+    assert "[OPEN] POST    /api/v1/auth/login" in out
+    assert "[auth] GET     /api/v1/users/me" in out, (
+        "an authenticated operation must be marked differently from a public one"
+    )
 
 
 def test_inspect_openapi_opens_no_socket_and_takes_no_url(tmp_path: Path) -> None:
@@ -377,8 +439,15 @@ def test_a_results_document_names_every_check_that_did_not_run(
     results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
     not_tested = {item["check"] for item in results["not_tested"]}
     assert not_tested == {name for name, _ in PLANNED_CHECKS}
-    assert len(not_tested) == 10
     assert all(item["reason"] for item in results["not_tested"])
+    # No literal count. The list SHRINKS as checks ship - module A's entry left it the moment
+    # module A existed - and a hardcoded number here would have to be edited in every one of the
+    # next commits, which is how it ends up asserting something nobody checked.
+    assert not_tested, "the planned-check list is empty, so this test proved nothing"
+    assert "openapi-inventory" not in not_tested, (
+        "module A has shipped; a planned-check list that outlives its checks claims a check did "
+        "not run when it did, which is the same lie as the reverse and harder to notice"
+    )
 
 
 def test_test_local_writes_to_stdout_when_no_out_is_given(
