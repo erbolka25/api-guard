@@ -1,7 +1,7 @@
 # OWASP Mapping — API Guard Notes API
 
-- **Version:** 0.12 (Phase 4b: HTTP hardening - security headers, CORS, the Host allow-list - and operator deactivation)
-- **Date:** 2026-12-09
+- **Version:** 0.13 (Phase 5: the secret-leak guard, the testing methodology, and a mechanical check that this document cites tests that exist)
+- **Date:** 2026-12-10
 - **Sources:** OWASP API Security Top 10 (2023), OWASP ASVS 5.0
 
 Threat IDs (T1.1 etc.) refer to [THREAT_MODEL.md](THREAT_MODEL.md). "Planned" means planned.
@@ -26,7 +26,7 @@ Threat IDs (T1.1 etc.) refer to [THREAT_MODEL.md](THREAT_MODEL.md). "Planned" me
 | Algorithm pinned explicitly on decode (`alg:none`, algorithm confusion) | ✅ | `algorithms=["HS256"]`; hand-crafted `alg:none` token → 401 in both the unit and the route test. Non-vacuity: `verify_signature: False` → 6 tests fail |
 | Tampered / expired / foreign-key / wrong-`iss` / wrong-`aud` / `type=refresh` / missing-claim tokens rejected | ✅ | `tests/unit/test_tokens.py` + `tests/integration/test_login.py`; missing-claim coverage is parametrised over `REQUIRED_CLAIMS` itself |
 | Required claims enforced by **two** independent mechanisms | ✅ | PyJWT `options["require"]` **and** an explicit presence check. Added after a non-vacuity probe showed a missing `jti` became a `KeyError` → 500 |
-| Login failures are indistinguishable (unknown email / wrong password / inactive) | ✅ | `test_the_three_failure_responses_are_byte_identical` compares `response.content` **and** all headers, with a shared `X-Request-ID` so the one field meant to differ is held constant |
+| Login failures are indistinguishable (unknown email / wrong password / inactive) | ✅ | `test_the_three_login_failure_responses_are_byte_identical` (in `tests/integration/test_deactivated_subject.py`, where it moved in Phase 4b so its arrangement could run as the schema owner) compares `response.content` **and** all headers, with a shared `X-Request-ID` so the one field meant to differ is held constant. The name here was stale until 2026-12-10, when the Phase 5 doc check caught it |
 | Login timing equalised on the unknown-email path (T2.4) | 🟡 | Dummy Argon2id verify with current parameters, proved by spying on `verify_password` (`test_the_unknown_email_path_still_performs_a_password_verification`). **Partial by construction:** equalises the dominant cost, not the DB lookup. Rate limiting (2c) is the complement. |
 | `is_active` checked **after** the password, so a deactivated account does not answer faster | ✅ | `app/services/auth_service.py::authenticate_user`; reasoning in the docstring |
 | Stored hash upgraded on successful login when parameters were raised | ✅ | `test_login_upgrades_a_hash_made_with_weaker_parameters` (DB hash changes, carries new parameters, original password still verifies); `test_login_does_not_rewrite_a_hash_that_is_already_current` |

@@ -47,8 +47,16 @@ wrong the day after it is written.
   scoped query refuses the row before the policy is consulted. The method also finds things
   reasoning missed: Phase 3c-1's concurrency suite turned up an unhandled exception - a 500 - on
   two administrators acting on the same membership at the same moment, and separately proved one
-  of my own expectations wrong rather than the code. Mutation testing is Phase 5
-  precisely because a hand-run probe proves one control at a time.
+  of my own expectations wrong rather than the code. The method, and its limits, are written up
+  in [TESTING_METHODOLOGY.md](docs/TESTING_METHODOLOGY.md); **mutation testing is deferred to
+  post-MVP** with its scope recorded, because a hand-run probe proves one control at a time and
+  nothing re-runs it.
+- **A secret-leak guard, because the Phase 1 leak was caught by a human reading a terminal.**
+  A pytest plugin scans every test's captured output *and* its failure report for the current
+  value of `SECRET_KEY`, every database password and every database URL. It reports the secret's
+  **name** and never its value, and it suppresses the output it found the value in. Its own
+  non-vacuity proof runs a real pytest subprocess over a test that prints a throwaway secret and
+  asserts the run fails — so the proof re-runs on every commit instead of once.
 - **An honest threat model, with accepted risks instead of a clean bill of health.**
   [THREAT_MODEL.md](docs/THREAT_MODEL.md) names every accepted risk, each with its cost
   and its revisit condition, keeps the designs that turned out to be **wrong** next to what
@@ -94,8 +102,11 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3** and **all of Phase 4** are done. Phase 5
-(the security test suite) is next. Full detail, including every
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4** and **Phase 5** are
+done. Phase 6 (the localhost-only security-testing CLI) is next. Phase 5 was shipped at a
+**deliberately narrowed scope** — the secret-leak guard, the testing methodology and two document
+checks — and the ROADMAP leaves three of its original definition-of-done items **unticked with
+their measurements**, which is what an honest checkbox looks like when the scope changes. Full detail, including every
 definition-of-done checkbox and everything each phase deliberately did *not* build, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -117,7 +128,8 @@ definition-of-done checkbox and everything each phase deliberately did *not* bui
 | 3c-2 | The platform-admin surface (`/api/v1/admin/*`), the local promotion script, and a **column-level** grant that makes `is_platform_admin` unwritable by the application's own database credential | ✅ |
 | 4a | Resource consumption: a request-body ceiling enforced before the application is entered, a bounded cap on concurrent Argon2 work, `statement_timeout` / `lock_timeout`, and a page-cap inventory read from the OpenAPI schema | ✅ |
 | 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
-| 5–8 | Security test suite, the CLI, review, documentation | ⚪ |
+| 5 | The secret-leak guard, `TESTING_METHODOLOGY.md`, and a mechanical check that the evidence table cites tests that exist — **narrowed scope**, with the dropped items named in the ROADMAP | ✅ |
+| 6–8 | The localhost-only CLI and its deliberately vulnerable lab target, security review and supply-chain hardening, documentation | ⚪ |
 
 ### What works today
 
@@ -270,8 +282,10 @@ credential, make you retype the address, and write an audit event with a `NULL` 
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: the security test suite (Phase 5) and the localhost-only security-testing CLI
-(Phase 6). Two things are deliberately **not** built
+Not built yet: the localhost-only security-testing CLI and its deliberately vulnerable lab
+target (Phase 6) — which is also the first thing in this project that will test any control
+**adversarially**, since Phases 0–5 tested each control with the inputs its author thought of.
+Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
 per-workspace audit-events endpoint** — returning audit rows to a *workspace* role needs its own
@@ -283,6 +297,7 @@ page with a predicate added" is how that decision gets made by accident.
 - [Threat model](docs/THREAT_MODEL.md) — threats, trust boundaries, and every accepted risk with its revisit condition. It also keeps the **corrections**: designs that were wrong, why, and what replaced them.
 - [Security architecture](docs/SECURITY_ARCHITECTURE.md) — the authorization model, the permission matrices **generated from the code**, the 404-versus-403 rules, and what is explicitly *not* enforced yet.
 - [OWASP API Top 10 / ASVS 5.0 mapping](docs/OWASP_MAPPING.md) — each control, its status, and the test that would fail if the control were removed.
+- [Testing methodology](docs/TESTING_METHODOLOGY.md) — the seven-step method, non-vacuity probes, the fixture strategy, the inventories that keep working as the API grows, and **what the suite cannot prove**.
 
 ## What this project is (and is not)
 
@@ -707,6 +722,7 @@ Also true, and smaller:
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
+- [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
 - [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
 - [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
 

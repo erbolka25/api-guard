@@ -31,18 +31,21 @@ import io
 import itertools
 import re
 import uuid
+from collections.abc import Callable
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.v1.router import API_V1_PREFIX
 from app.core.permissions import Action, Role
 from app.models.audit import AuditEvent, AuditEventType
 from app.models.workspace import ROLE_VALUES, Workspace, WorkspaceMembership
 from tests.integration.auth_helpers import events
 from tests.integration.workspace_helpers import (
+    GENEROUS_AUTH_LIMITS,
     INVITED_USER_NOT_FOUND_DETAIL,
     MEMBER_ALREADY_EXISTS_DETAIL,
     PERMISSION_DENIED_DETAIL,
@@ -879,6 +882,23 @@ def _unauthenticated_probe(client: TestClient, method: str, path: str):
     return client.request(method, concrete, **kwargs)
 
 
+def _unprotected_operations(client: TestClient, app: FastAPI) -> list[str]:
+    """Every published operation that answers something other than 401 and is not allow-listed.
+
+    Extracted from the inventory test so that the non-vacuity test below can run **this** probe
+    rather than a copy of it: a non-vacuity test with its own implementation proves that the copy
+    works, which is the one thing nobody needed to know.
+    """
+    unprotected: list[str] = []
+    for method, path in _published_operations(app):
+        if (method, path) in PUBLIC_OPERATIONS:
+            continue
+        response = _unauthenticated_probe(client, method, path)
+        if response.status_code != 401:
+            unprotected.append(f"{method} {path} -> {response.status_code}")
+    return unprotected
+
+
 def test_the_route_inventory_is_not_empty(app: FastAPI) -> None:
     """The guard that stops every test below from passing vacuously.
 
@@ -913,17 +933,55 @@ def test_every_published_operation_requires_authentication_or_is_explicitly_publ
     endpoint open - and it is what survives a framework change, which the declarative version did
     not.
     """
-    unprotected: list[str] = []
-    for method, path in _published_operations(app):
-        if (method, path) in PUBLIC_OPERATIONS:
-            continue
-        response = _unauthenticated_probe(workspace_client, method, path)
-        if response.status_code != 401:
-            unprotected.append(f"{method} {path} -> {response.status_code}")
+    unprotected = _unprotected_operations(workspace_client, app)
 
     assert unprotected == [], (
         "these operations answered something other than 401 without a credential, and are not "
         f"in PUBLIC_OPERATIONS with a reason: {unprotected}"
+    )
+
+
+def test_the_inventory_reports_a_route_that_ships_without_authentication(
+    app_factory: Callable[..., FastAPI],
+) -> None:
+    """**Non-vacuity for the inventory itself: the mistake is made, and must be caught.**
+
+    The three tests around this one guard the inventory from different sides - the floor on the
+    operation count catches an enumeration that returns nothing, and the two allowlist tests
+    catch an exemption list that is all-broken or stale. None of them performs *the actual
+    mistake*: shipping a route that needs no credential and is in no allowlist. This one does.
+
+    It runs the **same** ``_unprotected_operations`` the real test asserts is empty, rather than
+    a re-implementation. A non-vacuity test with its own copy of the probe proves only that the
+    copy works - and the copy is the one thing that cannot have drifted in the version that
+    matters. Same reasoning as
+    ``test_admin_surface.py::test_the_inventory_fails_for_an_unguarded_admin_route``.
+
+    The route is added to a throwaway application from the factory, so the real router is never
+    touched: it exists only for the lifetime of this test's application object.
+    """
+    application = app_factory(**GENEROUS_AUTH_LIMITS)
+    forgotten = APIRouter(prefix=API_V1_PREFIX, tags=["workspaces"])
+
+    @forgotten.get("/widgets", summary="a route that forgot to require a credential")
+    def forgot_the_credential() -> dict[str, str]:
+        return {"leaked": "whatever this endpoint would have returned"}
+
+    application.include_router(forgotten)
+    # FastAPI caches the schema once generated, so it must be cleared for the route to appear in
+    # the inventory - which reads `app.openapi()` rather than `app.routes` (see
+    # `_published_operations` for why).
+    application.openapi_schema = None
+
+    with TestClient(application) as client:
+        assert ("GET", f"{API_V1_PREFIX}/widgets") in _published_operations(application), (
+            "the unauthenticated route was not discovered, so this test demonstrates nothing"
+        )
+        reported = _unprotected_operations(client, application)
+
+    assert reported == [f"GET {API_V1_PREFIX}/widgets -> 200"], (
+        "the inventory did not report a route that ships without authentication, so it is not "
+        f"checking what it claims to check. It reported: {reported}"
     )
 
 

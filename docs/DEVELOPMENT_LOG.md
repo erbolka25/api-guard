@@ -4,7 +4,259 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-09 (latest) — Phase 4b: HTTP hardening, deactivation as an operator act, and Phase 4 closed
+## 2026-12-10 (latest) — Phase 5 at a narrowed scope: the secret-leak guard, the methodology, and a document that lied
+
+The owner put the project into "FINISH MODE" — complete Phase 4b's closeout through Phase 8 in
+one continuous, resumable run — and narrowed Phase 5 explicitly: **minimal, speed over breadth.**
+`docs/FINISH_PLAN.md` is the new execution record and is how a later session finds its place.
+
+Two things happened before Phase 5 could start, and both belong to Phase 4b.
+
+### Phase 4b's closeout: CI failed the commit a local green run had blessed
+
+PR #6 was open at `b15b710` with **two** red checks, and both failures were real. They are
+written up in full in the 2026-12-09 entry below; the part worth repeating here is the shape:
+**a green local suite is not the gate.** The ROADMAP's Phase 4 evidence block had recorded a run
+on a commit CI then rejected, and it now records the re-run on the fixed tree and says, in place,
+why it was rewritten.
+
+```
+CI run 48564300414 on 9c17486 (the merged HEAD):
+test (py3.13 + postgres 18)        pass   4m07s
+audit (pip-audit, both locks)      pass     29s
+secrets (gitleaks, full history)   pass      9s
+```
+
+PR #6 squash-merged as `f34aacd`. **Phase 4 is done.**
+
+### What shipped in Phase 5, in commit order
+
+| Commit | What |
+|---|---|
+| `fb62c40` | `docs`: FINISH_PLAN, the resumable record for the run to Phase 8 |
+| `43d897f` | `fix(test)`: make the statement-timeout test produce its slowness, not hope for it |
+| `d79dd0b` | `fix(ci)`: a third gitleaks allowlist entry, for the document that quotes the finding |
+| `1bbd78b` | `docs`: the CI race, the misdiagnosis before it, and the allowlist correction |
+| `b2ec5f5` | `docs`: ROADMAP evidence on the merged tree, README status |
+| `9c17486` | `docs`: tick Milestone 0 in FINISH_PLAN |
+| `a7f69ab` | `docs`: record the Phase 4b merge, open Milestone 1 |
+| `eb07d1a` | `test(phase5)`: the secret-leak guard |
+| `427318d` | `docs`: TESTING_METHODOLOGY |
+| `d7dca83` | `test(phase5)`: the route inventory fails for a route that ships unauthenticated |
+
+**One of those commits breaks a rule, and is left in place rather than rewritten.** `d7dca83` was
+made with `git add -A` and swept in three unrelated subjects: the route-inventory test its message
+describes, plus `tests/unit/test_owasp_mapping_doc.py` and a 120-line ROADMAP rewrite. That is
+exactly what the one-control-per-commit rule exists to prevent, and the commit cannot now be
+reverted or bisected down to one of its three parts. It was **not** rewritten, and the reason is
+that the rule about rewriting is stricter than the rule it broke: a rewrite needs the owner's
+permission even while local, and the cost of this error is a less useful history rather than lost
+or wrong work. Recorded here so the history is readable despite it. The lesson is small and
+concrete: `git add -A` is not a staging command, it is a "commit whatever happens to be lying
+around" command.
+
+### 1. The secret-leak guard (`tests/secret_leak_guard.py`)
+
+Promised since the Phase 2c-1 roadmap entry. Phase 1 of this project leaked a database password
+into pytest's output, and **it was found by a human reading a terminal.** `SecretStr` fixed the
+instance; this fixes the class — the detection gap, which is that the control which caught it was
+somebody's attention.
+
+It is a pytest plugin loaded from the **root** conftest, not opt-in per module: a guard each
+module had to enable would be absent exactly where nobody thought about it, which is where a leak
+happens. After every test phase it scans that phase's captured stdout/stderr/log sections **and**
+its failure report for the current value of `SECRET_KEY`, every database password and every
+database URL. The registry is the **union** of `.env` and the process environment, because
+locally the values are in the file and in CI they are environment variables with no `.env` on the
+runner at all.
+
+Three design points that are the actual content:
+
+**It reports names, never values.** A guard that quoted its evidence would be a second copy of
+the leak, in the one place everybody looks.
+
+**It suppresses the output it found the value in** — including the test's own failure report when
+that is where the value was. Detecting a leak and then letting pytest print the section anyway
+would be theatre. The cost is a lost traceback, and it is deliberate: the way to see it is to stop
+printing the secret, and the message says so.
+
+**Vacuity is the failure mode of a scanner**, so three things stand against it: a header on every
+run printing how many values are watched (counts only — `watching 12 value(s) under 12 name(s)`),
+a test asserting the registry built from the *real* environment contains `SECRET_KEY` and a
+database password, and three tests that drive a real pytest subprocess over a generated test
+which prints a throwaway secret and assert the run **fails**, that the name appears and that the
+value does not.
+
+#### Why a throwaway value and not the live key, stated because the brief asked for the probe
+
+The literal probe — print the real `SECRET_KEY` once, watch the guard fail, delete the test —
+**was deliberately not run.** It would put a real credential into a terminal and into this
+session's output, and this project's own rule then requires rotating it and saying so. So the
+probe would have cost a `SECRET_KEY` rotation to demonstrate once what the subprocess tests
+demonstrate on every commit with a value that authorises nothing. The registry test is what joins
+the two halves: it asserts the *real* secrets are the watched ones, and the subprocess runs assert
+that a watched secret in output fails the run.
+
+The real output of a failing run, with a throwaway value:
+
+```
+FAILED <tmp>/test_leaky.py::test_a_careless_test_prints_the_signing_key
+SECRET LEAK - the value of SECRET_KEY appears in the Captured stdout call of this test's call
+phase.
+---------------------------- Captured stdout call -----------------------------
+[suppressed by the secret-leak guard: this text contained the value of SECRET_KEY. The guard
+does not print it. Reproduce locally after fixing the leak.]
+================================ SECRET LEAKS =================================
+SECRET_KEY  in the Captured stdout call of <tmp>/test_leaky.py::test_a_careless... (call)
+
+Names only, by design. Rotate any real secret that reached a terminal or a CI log.
+1 failed in 0.08s
+```
+
+#### A bug in the guard's first version, and why it is a near-miss worth recording
+
+The first version hooked `pytest_runtest_logreport`, which fires when a report is **published**.
+The terminal reporter is one of that hook's consumers, so marking the report failed there was too
+late to change what the terminal had already counted. The run printed `SECRET LEAKS` above a
+cheerful **`1 passed`**:
+
+```
+================================ SECRET LEAKS =================================
+SECRET_KEY  in the Captured stdout call of ...::test_a_careless_test_prints_the_signing_key (call)
+SECRET_KEY  in the Captured stdout call of ...::test_a_careless_test_prints_the_signing_key (teardown)
+============================== 1 passed in 0.17s ==============================
+```
+
+**And its own test went green anyway.** The assertion was `result.ret != 0`, and the non-zero exit
+came from the `pytest_sessionfinish` safety net — so the belt passed while the braces did nothing.
+That is the exact argument the methodology document makes for counting *which* tests fail rather
+than noting *that* something failed: "the run failed" was true and was not enough. It is now a
+`pytest_runtest_makereport` wrapper, where the report is built.
+
+The same output shows the second bug: the leak was reported twice, for `call` and for `teardown`,
+because `item._report_sections` accumulates and the teardown report carries the call phase's
+captured sections too. The text is now suppressed every time it is seen — that is the point — but
+reported and failed on the **first** sighting only, or one careless `print` produces a FAILED and
+an ERROR for one mistake.
+
+A third, smaller one: the guard's messages used an em dash, the subprocess encoded stdout as
+cp1252, and pytester decodes as UTF-8 — `UnicodeDecodeError: 'utf-8' codec can't decode byte 0x97`.
+Runtime output is ASCII-only now. The docstrings keep their typography.
+
+### 2. `docs/TESTING_METHODOLOGY.md`
+
+The method rather than the results, in ten sections, built around one sentence: *a test that
+passes proves something about the test; it proves something about the control only once you have
+seen it fail for the right reason.* It covers the seven-step method and why step 5 (the positive
+test) is the one people skip; negative tests asserting the status **and** the side effect, with
+the two load-bearing details (`expire_all()`, and reading back through the application's own
+session); non-vacuity in three forms with the counts; the rolled-back fixture default and the one
+remaining reason to escalate to the owner's engine; the eight inventories and why two of them
+assert *equality* rather than containment; indistinguishability tested by comparing bytes and
+headers; concurrency tested with real threads **and** with the mechanism asserted separately; the
+three costs of running it, stated rather than minimised; **what the suite cannot prove**; and
+mutation testing, deferred with its scope.
+
+**Every test name in it was checked against the tree rather than written from memory, and four
+were wrong on the first pass**: the BOLA inventory's name, the audit inventory's name, the
+byte-identical login test (which moved to `test_deactivated_subject.py` in 4b), and the header
+inventory's response types — nine from four producers, not the seven I had guessed. Which turned
+out to be a preview of the next finding.
+
+### 3. The finding: `OWASP_MAPPING.md` cited a test that had not existed since Phase 4b
+
+Checking the Phase 5 DoD item *"every in-scope row links to at least one passing test"* by script
+rather than by eye found this:
+
+```
+cited in OWASP_MAPPING.md: 70
+test functions defined in tests/: 675
+cited names that are neither a test function nor a test module: 1
+  MISSING: test_the_three_failure_responses_are_byte_identical
+```
+
+The row for *"Login failures are indistinguishable"* — this project's headline API2 evidence —
+named a test that had been **moved and renamed in Phase 4b**. Nothing had gone red, because a
+document is not executed.
+
+**A stale citation is worse than a missing one.** A row naming a test that does not exist *reads
+as proof*, and the reader has no reason to go looking; an evidence table is most trusted exactly
+when it is stale. So the check is mechanical from here: `tests/unit/test_owasp_mapping_doc.py`
+asserts every test name the document cites is a test that exists, with its own
+"the scan is not vacuous" companion — same shape as `test_security_architecture_doc.py`, which
+already parses the permission matrices out of `SECURITY_ARCHITECTURE.md` and checks them against
+the code.
+
+That module also asserts the mapping never claims the system is secure, and **the first version of
+that check failed immediately — correctly, on a false positive.** It looked for the substring
+`"is secure"`, and the HSTS row legitimately contains *"send it when the request is secure" would
+key a control on attacker-controlled input*. A pattern that flags a correct explanation of why a
+control is built the way it is would be deleted by the next person to hit it, taking the real
+check with it. The pattern now requires the **system** as the subject, and it has a non-vacuity
+test carrying both the claims it must catch and the four innocent sentences it must not.
+
+### The DoD item that is NOT met, with its number
+
+`Every in-scope row in OWASP_MAPPING.md links to at least one passing test` — **not met**, and
+left unticked in the ROADMAP with the measurement rather than reworded into something it does
+satisfy. Of **122** rows marked ✅, **53** name at least one test function and **69** describe
+their evidence in prose instead (`"6 parametrised mass-assignment tests"`, `"27 tests"`, a module,
+a mechanism). Rewriting sixty-nine rows is a larger job than this narrowed phase.
+
+The first count said 52/70, from a script that read only each row's third cell while two rows
+carry a `|` inside their evidence text. Recorded because **a number in a definition of done is
+worth exactly as much as the thing that produced it.**
+
+Also not done, each with where it went: *the suite runs with one command against the lab* →
+deferred to **6b**, where the lab comes into existence. *Mutation testing* → **post-MVP**, with
+its four-module scope written into the ROADMAP. *`tests/security/` organised by Top 10 ID* →
+**dropped, not deferred**: the suite is organised by subject and `OWASP_MAPPING.md` is already the
+index from Top 10 ID to evidence, so a second organisation by the same taxonomy is a directory
+rename that tests nothing and a second place for the mapping to contradict itself.
+
+### Verification
+
+```
+.venv\Scripts\alembic.exe current               ->  0013 (head)
+.venv\Scripts\alembic.exe -x db=test current    ->  0013 (head)
+.venv\Scripts\alembic.exe check                 ->  No new upgrade operations detected.
+.venv\Scripts\ruff.exe check .                  ->  All checks passed!
+
+.venv\Scripts\python.exe -m pytest tests/unit/test_secret_leak_guard.py -q
+24 passed in 5.42s
+
+.venv\Scripts\python.exe -m pytest -v --durations=10
+1206 passed in 762.62s (0:12:42)        [exit 0; "SECRET LEAK" appears 0 times in the output]
+secret-leak guard: watching 12 value(s) under 12 name(s)
+
+1206 against 1177 at the end of Phase 4b: +24 for the guard, +4 for the mapping-document check,
++1 for the route-inventory non-vacuity test. The 12:42 wall time is slower than the 7:32 of the
+same suite yesterday and the cause is not this phase's tests (they account for ~35s of it): the
+run-to-run spread on this machine is about 2x, which the 4b entry already measured. CI is the
+gate and runs the full suite in about four minutes.
+```
+
+`pip-audit` was **not** re-run by hand: no dependency, pin or lock changed in this phase
+(`git diff main..HEAD -- pyproject.toml requirements.lock requirements-audit.lock` is empty). CI
+runs it on this PR and weekly.
+
+### What Phase 5 did not do
+
+**It did not test any control adversarially.** Nothing in this phase attacks the API; the guard
+attacks the *suite*. The first thing that attacks the API from outside is the Phase 6 CLI, and the
+deliberately vulnerable lab app is what will prove the CLI can find anything at all. Until then
+the standing claim applies to every control in this project: *the specific checks we ran did not
+find the specific issues they look for.*
+
+### Next
+
+**Milestone 2 — Phase 6a:** the CLI skeleton and `api_guard/target_scope.py`, which is the safety
+core of the whole tool. The first decision it needs is the one Phase 2d deferred to here: `httpx`
+or `httpx2` as a **runtime** dependency.
+
+---
+
+## 2026-12-09 — Phase 4b: HTTP hardening, deactivation as an operator act, and Phase 4 closed
 
 Phase 4b's four controls, the documentation for all of them, and the verification that closes
 Phase 4. One decision from the owner (history rewriting) is now a rule in `CLAUDE.md`. The branch

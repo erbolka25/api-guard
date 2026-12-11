@@ -10,6 +10,18 @@ from app.core import security
 from app.core.config import Settings
 from app.core.security import Argon2Params
 
+#: Plugins loaded for the whole suite.
+#:
+#: ``tests.secret_leak_guard`` (Phase 5) fails the run if the current value of SECRET_KEY, a
+#: database password or a database URL appears in any test's captured output or failure report.
+#: It is loaded here, from the ROOT conftest, deliberately: a guard that each test module had to
+#: opt into would be absent exactly where nobody thought about it, which is where a leak happens.
+#:
+#: ``pytester`` is pytest's own bundled plugin for running pytest inside a test. The guard's
+#: non-vacuity proof needs it - the only honest way to assert "a run in which a secret is printed
+#: FAILS" is to perform such a run - and it is not a new dependency: it ships with pytest.
+pytest_plugins = ["tests.secret_leak_guard", "pytester"]
+
 # Never connected to by unit tests: the engine is lazy and no unit test touches the DB.
 UNUSED_DB_URL = "postgresql+psycopg://unit:unit@127.0.0.1:1/unit"
 
