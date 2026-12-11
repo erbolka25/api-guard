@@ -362,7 +362,10 @@ def render_markdown(results: dict[str, object]) -> str:
         "",
         "## What this report is not",
         "",
-        str(results.get("limitation", LIMITATION)),
+        # `or`, not `.get(key, default)`: a results document whose `limitation` key is present
+        # and null would take the dict's own None as the value and print the string "None".
+        # The default only fires when the key is ABSENT, which is not the case this guards.
+        str(results.get("limitation") or LIMITATION),
         "",
     ]
 

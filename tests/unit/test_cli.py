@@ -1,0 +1,522 @@
+"""The command line: exit codes, the refusal path, and what the report always says.
+
+`main()` returns an exit code and takes its streams as arguments, so every test here reads what
+the command actually printed instead of capturing the process's stdout and hoping nothing else
+wrote to it.
+
+Two tests open a real socket, and both are **loopback only**: one serves a 200 from a throwaway
+`http.server` on 127.0.0.1 so the whole path - scope resolution, the client, the JSON results -
+runs once against a real connection, and one points the tool at a closed loopback port to prove
+"nothing answered" exits cleanly. Nothing in this file resolves or contacts any other host.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import socket
+import threading
+from datetime import UTC, date, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from api_guard import __version__
+from api_guard.cli import (
+    DEFAULT_TARGET,
+    EXIT_FINDINGS,
+    EXIT_OK,
+    EXIT_OUT_OF_SCOPE,
+    EXIT_SERVICE_UNAVAILABLE,
+    EXIT_USAGE,
+    LIMITATION,
+    PLANNED_CHECKS,
+    main,
+    render_markdown,
+)
+
+
+def run(*argv: str) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(list(argv), stdout=out, stderr=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+# ----------------------------------------------------------------------------- exit codes
+
+
+def test_the_five_exit_codes_are_distinct() -> None:
+    """Refusing a host, finding nothing listening, and finding something are three different
+    facts, and a CI job that treated them alike would eventually read a refusal as a pass.
+    Asserted as a set too, so collapsing two of them is a red test."""
+    codes = [EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_OUT_OF_SCOPE, EXIT_SERVICE_UNAVAILABLE]
+    assert codes == [0, 1, 2, 3, 4]
+    assert len(set(codes)) == 5
+
+
+def test_a_usage_error_is_argparses_own_exit_code() -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["no-such-command"], stdout=io.StringIO(), stderr=io.StringIO())
+    assert exit_info.value.code == EXIT_USAGE
+
+
+def test_no_subcommand_is_a_usage_error() -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main([], stdout=io.StringIO(), stderr=io.StringIO())
+    assert exit_info.value.code == EXIT_USAGE
+
+
+def test_the_version_is_the_installed_distributions(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == EXIT_OK
+    assert capsys.readouterr().out.strip() == f"api-guard {__version__}"
+    assert __version__ != "0.0.0+unknown", "the package is not installed in this environment"
+
+
+# ---------------------------------------------------------------------------- scope show
+
+
+def test_scope_show_prints_the_profile_the_hosts_and_the_budget(tmp_path: Path) -> None:
+    code, out, err = run("scope", "show", "--scope-file", str(tmp_path / "absent.toml"))
+    assert code == EXIT_OK
+    assert "profile: local-lab" in out
+    assert "every resolved address must be loopback: True" in out
+    assert "redirects are followed: False" in out
+    assert "127.0.0.1" in out and "localhost" in out and "::1" in out
+    assert "at most 300 requests, at most 5/second, 5s per request" in out
+    assert "(absent, which is the normal state" in out
+    assert err == ""
+
+
+def test_scope_show_lists_the_entries_of_a_scope_file(tmp_path: Path) -> None:
+    path = tmp_path / "scope.toml"
+    path.write_text(
+        """
+        [[target]]
+        base_url = "http://127.0.0.1:8001"
+        authorized_by = "the repository owner"
+        purpose = "the deliberately vulnerable lab app"
+        expires = "2099-01-31"
+        """,
+        encoding="utf-8",
+    )
+    code, out, _ = run("scope", "show", "--scope-file", str(path))
+    assert code == EXIT_OK
+    assert "(1 entry)" in out
+    assert "http://127.0.0.1:8001" in out
+    assert "the repository owner" in out
+    assert "the deliberately vulnerable lab app" in out
+
+
+def test_scope_show_refuses_an_unusable_scope_file(tmp_path: Path) -> None:
+    path = tmp_path / "scope.toml"
+    path.write_text("not = = toml", encoding="utf-8")
+    code, _, err = run("scope", "show", "--scope-file", str(path))
+    assert code == EXIT_OUT_OF_SCOPE
+    assert "refused:" in err
+
+
+def test_scope_show_resolves_a_loopback_target_without_contacting_it(tmp_path: Path) -> None:
+    code, out, _ = run(
+        "scope", "show", "--scope-file", str(tmp_path / "absent.toml"), "--target", DEFAULT_TARGET
+    )
+    assert code == EXIT_OK
+    assert f"{DEFAULT_TARGET} is IN SCOPE" in out
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://example.com",
+        "http://10.0.0.5:8000",
+        "http://169.254.169.254",
+        "http://127.0.0.1@evil.example/",
+        "file:///etc/passwd",
+    ],
+)
+def test_scope_show_reports_an_out_of_scope_target_as_refused(tmp_path: Path, target: str) -> None:
+    code, _, err = run(
+        "scope", "show", "--scope-file", str(tmp_path / "absent.toml"), "--target", target
+    )
+    assert code == EXIT_OUT_OF_SCOPE
+    assert "REFUSED" in err
+
+
+# ------------------------------------------------------------------------- inspect-openapi
+
+
+def openapi_document() -> dict[str, object]:
+    return {
+        "openapi": "3.1.0",
+        "info": {"title": "API Guard", "version": "0.1.0"},
+        "paths": {
+            "/api/v1/health": {"get": {"responses": {}}},
+            "/api/v1/notes": {"get": {"responses": {}}, "post": {"responses": {}}},
+            "/api/v1/notes/{note_id}": {
+                "get": {"responses": {}},
+                "patch": {"responses": {}},
+                "delete": {"responses": {}},
+                "parameters": [],
+            },
+        },
+    }
+
+
+def test_inspect_openapi_counts_and_lists_the_operations(tmp_path: Path) -> None:
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    code, out, _ = run("inspect-openapi", str(path))
+    assert code == EXIT_OK
+    assert "title:      API Guard" in out
+    assert "paths:      3" in out
+    assert "operations: 6" in out, "a non-method key such as 'parameters' was counted"
+    assert "DELETE  /api/v1/notes/{note_id}" in out
+    assert "Phase 6b" in out, "the inventory must say what it does not yet check"
+
+
+def test_inspect_openapi_reads_the_real_applications_schema(tmp_path: Path) -> None:
+    """Run against this project's own OpenAPI document rather than a fixture only.
+
+    A parser tested solely against a document the test wrote is a parser tested against the
+    test's idea of OpenAPI. FastAPI's output is the shape it will actually meet.
+    """
+    from app.main import create_app
+
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(create_app().openapi()), encoding="utf-8")
+    code, out, _ = run("inspect-openapi", str(path))
+    assert code == EXIT_OK
+    assert "GET     /api/v1/health" in out
+    assert "POST    /api/v1/auth/login" in out
+
+
+def test_inspect_openapi_opens_no_socket_and_takes_no_url(tmp_path: Path) -> None:
+    """A path only, deliberately: fetching a schema would be a request, and a request needs a
+    resolved target and a budget."""
+    code, _, err = run("inspect-openapi", "http://127.0.0.1:8000/openapi.json")
+    assert code == EXIT_USAGE
+    assert "cannot read" in err
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("not json at all", "not valid JSON"),
+        ('{"info": {}}', "no 'paths' object"),
+        ('{"paths": []}', "no 'paths' object"),
+    ],
+)
+def test_inspect_openapi_refuses_a_document_it_cannot_use(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    path = tmp_path / "doc.json"
+    path.write_text(body, encoding="utf-8")
+    code, _, err = run("inspect-openapi", str(path))
+    assert code == EXIT_USAGE
+    assert expected in err
+
+
+# ------------------------------------------------------------------------------ test-local
+
+
+@pytest.mark.parametrize(
+    "target", ["http://example.com", "http://192.168.1.10:8000", "http://127.0.0.1:8000/api"]
+)
+def test_test_local_refuses_an_out_of_scope_target_before_opening_a_socket(
+    tmp_path: Path, target: str
+) -> None:
+    code, out, err = run(
+        "test-local",
+        "--target",
+        target,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+    )
+    assert code == EXIT_OUT_OF_SCOPE
+    assert err.startswith("refused:")
+    assert out == "", "a refused run must produce no results document"
+
+
+def test_test_local_refuses_a_budget_above_the_ceiling(tmp_path: Path) -> None:
+    code, _, err = run(
+        "test-local", "--max-requests", "100000", "--scope-file", str(tmp_path / "absent.toml")
+    )
+    assert code == EXIT_USAGE
+    assert "usage error:" in err
+
+
+def closed_loopback_port() -> int:
+    """A port on 127.0.0.1 with nothing listening: bound to learn the number, then released."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_test_local_exits_cleanly_when_nothing_is_listening(tmp_path: Path) -> None:
+    """Exit 4, a sentence, and no traceback. A stack trace here would make a fact about the
+    operator's machine look like a bug in this tool."""
+    port = closed_loopback_port()
+    code, out, err = run(
+        "test-local",
+        "--target",
+        f"http://127.0.0.1:{port}",
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+    )
+    assert code == EXIT_SERVICE_UNAVAILABLE
+    assert "the target did not answer" in err
+    assert "Nothing was checked" in err
+    assert "Traceback" not in err and "Traceback" not in out
+    assert out == ""
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Answers 200 on /api/v1/health and 404 elsewhere. Not the application: a stand-in whose
+    only job is to be a real socket on 127.0.0.1."""
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's naming
+        body = b'{"status":"ok"}'
+        self.send_response(200 if self.path == "/api/v1/health" else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return  # keep the test's output clean
+
+
+@pytest.fixture
+def loopback_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_test_local_writes_a_results_document_against_a_real_loopback_target(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    out_path = tmp_path / "results.json"
+    code, out, err = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--out",
+        str(out_path),
+    )
+    assert code == EXIT_OK, err
+    assert f"written to {out_path}" in out
+
+    results = json.loads(out_path.read_text(encoding="utf-8"))
+    assert results["tool"] == {"name": "api-guard", "version": __version__}
+    assert results["profile"] == "local-lab"
+    assert results["target"] == loopback_server
+    assert results["scope_entry"]["source"] == "built-in"
+    assert results["reachability"] == {
+        "path": "/api/v1/health",
+        "status_code": 200,
+        "reachable": True,
+    }
+    assert results["requests_made"] == 1
+    assert results["findings"] == []
+    assert results["limitation"] == LIMITATION
+    assert datetime.fromisoformat(results["started_at"]).tzinfo is not None
+
+
+def test_a_results_document_names_every_check_that_did_not_run(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    """A report whose 'Not tested' section is empty reads as a report in which everything was
+    tested. The 6b checks are listed by name from 6a onwards for exactly that reason."""
+    code, _, _ = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--out",
+        str(tmp_path / "results.json"),
+    )
+    assert code == EXIT_OK
+    results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    not_tested = {item["check"] for item in results["not_tested"]}
+    assert not_tested == {name for name, _ in PLANNED_CHECKS}
+    assert len(not_tested) == 10
+    assert all(item["reason"] for item in results["not_tested"])
+
+
+def test_test_local_writes_to_stdout_when_no_out_is_given(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    code, out, _ = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+    )
+    assert code == EXIT_OK
+    assert json.loads(out)["target"] == loopback_server
+
+
+# ---------------------------------------------------------------------------------- report
+
+
+def results_fixture(**overrides: object) -> dict[str, object]:
+    document: dict[str, object] = {
+        "tool": {"name": "api-guard", "version": "0.1.0"},
+        "profile": "local-lab",
+        "target": "http://127.0.0.1:8000",
+        "scope_entry": {
+            "base_url": "http://127.0.0.1:8000",
+            "authorized_by": "built-in (loopback)",
+            "purpose": "the local reference API or the local lab",
+            "expires": None,
+            "source": "built-in",
+        },
+        "started_at": datetime(2026, 12, 11, 9, 0, tzinfo=UTC).isoformat(),
+        "finished_at": datetime(2026, 12, 11, 9, 0, 3, tzinfo=UTC).isoformat(),
+        "budget": {
+            "max_requests": 300,
+            "max_requests_per_second": 5.0,
+            "timeout_seconds": 5.0,
+        },
+        "requests_made": 1,
+        "reachability": {"path": "/api/v1/health", "status_code": 200, "reachable": True},
+        "limitation": LIMITATION,
+        "findings": [],
+        "not_tested": [{"check": "cors-preflight", "reason": "Phase 6b"}],
+    }
+    document.update(overrides)
+    return document
+
+
+def write_results(tmp_path: Path, **overrides: object) -> Path:
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(results_fixture(**overrides)), encoding="utf-8")
+    return path
+
+
+def test_the_markdown_header_carries_everything_a_reader_needs_to_size_the_run() -> None:
+    rendered = render_markdown(results_fixture())
+    for required in (
+        "api-guard 0.1.0",
+        "local-lab",
+        "http://127.0.0.1:8000",
+        "built-in (loopback)",
+        "2026-12-11T09:00:00+00:00",
+        "1 of 300",
+        "cap 5.0/s",
+        "5.0s per request",
+    ):
+        assert required in rendered, f"the report header omits {required!r}"
+
+
+def test_every_report_carries_the_limitation_paragraph() -> None:
+    assert LIMITATION in render_markdown(results_fixture())
+
+
+def test_the_limitation_paragraph_is_printed_even_if_the_results_omit_it() -> None:
+    """There is no flag to suppress it and no input that drops it. A report that can be produced
+    without the sentence saying what it is not is a report that will be."""
+    assert LIMITATION in render_markdown(results_fixture(limitation=None))
+
+
+def test_no_report_ever_claims_the_system_is_secure() -> None:
+    """The project's standing honesty rule, mechanised. The only true statement is that the
+    specific checks we ran did not find the specific issues they look for."""
+    rendered = render_markdown(results_fixture()).lower()
+    for forbidden in (
+        "is secure",
+        "fully secure",
+        "no vulnerabilities",
+        "passed the security",
+    ):
+        assert forbidden not in rendered, f"a report claimed {forbidden!r}"
+    assert "not a clean bill of health" in rendered
+
+
+def test_an_empty_findings_list_is_reported_as_nothing_found_and_not_as_nothing_wrong() -> None:
+    rendered = render_markdown(results_fixture())
+    assert "None of the checks that ran produced a finding" in rendered
+    assert "## Not tested" in rendered
+    assert "cors-preflight" in rendered
+
+
+def test_the_report_exits_one_when_there_is_a_finding(tmp_path: Path) -> None:
+    path = write_results(tmp_path, findings=["something was confirmed"])
+    code, out, _ = run("report", "--input", str(path))
+    assert code == EXIT_FINDINGS
+    assert "something was confirmed" in out
+
+
+def test_the_report_exits_zero_when_there_is_none(tmp_path: Path) -> None:
+    code, _, _ = run("report", "--input", str(write_results(tmp_path)))
+    assert code == EXIT_OK
+
+
+def test_the_report_can_be_written_as_json(tmp_path: Path) -> None:
+    code, out, _ = run("report", "--input", str(write_results(tmp_path)), "--format", "json")
+    assert code == EXIT_OK
+    assert json.loads(out)["target"] == "http://127.0.0.1:8000"
+
+
+def test_the_report_can_be_written_to_a_file(tmp_path: Path) -> None:
+    destination = tmp_path / "nested" / "report.md"
+    code, out, _ = run(
+        "report", "--input", str(write_results(tmp_path)), "--out", str(destination)
+    )
+    assert code == EXIT_OK
+    assert f"written to {destination}" in out
+    assert LIMITATION in destination.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"), [("not json", "not valid JSON"), ("[1, 2]", "does not hold a results")]
+)
+def test_the_report_refuses_an_input_it_cannot_use(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    path = tmp_path / "input.json"
+    path.write_text(body, encoding="utf-8")
+    code, _, err = run("report", "--input", str(path))
+    assert code == EXIT_USAGE
+    assert expected in err
+
+
+def test_the_report_refuses_a_missing_input(tmp_path: Path) -> None:
+    code, _, err = run("report", "--input", str(tmp_path / "absent.json"))
+    assert code == EXIT_USAGE
+    assert "cannot read" in err
+
+
+def test_an_expired_scope_entry_refuses_the_run_through_the_cli(tmp_path: Path) -> None:
+    """The expiry is not advisory, and the path from a stale file to a refused run is tested
+    end to end rather than only in the resolver."""
+    yesterday = date(2000, 1, 1).isoformat()
+    path = tmp_path / "scope.toml"
+    path.write_text(
+        f"""
+        [[target]]
+        base_url = "http://lab.test:8001"
+        authorized_by = "the repository owner"
+        purpose = "the lab, last year"
+        expires = "{yesterday}"
+        """,
+        encoding="utf-8",
+    )
+    code, _, err = run(
+        "test-local", "--target", "http://lab.test:8001", "--scope-file", str(path)
+    )
+    assert code == EXIT_OUT_OF_SCOPE
+    assert "authorised until 2000-01-01" in err
