@@ -1342,6 +1342,48 @@ body limit are one piece of work with one owner, and the right artifact is a dep
 that a smoke test can verify from outside - which is something a Phase 6 CLI check could do and
 no unit test can.
 
+### R15 - The scope control resolves, and then the HTTP client resolves again (ACCEPTED, Phase 6a)
+
+**What it is.** `api_guard/target_scope.py` resolves a target's host name and refuses unless
+**every** address it answers with is loopback. It then hands the HTTP client a base URL, and the
+client resolves the name a second time when it opens the connection. Between those two lookups
+there is a window: a name whose DNS answer changes in that instant passes the check as loopback
+and connects to something else. That is DNS rebinding, applied to this tool rather than to a
+browser.
+
+**Why it is not closed.** Closing it properly means pinning the address the check approved and
+connecting to the **literal**, while still sending the original name in the `Host` header - a
+custom transport, a second code path for TLS verification against a name that is not the one
+being dialled, and a new way for the tool to be wrong about where it is pointing. That is a
+larger and more delicate mechanism than the gap it closes, in a package whose whole argument is
+that its surface is small enough to read.
+
+**What makes the gap small rather than interesting**, which is the reason it is acceptable at all:
+
+- **The ordinary path performs no DNS.** The built-in default target is `http://127.0.0.1:8000`,
+  an IP literal, and `_addresses()` returns a literal as itself without calling the resolver. No
+  lookup means no window. The same is true of `::1` and of every scope entry written as an
+  address.
+- **A *name* can only enter through a scope-file entry** that a person wrote down, signed, dated
+  and gave a purpose, in a file that is `.gitignore`d and therefore local to one machine. An
+  attacker who can add an entry to it already has write access to the operator's disk.
+- **The profile still applies to that entry**, so even a signed name has to resolve entirely to
+  loopback at check time. The window is between a passing check and the connection, not around
+  the check.
+- **The blast radius is one request from a localhost-only diagnostic tool with a 300-request
+  budget and no credentials of the operator's.** It is not an unauthenticated server-side request
+  forgery against an internal network.
+
+**What would make it interesting**, and therefore the revisit condition: a scope entry naming a
+host **somebody else** controls the DNS for. That is the first configuration in which the window
+has an attacker who can time it, and under the one profile this tool has it cannot be authorised
+anyway - which is the current mitigation stated as a rule rather than as a hope.
+
+**Revisit when** the CLI is ever pointed at a target named rather than addressed, outside one
+operator's machine. At that point the correct fix is address pinning in the transport, and it
+should be written then, for that case, with its own tests - the same argument decision D16 makes
+about an exemption mechanism with no user.
+
 ## 9. Recorded hardening, not scheduled
 
 Items the owner has looked at and deliberately deferred. They are here rather than in the roadmap
