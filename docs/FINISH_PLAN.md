@@ -241,6 +241,13 @@ an anchor failed. Fixed by `a5a6b46`, which says so, rather than by `git commit 
 argument about the development log applies to a commit message too. Patch scripts in this session
 now assert every anchor before writing any.
 
+**CI found a gap older than the phase.** The first run on PR #8 failed
+`test_the_version_is_the_installed_distributions`: the workflow installed `requirements.lock` and
+**never installed the project**, so no distribution metadata existed on the runner and nothing in
+CI had ever exercised the packaging metadata, in any phase since 2d. Fixed with
+`pip install --no-deps -e .`, plus the entry-point test the gap had allowed, probed twice — one
+assertion at a time.
+
 `1365 passed in 395.51s (0:06:35)`, ruff clean, both DBs at `0013 (head)`, `alembic check` clean, `pip-audit` clean on both
 locks, and the tool run end to end against the live local API (exit 0), a closed loopback port
 (exit 4) and an external host (exit 3, no lookup).

@@ -310,6 +310,65 @@ moment the answer could change rather than to wait for CI to say so afterwards:
 
 The full-suite figure and the CI run on the merge commit are in the PR and in `FINISH_PLAN.md`.
 
+### CI found something older and larger than this phase: it never installed the project
+
+The first CI run on PR #8 failed, and the failure was correct:
+
+```
+FAILED tests/unit/test_cli.py::test_the_version_is_the_installed_distributions
+E   AssertionError: the package is not installed in this environment
+E   assert '0.0.0+unknown' != '0.0.0+unknown'
+1 failed, 1364 passed in 173.30s (0:02:53)
+```
+
+**`.github/workflows/ci.yml` installed `requirements.lock` and never installed the project.** The
+suite imported `app` and `api_guard` only because pytest puts the rootdir on `sys.path`, so no
+distribution metadata existed on the runner, `importlib.metadata.version("api-guard")` raised
+`PackageNotFoundError`, and `__version__` fell through to its honest fallback — which the new test
+refuses to accept.
+
+The finding is not about this phase. **Nothing in CI has ever exercised the packaging metadata**,
+in any phase since 2d. A broken `[project.scripts]`, a package missing from
+`[tool.setuptools.packages.find]`, or a `pyproject.toml` that simply would not build would all
+have gone green, and would have been discovered by a human running `pip install -e .`. It only
+surfaced now because Phase 6a is the first phase that ships something whose *installation* is part
+of the deliverable.
+
+Fixed by installing the project the way the README's own step 1 does — `pip install --no-deps -e .`
+after the lock, because the dependencies are already there. The test was never a candidate for
+being weakened: a report prints its tool version as the provenance of its own results, and
+`0.0.0+unknown` is a legitimate state for a bare source tree but not one CI should run the suite
+in.
+
+The gap also allowed a missing test, now added:
+`test_the_console_script_entry_point_is_declared_and_resolves` reads the installed distribution's
+`console_scripts`, asserts the set is exactly `{"api-guard"}` and the target exactly
+`api_guard.cli:run`, and **loads** it. By metadata rather than by shelling out, which would have
+depended on PATH.
+
+It was probed **twice, one assertion at a time**, by editing `pyproject.toml`, reinstalling and
+running the one test:
+
+```
+api-gaurd = "api_guard.cli:main"   (a typo'd name)
+  E  AssertionError: the declared console scripts changed: ['api-gaurd']   1 failed in 0.41s
+api-guard = "api_guard.cli:main"   (right name, wrong target)
+  E  AssertionError: assert 'api_guard.cli:main' == 'api_guard.cli:run'    1 failed in 0.37s
+(restored, reinstalled)                                                    1 passed in 0.14s
+```
+
+Separate probes because the first one changed the name *and* the target, so the name assertion
+fired first and the target assertion was still unproved. One probe, two assertions, one of them
+untested is exactly the vacuity this project keeps finding in its own work.
+
+**And the probe corrupted a file on its first attempt, which is worth recording.** It wrote
+`pyproject.toml` through PowerShell's `Set-Content -Encoding utf8`, which prepends a **UTF-8 BOM**,
+and `pip` answered `ERROR: pyproject.toml: Invalid statement (at line 1, column 1)`. Restored from
+a copy and rewritten through `pathlib`. The BOM hazard this phase documented for
+`requirements.lock` turns out to be one `Set-Content` away from every file in this repository — and
+the second lesson is the same as the patch-script one: **the shell is where this session's
+mistakes came from, not the Python.**
+
 ### What Phase 6a did not do, so it is not read as more than it is
 
 **It built no check and therefore found nothing.** `api-guard test-local` sends one request. The
