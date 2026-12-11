@@ -22,9 +22,17 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 1 — Phase 5 (minimal).** All code and docs done and verified locally
-(`1206 passed in 762.62s`, ruff clean, zero secret leaks). Remaining: open the PR, CI green,
-merge (1.6).
+**Milestone 2 — Phase 6a (the CLI skeleton and the target scope).** Milestone 1 is closed: PR #7
+merged as `61da9fc` after its P4 conditions were **re-verified on this session's clock** rather
+than taken from the previous session's note (`1206 passed in 429.52s`, exit 0; ruff clean; both
+databases `0013 (head)`; `alembic check` clean; all three CI checks green on the exact HEAD
+`290c093`).
+
+Branch `phase-6a` exists and is pushed. The previous session wrote `target_scope.py`,
+`http_client.py` and `cli.py` **outside the repository** and ended before committing them; they
+were found in that session's scratchpad, read line by line, and committed **as found** in
+`a62b015` so that the recovery is visible in the history rather than folded into a feature diff.
+Working through 2.2 onwards from there.
 
 ## BLOCKED
 
@@ -75,10 +83,10 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 1.4 `docs/TESTING_METHODOLOGY.md`, linked from `README.md`
 - [x] 1.5 ROADMAP: mutation testing deferred to post-MVP with its scope, as the owner's decision;
       the rest of the original Phase 5 DoD reconciled honestly against the minimal scope
-- [ ] 1.6 Docs, CI green, merged
+- [x] 1.6 Docs, CI green, merged
 
 ### Milestone 2 — Phase 6a: CLI skeleton and target scope (the safety core)
-- [ ] 2.1 Branch `phase-6a`
+- [x] 2.1 Branch `phase-6a`
 - [ ] 2.2 HTTP client decision for the CLI (httpx vs httpx2) as a **runtime** dependency, with
       provenance and reasoning; locks regenerated without a BOM
 - [ ] 2.3 `api-guard` entry point, `argparse` only: `inspect-openapi`, `test-local`, `report`,
@@ -140,6 +148,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 | Phase | PR | HEAD merged | Merge commit | Date |
 |---|---|---|---|---|
 | 4b | #6 | `9c17486` | `f34aacd` | 2026-12-10 |
+| 5 | #7 | `290c093` | `61da9fc` | 2026-12-11 |
 
 ---
 
