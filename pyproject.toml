@@ -51,14 +51,40 @@ dependencies = [
     # `jpadilla/pyjwt`, workflow `pypi-package.yml`, environment `release-pypi`; the wheel we
     # installed hashes to the attested subject digest.
     "pyjwt==2.15.1",
+    # The HTTP client for the api-guard CLI (decision D17, 2026-12-11). A RUNTIME dependency
+    # from Phase 6a onwards, where before Phase 6a it was a test-only extra for Starlette's
+    # TestClient. The decision was recorded as open in docs/ROADMAP.md as "httpx vs httpx2";
+    # the real question turned out to be one client or two, because httpx is NOT installed here
+    # and choosing it would add a second HTTP stack beside the one every environment already has.
+    # Promoting httpx2 adds THREE packages to the runtime set - httpx2, httpcore2, truststore -
+    # and ZERO to requirements.lock, which already carries all three (pip freeze of this venv is
+    # byte-identical to the lock, checked 2026-12-11). Reasoning, the standard-library option and
+    # the residual risk: docs/DEVELOPMENT_LOG.md 2026-12-11.
+    # Provenance re-checked 2026-12-11 against the PyPI integrity endpoint, because a dev-only
+    # package becoming a runtime one in a security tool is a new risk decision, not an inherited
+    # one: PyPI attestation on BOTH the wheel and the sdist -> GitHub `pydantic/httpx2`, workflow
+    # `publish.yml`, environment `pypi`; the attested wheel subject digest
+    # sha256:f05c13aade4c45dbf1c9060647a1058f0acad62398fad96e741269edb33d46f5 is the digest PyPI
+    # serves for that file. Its two new transitive packages are attested too: httpcore2 2.16.2
+    # from the same repository and workflow, truststore 0.10.5 from `sethmlarson/truststore`
+    # (`deploy.yml`).
+    "httpx2==2.16.2",
 ]
+
+# The CLI is installed as a command by `pip install -e .`, so `api-guard` and
+# `python -m api_guard.cli` are the same code path and the tests exercise `main()` directly.
+# `cli:run` rather than `cli:main`: `main()` RETURNS an exit code instead of calling sys.exit,
+# which is what lets a test read the code and the streams instead of catching SystemExit; `run()`
+# is the three-line shim that turns the return value into a process exit status.
+[project.scripts]
+api-guard = "api_guard.cli:run"
 
 [project.optional-dependencies]
 dev = [
-    # Used by Starlette's TestClient (preferred over httpx since Starlette 1.2).
-    # Test-only. Provenance checked 2026-11-24: published from pydantic/httpx2 via GitHub
-    # Actions (see docs/DEVELOPMENT_LOG.md).
-    "httpx2==2.16.2",
+    # httpx2 used to be listed here, test-only, for Starlette's TestClient. It is a RUNTIME
+    # dependency as of D17 (see above) and is deliberately NOT repeated here: two declarations
+    # of one fact are two things that can disagree, and the one that would rot is the copy whose
+    # version nothing installs from.
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
