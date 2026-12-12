@@ -1846,11 +1846,50 @@ file under `lab/`. Decisions D19 (superseded, struck through rather than deleted
 | transport · dependencies | Not tested, with reasons | Not tested, with reasons |
 | | 22 requests, 0 findings, **exit 0** | 23 requests, 6 findings, **exit 1** |
 
-### Phase 6c — Reporting and the CI self-check ⚪
+### Phase 6c — Reporting and the CI self-check ✅ Done
 
 **Deliverable:** `report_generator.py` with one finding model, Markdown and JSON output, the JSON
 validated against a committed JSON Schema, redaction with a non-vacuity proof, two sample reports
 committed, and a CI job that runs the tool against the lab.
+
+**DoD:**
+- [x] **One document model for both commands.** `test-local` and `audit-dependencies` built two
+  overlapping dictionaries inline in `cli.py`; there is now one `ResultsDocument` with `run_kind`
+  saying which produced it, and the target-only fields **absent** rather than zeroed on a
+  dependency audit - a zero request count on a run that never had a target is a true number that
+  reads as a false claim.
+- [x] **The JSON Schema is committed and asserted current.** `docs/report.schema.json` is
+  *generated* from the model, and `tests/unit/test_report_schema.py` compares the committed bytes
+  with what the model produces, so editing the model without regenerating is a red test. The same
+  arrangement as `docs/openapi.json` and the permission matrix.
+  **The honest limit is written into the module and the test:** the tool validates against the
+  *model*, and the file is true of the model because a test says so. That is not the same claim as
+  a validator reading the file at runtime, and a `jsonschema` dependency was rejected - it would
+  add a runtime dependency to a tool whose argument for being safe to own is a small surface, and
+  it would make the file a second authority. See **D23**.
+- [x] **Redaction over the whole document, with a non-vacuity proof.** `redact_document` walks
+  every string at any depth; pattern rules run before literal values, because the leak this
+  exists for is the one where nobody knew the value to look for. The proof is parametrised over
+  **every string leaf a document can hold** (46 cases, enumerated at import from a real document)
+  rather than over the fields a test author would think of. Probed twice: breaking the walker so
+  it skips lists turns 24 cases red, and deleting the `authorization header` rule turns exactly
+  one red - which it did **not** before this phase, a gap the probe found.
+- [x] **The report header carries version, target, scope entry, timestamps, request count against
+  the budget, the write record and the redaction state**, plus the limitation paragraph with no
+  flag to suppress it. The renderer falls back to the canonical sentence, so no document and no
+  caller can produce a report without it.
+- [x] **Two sample reports committed**, as real output: `docs/samples/`, the reference API
+  (7 Passed, 0 findings, exit 0) and the lab (3 Confirmed, 6 findings, exit 1). Three properties
+  keep them honest - each validates against the model, each Markdown file is byte-for-byte what
+  the renderer produces from its own JSON (so a hand edit is a red test), and the pair still shows
+  the control group Passing against both targets.
+- [x] **CI job `api-guard self-check`**, the only job that runs the installed binary over a real
+  socket, with `actions/upload-artifact` pinned by commit SHA. **Exit 1 is the pass condition**:
+  a green run is one in which the tool found the three planted bugs, and exit 0 would mean it had
+  gone blind. It asserts the saved *document* rather than the terminal output, and the scope
+  control's refusal of an external target (exit 3) before any target exists.
+  **It is not a required status check** - branch protection requires three (D8) and adding a
+  fourth is the owner's call, so a red self-check does not block a merge today.
 
 ## Phase 7 — Security review ⚪
 

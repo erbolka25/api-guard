@@ -102,9 +102,9 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5**,
-**Phase 6a** and **Phase 6b** are done. Phase 6c — the report generator, its committed JSON
-Schema and a CI job that runs the tool against the lab — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5** and
+**all of Phase 6** are done. Phase 7 — the ASVS review and supply-chain hardening (hash-pinned
+locks installed with `--require-hashes`) — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
 secret-leak guard, the testing methodology and two document checks — and the ROADMAP leaves three
 of its original definition-of-done items **unticked with their measurements**, which is what an
 honest checkbox looks like when the scope changes. Full detail, including every definition-of-done
@@ -144,7 +144,8 @@ is detecting which application it was pointed at.
 | 5 | The secret-leak guard, `TESTING_METHODOLOGY.md`, and a mechanical check that the evidence table cites tests that exist — **narrowed scope**, with the dropped items named in the ROADMAP | ✅ |
 | 6a | The CLI's safety core and **no checks**: loopback-only resolution of every address a target name answers with, a signed-and-dated scope file that cannot exempt an external host, a request budget and rate cap inside the client, and redirects reported but never followed | ✅ |
 | 6b | The checks, and the lab that proves they work: offline OpenAPI checks, live cross-tenant and mass-assignment scenarios asserting the **side effect** as well as the status, configuration and response-hygiene checks, a `pip-audit` wrapper kept deliberately outside a target run, and a **stand-alone** deliberately vulnerable application — no database, no shared configuration, no import from `app` — with **exactly three** planted bugs, each paired with the check that must find it | ✅ |
-| 6c–8 | The report generator and its committed JSON Schema, a CI job running the tool against the lab, security review and supply-chain hardening, documentation | ⚪ |
+| 6c | Reporting: one document model for both commands, a **generated** and byte-for-byte asserted [JSON Schema](docs/report.schema.json), redaction over the **whole** document with its coverage proved field by field, two [sample reports](docs/samples/) that are real output, and a CI job that runs the installed binary against the lab and **requires it to find the planted bugs** | ✅ |
+| 7–8 | Security review against ASVS 5.0, supply-chain hardening (hash-pinned locks), the study guide and the final documentation pass | ⚪ |
 
 ### What works today
 
@@ -308,7 +309,10 @@ reviewable should not buy coloured help with a dependency tree.
   **These checks WRITE to the target** — see the warning below
 - `api-guard audit-dependencies` — `pip-audit` over both committed locks. A command of its own,
   because it is the only check that talks to a host other than the target
-- `api-guard report --input <results.json>` — Markdown or JSON
+- `api-guard report --input <results.json>` — Markdown or JSON, validated against the
+  committed [JSON Schema](docs/report.schema.json) before it renders: a document that does not
+  validate is a usage error, because a half-understood document renders a half report with the
+  missing half invisible. `--schema` prints the schema itself
 
 **The live checks write to the target, and the tool says so before it does.** They register two
 throwaway accounts through the public registration endpoint and give each a workspace and one
@@ -358,7 +362,7 @@ What makes it safe to own, each with the threat it addresses:
 - `GET /api/v1/health` and the readiness probe
 - The application connects to PostgreSQL as a role that **owns nothing and can create nothing**, holds `INSERT` and `SELECT` only on the audit table, and it **asks the database to confirm that at start-up** rather than trusting the setup script — refusing to serve in production if the answer is wrong
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
-- `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
+- `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the four jobs.
 
 Phase 6b added the first thing in this project that tests a control **adversarially** —
 Phases 0–6a tested each control with the inputs its author thought of. Measured, both directions,
@@ -372,8 +376,11 @@ with the full output in [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md):
 | exit code | **0** | **1** |
 
 The four checks with no planted bug Pass against **both** targets, which is the signal that they
-detect the bug rather than the application. Not built yet: the report generator, its committed
-JSON Schema and redaction (Phase 6c).
+detect the bug rather than the application. Both runs are committed as real output in
+[docs/samples/](docs/samples/), and a CI job re-runs the lab half on every push with the installed
+binary over a real socket — where **exit 1 is the pass condition**, because a green run there is
+one in which the tool found the three planted bugs. Exit 0 would mean it had gone blind, which is
+the failure a suite full of passing checks cannot see.
 Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
@@ -876,7 +883,7 @@ Also true, and smaller:
 - [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
 - [The isolated lab](lab/README.md) — what the CLI is allowed to point at, and `scope.example.toml`, the template for authorising anything else
 - [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
-- [CI workflow](.github/workflows/ci.yml) — three jobs (test, audit, secrets), every third-party action pinned by commit SHA
+- [CI workflow](.github/workflows/ci.yml) — four jobs (test, audit, self-check, secrets), every third-party action pinned by commit SHA
 
 ## License
 
