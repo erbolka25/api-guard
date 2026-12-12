@@ -22,31 +22,14 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 4 — Phase 6c: reporting and the CI self-check.** Milestones 0-3 are closed and all
-four are merged (`f34aacd`, `61da9fc`, `4d76b34`, `c57cb88`). Branch `phase-6c` is cut from
-`c57cb88`.
+**Milestone 4 — Phase 6c, in review.** Milestones 0-3 are merged (`f34aacd`, `61da9fc`,
+`4d76b34`, `c57cb88`). Milestone 4's work is committed on `phase-6c`; 4.7 ticks on the merge, and
+Milestone 5 (Phase 7: the ASVS review and hash-pinned locks) begins from `main` after it.
 
-Milestone 3 was verified on the final tree rather than on the commits it inherited: the full suite
-on the exact HEAD (`1541 passed in 633.25s`, exit 0), `ruff`, both databases at `0013 (head)` with
-`alembic check` clean, gitleaks over 187 commits, and the tool run end to end over real sockets
-against **both** targets. CI agreed on that HEAD: `1541 passed in 219.63s`.
-
-Milestone 4's first task is `report_generator.py` with a committed JSON Schema. Two things already
-land in it from 6b: the results document carries a `wrote_to_target` block that the Markdown
-header renders (4.4's header requirement, part-done), and the credential-redaction rule is met at
-the *finding* level only - 4.3 is redaction over the **whole document**, with its own non-vacuity
-proof.
-
-Milestone 3 was verified on the final tree rather than on the commits it inherited: the full
-suite, `ruff`, both databases at `0013 (head)` with `alembic check` clean, and the tool run end to
-end over real sockets against **both** targets. The numbers are in SESSION NOTES below and in
-`docs/DEVELOPMENT_LOG.md`.
-
-Milestone 4's first task is `report_generator.py` with a committed JSON Schema. Two things already
-land in it from 6b: the results document now carries a `wrote_to_target` block that the Markdown
-header renders (4.4's header requirement, part-done), and the credential-redaction rule is met at
-the *finding* level only - 4.3 is redaction over the **whole document**, with its own non-vacuity
-proof.
+**One question for the owner, which does not block the run:** the new `api-guard self-check` job
+is not a required status check, because branch protection requires exactly three (D8) and adding
+a fourth is the owner's call. Until they make it, a red self-check does not block a merge - which
+is most of what the job is for.
 
 ## BLOCKED
 
@@ -184,13 +167,22 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 
 ### Milestone 4 — Phase 6c: reporting and the CI self-check
 - [x] 4.1 Branch `phase-6c`, cut from `c57cb88`
-- [ ] 4.2 `report_generator.py`: one model, Markdown and JSON, JSON validated against a
-      committed JSON Schema
-- [ ] 4.3 Redaction, with a non-vacuity proof
-- [ ] 4.4 Report header: version, target, scope entry, timestamp, request count, budget, and the
-      honest-limitation paragraph
-- [ ] 4.5 Two sample reports committed
-- [ ] 4.6 CI job `api-guard self-check`, any new action pinned by SHA
+- [x] 4.2 `report_generator.py`: one model for both commands, Markdown and JSON, the JSON
+      validated against a **generated** and byte-for-byte asserted `docs/report.schema.json`
+      (D23 records the claim this does and does not make)
+- [x] 4.3 Redaction over the whole document, parametrised over **every** string leaf a
+      document can hold (46 cases). Probed twice: breaking the walker turns 24 red; deleting the
+      `authorization header` rule turned **none** red, which was a real gap, now closed with a
+      `Basic` case only that rule can satisfy
+- [x] 4.4 Report header: version and document schema, run kind, target, scope entry,
+      timestamps, request count against the budget, the write record, the redaction state, and the
+      limitation paragraph with a fallback so no path can omit it
+- [x] 4.5 Two sample reports committed as real output in `docs/samples/`, with three tests
+      that keep them honest - including that each Markdown file is byte-for-byte what the
+      renderer produces from its own JSON, so a hand edit is a red test
+- [x] 4.6 CI job `api-guard self-check` - the only job that runs the installed binary over a
+      real socket, where **exit 1 is the pass condition**; `actions/upload-artifact` pinned by
+      commit SHA. **Not a required check** (D8 requires three; a fourth is the owner's call)
 - [ ] 4.7 Docs, CI green, merged
 
 ### Milestone 5 — Phase 7: security review and supply chain
