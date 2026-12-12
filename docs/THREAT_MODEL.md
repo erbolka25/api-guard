@@ -1,7 +1,8 @@
 # Threat Model — API Guard Notes API
 
-- **Version:** 0.4 (Phase 4a: T4.2 closed, T4.3's concurrency half closed, accepted risks R12 and R13, hardening H4)
-- **Date:** 2026-12-08 (first written 2026-11-30)
+- **Version:** 0.5 (Phase 6b: accepted risks R16 and R17 - the security-testing CLI writes to its target, and a deliberately vulnerable application lives in this repository)
+- **Date:** 2026-12-11 (first written 2026-11-30)
+- **Version history, because two bumps were missed and that is recorded rather than quietly fixed (D12):** R14 was added in Phase 4b and R15 in Phase 6a while this line still said 0.4. The *content* of both was dated in place and is accurate; it was this header that was not maintained, for the second time.
 - **Status:** Draft. Revisit at the end of Phases 4 and 7.
 - **Note on the version line:** it stood at "0.3 (Phase 2a)" until 2026-12-08 while phases 2b-3c-2
   were adding sections to this document, so it understated the file's age by six phases. Recorded
@@ -292,7 +293,7 @@ Each threat names the actor, the concrete attack on **this** app, and the asset 
 
 ## 7. Assumptions
 
-1. The lab runs on localhost / an isolated Docker network only.
+1. The lab runs on loopback only. As of Phase 6b this is no longer purely an assumption for the deliberately vulnerable half of it: that application refuses any request whose peer is not a loopback address, and its runner takes no host argument (R17, D22).
 2. In any real deployment, a reverse proxy terminates TLS. The app never accepts plaintext over a real network.
 3. The PostgreSQL account the app uses is not a superuser.
 4. Clients are untrusted, including our own CLI.
@@ -1383,6 +1384,124 @@ anyway - which is the current mitigation stated as a rule rather than as a hope.
 operator's machine. At that point the correct fix is address pinning in the transport, and it
 should be written then, for that case, with its own tests - the same argument decision D16 makes
 about an exemption mechanism with no user.
+
+### R16 - The live checks write to the target they are pointed at (ACCEPTED, Phase 6b)
+
+**What it is.** `api-guard test-local` does not only read. Before the first authorization check it
+**registers two accounts** through the public `POST /api/v1/auth/register`, and each account gets a
+workspace and one private note; a check that modifies a note creates another. Pointed at a database
+somebody cares about, the tool leaves rows behind in `users`, `workspaces`, `memberships`, `notes`
+and - because registration and login are audited - in `audit_events` too. It deletes nothing
+afterwards.
+
+**Why it is not closed.** There is no honest way to test a cross-tenant boundary from outside
+without two genuinely unrelated tenants. A read-only mode could check headers, CORS, error bodies
+and page caps, and would have to report `Not tested` for **API1 and API3** - the two items this
+project exists to demonstrate, and the two whose checks are the only ones with a planted bug of
+their own. A tool that refuses to write is a tool that cannot answer the question it was built for.
+
+The other closure - **cleaning up after itself** - was considered and rejected as a *worse* risk
+than the one it removes. Deleting the seeded rows means the tool holding a delete path, aimed by
+the same target argument, and a bug in *that* code destroys data rather than adding it. The rows it
+would need to remove include `audit_events`, which this project has spent two phases making
+append-only against the application's own credential (T2.10, Phase 2e); a checker that erases its
+own audit trail is the exact shape of the thing the trail exists to catch. So the tool adds and
+never removes. Against the **lab** there is nothing to remove in the first place - since the
+2026-12-11 rewrite its entire store is a few dictionaries in one process, so stopping the process
+is the cleanup (R17, D22). Against a development database the operator resets it.
+
+**What bounds it:**
+
+- **The target allow-list is loopback-only and not configurable** (D18): three names, one profile,
+  no `--allow-external`. The tool cannot write to a host that is not this machine.
+- **It is stated before the first write**, not afterwards: in the `README`, in the command's own
+  `--help`, and in the results document's header, which carries the write warning and the probe
+  email domain interpolated from the constant rather than retyped (defect 6 of this phase).
+- **The seeded identities are recognisable and undeliverable.** Every probe account is at
+  `api-guard-probe.example.com` - RFC 2606 reserves `example.com` so that it can never be
+  registered and accepts no mail - so a seeded row cannot be confused with a real user's, and no
+  mail can ever leave for it.
+- **Seeding is skipped when no selected check needs it.** `--check security-headers` writes
+  nothing at all, so the read-only subset is reachable by selection rather than by a flag whose
+  existence would have to be trusted.
+- **Two registrations per run, not five.** Seeded once and shared (D20), which is also what keeps
+  the tool from tripping the target's own registration rate limit.
+
+**Revisit when** the tool is ever run against anything but the lab or a disposable development
+database - at which point the correct answer is not cleanup but a target that is *built* for it,
+and the write warning should become a refusal unless the operator names the target as disposable.
+
+### R17 - A deliberately vulnerable application lives in this repository (ACCEPTED, Phase 6b)
+
+**What it is.** `lab/vulnerable_app/` is an application with three controls deliberately missing:
+no object-level authorization on `GET /api/v1/notes/{note_id}`, a note-update schema that accepts
+and applies unknown fields, and one security header never sent. Anybody who clones this repository
+has it. Run and exposed, it is a broken-object-level-authorization bug with a working login.
+
+**Why it is here at all.** It is the only thing that answers the question a security tool cannot
+answer about itself: *can it find anything?* Every check in `api_guard/` is otherwise run only
+against an API built to resist it, and a clean result from that pairing is indistinguishable from
+a broken checker - "it reported nothing" is what both produce. The lab makes the pairing
+falsifiable: each planted bug names the check that must find it, and the suite asserts **Confirmed
+against the lab and Passed against the reference API** for every entry, the second half being the
+one that proves the check detects the bug rather than the application
+(`tests/integration/test_cli_checks_against_the_lab.py`, 13 tests).
+
+**How much smaller this risk became on 2026-12-11, and why that is the interesting part.** The
+first version of the lab *was* the reference API with three replacements: it called
+`app.main.create_app()`, so it built `Settings`, so it read `.env` - and the run command this
+repository documented therefore pointed a knowingly vulnerable application at `DATABASE_URL`, the
+**development** database. That was measured rather than reasoned about, by building it and asking
+which database the configuration resolved to: `apiguard`.
+
+The repair considered first was a better instruction - one more line in the documented command,
+setting `DATABASE_URL` to the test database. The owner rejected it, and the reasoning generalises
+past this file: **an instruction is a control whose enforcement is somebody remembering it**, and
+the person it protects against is the one who copies three lines out of four. So the lab was
+rewritten to share nothing (decision D22): no import from `app`, no `Settings`, no `.env`, no
+database, no SQL driver. There is now no configuration for it to read and no instance for it to
+reach the wrong one of. An instruction cannot be tested; an import can, and
+`tests/unit/test_lab_isolation.py` parses every file under `lab/` and fails on a forbidden import,
+name or URL literal - with its own non-vacuity probe, because a checker that cannot fail proves
+nothing.
+
+**What bounds it now** - seven containment properties, every one held by a test
+(`tests/unit/test_lab_containment.py`, `tests/unit/test_lab_isolation.py`, and the table in
+`lab/vulnerable_app/README.md`):
+
+- **Not installed and not packaged.** `pyproject.toml` packages `app*` and `api_guard*` only, so
+  nothing under `lab/` arrives via `pip install -e .` or ships in a wheel.
+- **It refuses to build without an opt-in phrase**, exactly typed -
+  `API_GUARD_LAB_I_UNDERSTAND_THIS_IS_VULNERABLE` - and a phrase rather than a boolean for the
+  reason the retyped confirmation in `app/scripts/platform_admin.py` is a phrase: `LAB=1` is one
+  typo in a shell profile away from being set forever, and nobody reads a `1`.
+- **It refuses to build when `ENVIRONMENT` names production**, whatever the opt-in says, and the
+  environment is checked **first**. It reads the process environment and never a `.env` file.
+- **It refuses every request whose peer is not a loopback address**, with HTTP 403, before any
+  handler runs - and `python -m lab.vulnerable_app` accepts no `--host` argument at all. This is
+  the control the rewrite made possible, and it is the one that changes the shape of the risk:
+  exposing it does not work, rather than being discouraged.
+- **Every response is marked** `X-Api-Guard-Lab: deliberately-vulnerable`, the two refusals that
+  never reach a handler included, so a report's evidence identifies its own target instead of
+  relying on the memory of whoever ran it.
+- **It holds nothing durable and shares nothing.** No database, no file, no module-level state:
+  two labs in one process cannot see each other's rows, stopping the process is the cleanup, and
+  a hardened application built afterwards in the same process is unaffected - the property the
+  first implementation of the plants violated, caught by experiment rather than by reading.
+- **A plant that would do nothing refuses to build.** `_verify_plants` checks that both planted
+  routes are served and that LAB-3's header really is absent from what the middleware sends,
+  because a silent no-op plant turns "the check found nothing" into a result nobody can interpret.
+
+**What is left, said plainly.** None of that stops somebody deliberately rewriting the loopback
+guard, and the three bugs are still three bugs in a file a careless reader could lift code out of.
+The containment is against *accident* and against *exposure*, not against an operator who means
+it - a repository cannot be hardened against its own owner. What it no longer risks is the thing
+that actually nearly happened: reaching real data through configuration it was never meant to
+have.
+
+**Revisit when** this repository is ever the base of a real deployment, where the correct answer is
+that `lab/` does not exist in the deployed tree at all - a packaging exclusion is not the same as
+absence, and today only the former is true.
 
 ## 9. Recorded hardening, not scheduled
 

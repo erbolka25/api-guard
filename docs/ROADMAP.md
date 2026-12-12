@@ -1790,23 +1790,61 @@ request — a reachability probe against `/api/v1/health` — and the ten planne
 its own output under **Not tested**, by name, because a report whose "not tested" section is empty
 reads as a report in which everything was tested.
 
-### Phase 6b — The checks, and the deliberately vulnerable lab ⚪
+### Phase 6b — The checks, and the deliberately vulnerable lab ✅ Done
 
 **Deliverable:** module A `openapi_inspector.py` (offline, with a committed `openapi.json`
 snapshot and a CI currency check), module B `authorization_checks.py` (BOLA and BFLA replay with
-two supplied test accounts, asserting the **side effect** as well as the status), module C
-`config_checks.py` (headers, CORS preflight, error disclosure, page caps, the body ceiling,
-transport), module D dependency checks wrapping `pip-audit`, and `lab/vulnerable_app/` with
-exactly three planted bugs, clearly labelled.
+~~two supplied test accounts~~ **accounts the tool seeds itself** — see the narrowing below —
+asserting the **side effect** as well as the status), module C `config_checks.py` (headers, CORS
+preflight, error disclosure, page caps, the body ceiling, transport), module D dependency checks
+wrapping `pip-audit`, and `lab/vulnerable_app/` with exactly three planted bugs, clearly
+labelled.
+
+**A narrowing of the deliverable, recorded rather than silently satisfied.** The wording said
+"two **supplied** test accounts". The tool seeds its own instead, through the public registration
+endpoint: supplied accounts would mean credentials in a config file or on a command line, which
+is a secret-handling problem this project does not need, and it would make the tool unusable
+against a fresh lab until somebody created users by hand. The cost is named — **the live checks
+write to the target** — and is stated before the first write, in the report header, and in
+`README.md`. See D20.
+
+**The lab was built twice, and the second one is what shipped (owner's call, 2026-12-11).** The
+first `lab/vulnerable_app/` was the reference API with three controls replaced, which made it
+depend on `Settings`, which reads `.env` — so the run command this repository documented pointed a
+knowingly vulnerable application at the **development** database. The owner rejected the obvious
+repair (one more line in the command) on the grounds that **an instruction is a control whose
+enforcement is somebody remembering it**, and required the fix by construction: the lab now
+imports nothing from `app`, has no database, no `Settings` and no `.env`, refuses any request
+whose peer is not loopback, and is held to all of that by tests including an AST check over every
+file under `lab/`. Decisions D19 (superseded, struck through rather than deleted) and D22.
 
 **DoD:**
-- Every finding includes evidence (a real request/response excerpt) and is reproducible. No
-  findings without evidence.
-- Each planted bug is **Confirmed** against the lab and **Passed** against the reference API —
-  true positives and no false positives, proved by integration tests rather than argued
-- Report states what was checked and what was **not** checked. Never says "secure".
-- The suite runs with a single command against the lab (carried over from the Phase 5 DoD, where
-  it was deferred because the lab did not exist)
+- [x] Every finding includes evidence (a real request/response excerpt) and is reproducible. No
+  findings without evidence. — `Evidence` has required `what_was_examined`, `excerpt` and
+  `how_to_reproduce` fields with no defaults, so a finding cannot be constructed without them.
+- [x] Each planted bug is **Confirmed** against the lab and **Passed** against the reference API —
+  true positives and no false positives, proved by integration tests rather than argued.
+  `tests/integration/test_cli_checks_against_the_lab.py`, parametrised over `PLANTED_BUGS`:
+  `13 passed in 2.61s`. The four checks with no planted bug Pass against **both** targets. The lab
+  half of that file needs no database at all now, which is why it runs in seconds.
+- [x] Report states what was checked and what was **not** checked. Never says "secure".
+  Every check reports a status including `Passed`; `Not tested` always carries a reason; the
+  zero-finding note is per command and says a clean result is not a clean bill of health.
+- [x] The suite runs with a single command against the lab (carried over from the Phase 5 DoD,
+  where it was deferred because the lab did not exist):
+  `api-guard test-local --target http://127.0.0.1:8001` → 6 findings, exit 1.
+
+**Measured, both directions, over real sockets on the final code** (full output in
+`docs/DEVELOPMENT_LOG.md`):
+
+| | reference API `:8000` | the lab `:8001` |
+|---|---|---|
+| cross-tenant-authorization | Passed | **Confirmed** (LAB-1, both directions) |
+| mass-assignment | Passed | **Confirmed** (LAB-2, accepted *and* applied) |
+| security-headers | Passed | **Confirmed** (LAB-3, one header × 3 sampled responses) |
+| cors-preflight · error-disclosure · page-caps · body-ceiling | Passed | Passed |
+| transport · dependencies | Not tested, with reasons | Not tested, with reasons |
+| | 22 requests, 0 findings, **exit 0** | 23 requests, 6 findings, **exit 1** |
 
 ### Phase 6c — Reporting and the CI self-check ⚪
 

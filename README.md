@@ -102,20 +102,26 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5** and
-**Phase 6a** are done. Phase 6b — the checks themselves and the deliberately vulnerable lab app
-they are proved against — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5**,
+**Phase 6a** and **Phase 6b** are done. Phase 6c — the report generator, its committed JSON
+Schema and a CI job that runs the tool against the lab — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
 secret-leak guard, the testing methodology and two document checks — and the ROADMAP leaves three
 of its original definition-of-done items **unticked with their measurements**, which is what an
 honest checkbox looks like when the scope changes. Full detail, including every definition-of-done
 checkbox and everything each phase deliberately did *not* build, is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Phase 6a built the **safety core** of the security-testing CLI and **no checks at all**, which is
-the order the risk demands: a tool that can find something before it can be stopped from pointing
-somewhere is a tool whose first version is the dangerous one. `api-guard test-local` today sends
-exactly one request — a reachability probe — and every check it will eventually run is already
-listed in its output under **Not tested**, by name.
+Phase 6a built the **safety core** and **no checks at all**, which is the order the risk
+demands: a tool that can find something before it can be stopped from pointing somewhere is a
+tool whose first version is the dangerous one. Phase 6b then built the checks **and the
+deliberately vulnerable lab they are proved against**, in the same commit range, because a
+checker nobody has shown to find anything is indistinguishable from a broken one — "it reported
+nothing" is exactly what a broken checker reports.
+
+Each planted bug in the lab names the check that must find it, and the test suite asserts both
+directions: **Confirmed** against the lab, **Passed** against the hardened reference API. The
+second half is the load-bearing one. A check that fires against both is not detecting the bug, it
+is detecting which application it was pointed at.
 
 | Phase | | |
 |---|---|---|
@@ -137,7 +143,8 @@ listed in its output under **Not tested**, by name.
 | 4b | HTTP hardening: security headers on **every** response (the 500 included, which bypasses middleware), CORS with credentials off, a `Host` allow-list — and deactivation moved out of the application into an operator script, with the privilege revoked | ✅ |
 | 5 | The secret-leak guard, `TESTING_METHODOLOGY.md`, and a mechanical check that the evidence table cites tests that exist — **narrowed scope**, with the dropped items named in the ROADMAP | ✅ |
 | 6a | The CLI's safety core and **no checks**: loopback-only resolution of every address a target name answers with, a signed-and-dated scope file that cannot exempt an external host, a request budget and rate cap inside the client, and redirects reported but never followed | ✅ |
-| 6b–8 | The checks themselves, the deliberately vulnerable lab target, security review and supply-chain hardening, documentation | ⚪ |
+| 6b | The checks, and the lab that proves they work: offline OpenAPI checks, live cross-tenant and mass-assignment scenarios asserting the **side effect** as well as the status, configuration and response-hygiene checks, a `pip-audit` wrapper kept deliberately outside a target run, and a **stand-alone** deliberately vulnerable application — no database, no shared configuration, no import from `app` — with **exactly three** planted bugs, each paired with the check that must find it | ✅ |
+| 6c–8 | The report generator and its committed JSON Schema, a CI job running the tool against the lab, security review and supply-chain hardening, documentation | ⚪ |
 
 ### What works today
 
@@ -283,21 +290,33 @@ credential, make you retype the address, and write an audit event with a `NULL` 
   and nothing would say so. Reactivation revokes nothing and records `revoked_session_count: 0`,
   which is the trail stating that nothing was revived
 
-**The security-testing CLI (Phase 6a — the safety core, not the checks)**
+**The security-testing CLI (Phase 6a's safety core + Phase 6b's checks)**
 
-`pip install -e .` installs an `api-guard` command. Four subcommands, `argparse` only, no CLI
+`pip install -e .` installs an `api-guard` command. Five subcommands, `argparse` only, no CLI
 framework — a security tool whose argument for being safe to own is that its surface is small and
 reviewable should not buy coloured help with a dependency tree.
 
 - `api-guard scope show` — the profile, the built-in hosts, the budget, and the scope file's
   entries. `--target <url>` prints the verdict for one target **without contacting it**
-- `api-guard inspect-openapi <path>` — counts and lists the operations in an OpenAPI document
-  **from disk**. A path only, deliberately: fetching a schema would be a request, and a request
-  needs a resolved target and a budget
-- `api-guard test-local` — one reachability probe today, and a results document whose
-  **Not tested** list names all ten planned checks. A report whose "not tested" section is empty
-  reads as a report in which everything was tested
+- `api-guard inspect-openapi <path>` — three offline checks on what a document says about itself.
+  A path only, deliberately: fetching a schema would be a request, and a request needs a resolved
+  target and a budget. `--public 'METHOD /path'` names the operations that are public on purpose —
+  there is **no built-in list**, because a public endpoint is a legitimate design and a default
+  guess would be silently right for one API and silently wrong for every other
+- `api-guard test-local` — seven live checks: cross-tenant object reads, mass assignment,
+  security headers, CORS preflight, error disclosure, page caps and the body ceiling.
+  **These checks WRITE to the target** — see the warning below
+- `api-guard audit-dependencies` — `pip-audit` over both committed locks. A command of its own,
+  because it is the only check that talks to a host other than the target
 - `api-guard report --input <results.json>` — Markdown or JSON
+
+**The live checks write to the target, and the tool says so before it does.** They register two
+throwaway accounts through the public registration endpoint and give each a workspace and one
+private note — there is no honest way to test a cross-tenant boundary from outside without two
+genuinely unrelated tenants. The accounts are at `api-guard-probe.example.com`, a domain RFC 2606
+reserves so that it can never be registered and accepts no mail. Point the tool at the lab or a
+dev database, never at anything whose data matters. `--check security-headers` (or any selection
+of checks that need no account) performs no seeding at all and writes nothing.
 
 What makes it safe to own, each with the threat it addresses:
 
@@ -341,11 +360,20 @@ What makes it safe to own, each with the threat it addresses:
 - Every **state-changing** route either writes an audit event or appears in an explicit exemption list with a written reason, enumerated from the app's own OpenAPI schema and asserted as an equality — so a new unaudited route is a red test, not a gap discovered during an incident
 - `ruff`, the full `pytest` suite, `alembic check` and `pip-audit` on both locks are re-run by CI on every push, every pull request, and weekly. **The badge at the top is the current result** — see the [CI workflow](.github/workflows/ci.yml) for the three jobs.
 
-Not built yet: **the checks** the CLI will run, and the deliberately vulnerable lab app that is
-how we will know they can find anything at all (Phase 6b) — which is also the first thing in this
-project that will test any control **adversarially**, since Phases 0–6a tested each control with
-the inputs its author thought of. Until that lab exists, the CLI has found nothing, because it
-looks for nothing.
+Phase 6b added the first thing in this project that tests a control **adversarially** —
+Phases 0–6a tested each control with the inputs its author thought of. Measured, both directions,
+with the full output in [docs/DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md):
+
+| | reference API | the lab |
+|---|---|---|
+| cross-tenant object read, mass assignment, security headers | Passed | **Confirmed** |
+| CORS preflight, error disclosure, page caps, body ceiling | Passed | Passed |
+| transport, dependencies | Not tested, with reasons | Not tested, with reasons |
+| exit code | **0** | **1** |
+
+The four checks with no planted bug Pass against **both** targets, which is the signal that they
+detect the bug rather than the application. Not built yet: the report generator, its committed
+JSON Schema and redaction (Phase 6c).
 Two things are deliberately **not** built
 rather than pending: there is **no transfer-of-ownership endpoint** (ownership moves by promoting a
 successor and then stepping down, so `owner` is granted in exactly one place), and there is **no
@@ -366,7 +394,7 @@ This is a **defensive learning project**. It exists to practise building an API 
 
 It is **not** a penetration-testing service or a general-purpose scanner:
 
-- The CLI only targets `localhost` or the isolated Docker lab in [`lab/`](lab/README.md).
+- The CLI only targets loopback: `127.0.0.1`, `localhost` or `::1`, on any port - the reference API and the deliberately vulnerable application in [`lab/`](lab/README.md). There is one profile and no flag that widens it.
 - It has no brute-force, password spraying, DoS, evasion, persistence or exfiltration features, and none will be added.
 - Passing its checks does **not** mean an application is "secure". It means the specific checks it runs did not find the specific issues they look for.
 
@@ -558,10 +586,13 @@ grows both tables forever, and nothing inside the application can detect that.
 Written out rather than left in the threat model, because a reader deciding whether to trust this
 code should not have to go looking. Each one links to its full write-up.
 
-**The security-testing CLI checks for nothing yet, and its scope control has one window it does
-not close.** Phase 6a shipped the safety core and no checks: `api-guard test-local` sends one
-reachability probe, and the ten checks it will run are listed in its own output as **Not tested**.
-The window is a check-then-connect gap — the scope control resolves a target's name and refuses
+**The security-testing CLI writes to its target, cannot assess TLS, and its scope control has
+one window it does not close.** The live checks create accounts, workspaces and notes on whatever
+they are pointed at; that is stated before the first write and in every report header, and it is
+why the target allow-list is loopback-only. The `transport` check reports `Not tested` on every
+run by design — plain HTTP on loopback is correct, and whether a *deployment* refuses HTTP,
+presents a valid certificate and sends HSTS cannot be learned from a loopback target and is not
+checked. The remaining window is a check-then-connect gap — the scope control resolves a target's name and refuses
 unless every answer is loopback, and the HTTP client then resolves it again when it opens the
 connection, so a name whose DNS answer changes in that instant passes the check and connects
 elsewhere. It is not closed because closing it means pinning the approved address in a custom
@@ -569,7 +600,30 @@ transport, which is a larger and more delicate mechanism than the gap it closes.
 gap small: the default target is an **IP literal**, so the ordinary path performs no DNS at all
 and has no window; a *name* can only enter through a scope-file entry somebody wrote on their own
 machine in a file git never carries; and the profile still requires that name to resolve entirely
-to loopback. Full statement in [THREAT_MODEL](docs/THREAT_MODEL.md) as accepted risk **R15**.
+to loopback. Full statements in [THREAT_MODEL](docs/THREAT_MODEL.md) as accepted risks
+**R15** (the resolution window) and **R16** (the writes, and why cleaning up after itself
+would be the worse risk - a checker that deletes its own audit rows is the shape of the thing
+the trail exists to catch).
+
+**A deliberately vulnerable application lives in this repository.** `lab/vulnerable_app/` has
+three controls deliberately missing, and it exists because it is the only thing that answers
+whether the checks can find anything at all. It **shares nothing** with the reference API: no
+import from `app`, no `Settings`, no `.env`, no database — its whole state is a few dictionaries
+in one process. That was the owner's call on 2026-12-11, and the reason it is worth a paragraph
+here is the reasoning rather than the code. The first version *was* the reference API with three
+replacements, so it built `Settings`, so it read `.env` — and the run command this repository
+documented pointed a knowingly vulnerable application at the **development** database. The first
+repair drafted was a better instruction. **An instruction is a control whose enforcement is
+somebody remembering it**, and the person it protects against is the one who copies three lines
+out of four, so the lab was rewritten to have no configuration to read and no database to reach.
+What holds now: it is not packaged, refuses to build without an exactly-typed opt-in phrase,
+refuses to build when `ENVIRONMENT` names production, **refuses every request whose peer is not a
+loopback address** (so exposing it does not work rather than being discouraged), marks every
+response `X-Api-Guard-Lab: deliberately-vulnerable`, and shares no state with anything — seven
+properties, every one held by a test, including one that parses every file under `lab/` and fails
+on an import of `app`. What that does **not** cover is an operator who means it: a repository
+cannot be hardened against its own owner. Full statement as accepted risk **R17** in
+[THREAT_MODEL](docs/THREAT_MODEL.md).
 
 **Erasing the audit trail still only requires the migration credential — which the application
 never loads.** Phase 2e closed the version of this that mattered: the application connects as
