@@ -1,6 +1,17 @@
 # Isolated Lab
 
-The lab is a self-contained Docker Compose environment (the API, its PostgreSQL database and, later, deliberately weakened "training" variants of selected endpoints) that the API Guard CLI and the security test suite run against. It exists so that every security check targets a system we own and control, on an internal Docker network bound to `127.0.0.1` only. The lab **must never be exposed publicly**: do not publish its ports on `0.0.0.0`, do not deploy it to a cloud host, do not port-forward it, and do not reuse its credentials anywhere. Any intentionally vulnerable variant exists only for learning and regression testing, and treating it as a real service would be a security incident.
+The lab is what the API Guard CLI and the security test suite run against, so that every security
+check targets a system we own and control, on loopback only. It is two things:
+
+- **the reference API itself**, run locally on `127.0.0.1:8000` against the Docker Compose
+  PostgreSQL database that is published on `127.0.0.1` only — the control group;
+- **`lab/vulnerable_app/`**, a stand-alone application with exactly three planted bugs, run on
+  `127.0.0.1:8001` with no database at all — the target that proves the checks find anything.
+
+The lab **must never be exposed publicly**: do not publish ports on `0.0.0.0`, do not deploy it to
+a cloud host, do not port-forward it, and do not reuse its credentials anywhere. The deliberately
+vulnerable application exists only for learning and regression testing, and treating it as a real
+service would be a security incident.
 
 ## What the CLI is allowed to point at
 
@@ -42,9 +53,41 @@ somebody has to look again. No CIDR ranges, no wildcards, no lists.
 `scope show --target` prints the verdict without contacting anything, which is the command to
 reach for when the question is "would it talk to this?" rather than "what does it find?".
 
-## What is not here yet
+## The deliberately vulnerable application (Phase 6b, here now)
 
-`lab/vulnerable_app/` — the deliberately weakened variant with exactly three planted bugs, clearly
-labelled — arrives in **Phase 6b**, and it is what will prove the CLI's checks can find anything at
-all. Until it exists the CLI has found nothing, because it looks for nothing: `api-guard test-local`
-sends one reachability probe and lists all ten planned checks as **Not tested**.
+`lab/vulnerable_app/` is a **stand-alone** application with exactly three planted bugs, each
+paired with the check that must find it. It is what turns "the checks found nothing" into a
+statement about the target rather than about the tool: every check is otherwise run only against
+an API built to resist it, and a clean result from that pairing is indistinguishable from a broken
+check.
+
+It imports nothing from `app`, has no database and reads no configuration (owner's call,
+2026-12-11). The first version was the real application with three controls removed, which meant
+it built `Settings`, which reads `.env` — so its own documented command pointed a knowingly
+vulnerable application at the **development** database. That is fixed by construction rather than
+by a better instruction: there is now no configuration for it to read and no database for it to
+reach.
+
+Read **[`lab/vulnerable_app/README.md`](vulnerable_app/README.md)** before running it: the three
+bugs, the seven containment properties and the test that holds each one.
+
+```powershell
+# the lab, on a port of its own. No --host option exists, and no database is involved.
+$env:API_GUARD_LAB_I_UNDERSTAND_THIS_IS_VULNERABLE = "yes, this app is deliberately vulnerable"
+.venv\Scripts\python.exe -m lab.vulnerable_app --port 8001
+```
+
+```powershell
+# the same command against each target: the reference API on :8000, the lab on :8001
+.venv\Scripts\api-guard.exe test-local --target http://127.0.0.1:8000   # exit 0, no findings
+.venv\Scripts\api-guard.exe test-local --target http://127.0.0.1:8001   # exit 1, 6 findings
+```
+
+**The live checks write to whichever of those two they are pointed at** — two throwaway accounts
+at a reserved domain, a workspace and a note each — which the tool states before the first write
+and records in its results document. Against the lab that costs nothing (its database is a
+dictionary in one process); against anything else, read accepted risk **R16** in
+[`docs/THREAT_MODEL.md`](../docs/THREAT_MODEL.md) first.
+
+The lab also refuses every request whose peer is not a loopback address, so the rule at the top of
+this page is enforced by the application and not only by this page.

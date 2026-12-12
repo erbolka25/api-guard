@@ -10,17 +10,27 @@ HOW THESE TESTS REACH THE APPLICATIONS
 --------------------------------------
 Through `TestClient`'s own transport, not over a socket. `TestClient` is an `httpx2.Client`, so
 its transport is an `httpx2.BaseTransport` that `BoundedClient` accepts - which means the real
-check code, the real budget and the real rate cap all run, while every request stays inside the
-test's transaction and is rolled back. A threaded `uvicorn` on a loopback port was the
-alternative and was rejected: the live checks create accounts, workspaces and notes, so a real
-server with its own engine would **commit** those rows into the test database, and this suite's
-isolation strategy is that nothing is ever committed. A crashed test would then poison every test
-after it, which is the exact failure the strategy exists to prevent.
+check code, the real budget and the real rate cap all run, while every request against the
+*reference API* stays inside the test's transaction and is rolled back. A threaded `uvicorn` on a
+loopback port was the alternative and was rejected: the live checks create accounts, workspaces
+and notes, so a real server with its own engine would **commit** those rows into the test
+database, and this suite's isolation strategy is that nothing is ever committed.
 
 What that trades away is the socket, and it is already covered elsewhere: Phase 6a's tests drive
 a real `ThreadingHTTPServer` on a loopback port, and the end-to-end runs against both
 applications on 127.0.0.1:8000 and :8001 are recorded with their output in
 `docs/DEVELOPMENT_LOG.md`.
+
+**Only half of this file needs PostgreSQL.** Since the 2026-12-11 rewrite the lab has no database
+at all - its state is a few dictionaries in this process - so the Confirmed half would run
+anywhere. The file is still marked `integration` as a whole because the half that matters more,
+the control group, *is* the real application and does need the database. Keeping both halves in
+one file is deliberate: the claim is the pair, and a pair split across two files is a pair
+somebody can half-delete.
+
+**Every client address is explicit.** The lab refuses any request whose peer is not a loopback
+address, and `TestClient` presents itself as `testclient` by default. Passing
+`client=(TOOL_HOST, ...)` is the test saying which side of that control it is on.
 """
 
 from __future__ import annotations
@@ -29,8 +39,6 @@ import httpx2
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
-from sqlalchemy.orm import Session
 
 from api_guard.authorization_checks import (
     CHECK_CROSS_TENANT,
@@ -43,8 +51,6 @@ from api_guard.findings import Status, Subject
 from api_guard.http_client import MAX_ALLOWED_RATE, BoundedClient, Budget
 from api_guard.probes import seed_two_tenants
 from api_guard.target_scope import ScopeEntry
-from app.api.deps import get_db
-from app.core.config import Settings
 from lab.vulnerable_app import (
     LAB_MARKER_HEADER,
     LAB_OPT_IN_PHRASE,
@@ -52,7 +58,7 @@ from lab.vulnerable_app import (
     PLANTED_BUGS,
     create_vulnerable_app,
 )
-from tests.conftest import make_settings
+from lab.vulnerable_app import main as lab_main
 
 pytestmark = pytest.mark.integration
 
@@ -79,7 +85,9 @@ CHECK_FUNCTIONS = {
 
 def bounded(app: FastAPI) -> tuple[BoundedClient, TestClient]:
     """A `BoundedClient` that reaches `app` in-process, through `TestClient`'s own transport."""
-    test_client = TestClient(app)
+    # The peer address is given, not defaulted: the lab serves loopback clients only, and
+    # `TestClient`'s own default peer (`testclient`) is refused with 403 by design.
+    test_client = TestClient(app, client=(TOOL_HOST, 50_000))
     transport = test_client._transport  # noqa: SLF001
     # Asserted rather than assumed: a Starlette release that renames or retypes this must fail
     # here, loudly, instead of silently sending these tests somewhere else.
@@ -116,17 +124,17 @@ def bounded(app: FastAPI) -> tuple[BoundedClient, TestClient]:
 
 
 @pytest.fixture
-def lab_app(
-    test_database_url: SecretStr, db_session: Session, monkeypatch: pytest.MonkeyPatch
-) -> FastAPI:
-    """The lab, wired to the test transaction exactly as the `app` fixture wires the real one."""
+def lab_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    """The lab. No database, no settings, no fixtures - the opt-in phrase and nothing else.
+
+    This fixture used to take `test_database_url` and `db_session` and wire the lab into the test
+    transaction, because the lab was the real application with three things removed. It needs
+    neither now, and that shrinkage *is* the 2026-12-11 rewrite: a deliberately vulnerable
+    application that cannot reach a database cannot reach the wrong one.
+    """
     monkeypatch.setenv(LAB_OPT_IN_VARIABLE, LAB_OPT_IN_PHRASE)
-    settings: Settings = make_settings(
-        database_url=test_database_url.get_secret_value(), allowed_hosts=[TOOL_HOST]
-    )
-    application = create_vulnerable_app(settings)
-    application.dependency_overrides[get_db] = lambda: db_session
-    return application
+    monkeypatch.delenv(lab_main.ENVIRONMENT_VARIABLE, raising=False)
+    return create_vulnerable_app()
 
 
 # ------------------------------------------------------------- the lab and the tool agree
