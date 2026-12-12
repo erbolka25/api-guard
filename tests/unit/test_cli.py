@@ -39,7 +39,16 @@ from api_guard.cli import (
     render_markdown,
 )
 from api_guard.cli import run as console_script_entry
+from api_guard.findings import not_tested
 from api_guard.probes import PROBE_EMAIL_DOMAIN
+from api_guard.report_generator import (
+    BudgetInfo,
+    ReachabilityInfo,
+    RunKind,
+    ScopeEntryInfo,
+    ToolInfo,
+    build_document,
+)
 
 
 def run(*argv: str) -> tuple[int, str, str]:
@@ -594,30 +603,36 @@ def test_the_markdown_header_says_whether_the_run_wrote_to_the_target(
 
 
 def results_fixture(**overrides: object) -> dict[str, object]:
-    document: dict[str, object] = {
-        "tool": {"name": "api-guard", "version": "0.1.0"},
-        "profile": "local-lab",
-        "target": "http://127.0.0.1:8000",
-        "scope_entry": {
-            "base_url": "http://127.0.0.1:8000",
-            "authorized_by": "built-in (loopback)",
-            "purpose": "the local reference API or the local lab",
-            "expires": None,
-            "source": "built-in",
-        },
-        "started_at": datetime(2026, 12, 11, 9, 0, tzinfo=UTC).isoformat(),
-        "finished_at": datetime(2026, 12, 11, 9, 0, 3, tzinfo=UTC).isoformat(),
-        "budget": {
-            "max_requests": 300,
-            "max_requests_per_second": 5.0,
-            "timeout_seconds": 5.0,
-        },
-        "requests_made": 1,
-        "reachability": {"path": "/api/v1/health", "status_code": 200, "reachable": True},
-        "limitation": LIMITATION,
-        "findings": [],
-        "not_tested": [{"check": "cors-preflight", "reason": "Phase 6b"}],
-    }
+    """A results document of the shape Phase 6c publishes, built the way the tool builds one.
+
+    Through `build_document` rather than as a literal dict, so these tests cannot pass against a
+    shape the tool no longer writes - which is what a hand-written fixture guarantees eventually.
+    `overrides` are applied afterwards, so a test can still ask what happens to a document with
+    a field missing or wrong.
+    """
+    document = build_document(
+        run_kind=RunKind.TARGET,
+        tool=ToolInfo(name="api-guard", version="0.1.0"),
+        started_at=datetime(2026, 12, 11, 9, 0, tzinfo=UTC).isoformat(),
+        finished_at=datetime(2026, 12, 11, 9, 0, 3, tzinfo=UTC).isoformat(),
+        limitation=LIMITATION,
+        results=[
+            not_tested("cors-preflight", "a preflight from an unapproved origin", "Phase 6b"),
+        ],
+        profile="local-lab",
+        target="http://127.0.0.1:8000",
+        scope_entry=ScopeEntryInfo(
+            base_url="http://127.0.0.1:8000",
+            authorized_by="built-in (loopback)",
+            purpose="the local reference API or the local lab",
+            expires=None,
+            source="built-in",
+        ),
+        budget=BudgetInfo(max_requests=300, max_requests_per_second=5.0, timeout_seconds=5.0),
+        requests_made=1,
+        seconds_waiting=0.0,
+        reachability=ReachabilityInfo(path="/api/v1/health", reachable=True, status_code=200),
+    )
     document.update(overrides)
     return document
 
@@ -669,16 +684,31 @@ def test_no_report_ever_claims_the_system_is_secure() -> None:
 
 def test_an_empty_findings_list_is_reported_as_nothing_found_and_not_as_nothing_wrong() -> None:
     rendered = render_markdown(results_fixture())
-    assert "None of the checks that ran produced a finding" in rendered
+    assert "No check that ran produced a finding" in rendered
     assert "## Not tested" in rendered
     assert "cors-preflight" in rendered
 
 
 def test_the_report_exits_one_when_there_is_a_finding(tmp_path: Path) -> None:
-    path = write_results(tmp_path, findings=["something was confirmed"])
+    """A finding is now a shape rather than a string, so the fixture carries a whole one."""
+    finding = {
+        "check": "cross-tenant-authorization",
+        "title": "something was confirmed",
+        "subject": "the running target",
+        "detail": "a tenant read another tenant's private note by id",
+        "evidence": {
+            "what_was_examined": "GET /api/v1/notes/abc as tenant-b",
+            "excerpt": "> GET /api/v1/notes/abc\n< HTTP 200",
+            "how_to_reproduce": "api-guard test-local --check cross-tenant-authorization",
+        },
+        "does_not_establish": "That every note is exposed.",
+    }
+    path = write_results(tmp_path, findings=[finding])
     code, out, _ = run("report", "--input", str(path))
     assert code == EXIT_FINDINGS
     assert "something was confirmed" in out
+    assert "> GET /api/v1/notes/abc" in out
+    assert "That every note is exposed." in out
 
 
 def test_the_report_exits_zero_when_there_is_none(tmp_path: Path) -> None:
@@ -703,7 +733,12 @@ def test_the_report_can_be_written_to_a_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("body", "expected"), [("not json", "not valid JSON"), ("[1, 2]", "does not hold a results")]
+    ("body", "expected"),
+    [
+        ("not json", "not valid JSON"),
+        ("[1, 2]", "is not an api-guard results document"),
+        ('{"tool": {"name": "api-guard"}}', "is not an api-guard results document"),
+    ],
 )
 def test_the_report_refuses_an_input_it_cannot_use(
     tmp_path: Path, body: str, expected: str
@@ -713,6 +748,59 @@ def test_the_report_refuses_an_input_it_cannot_use(
     code, _, err = run("report", "--input", str(path))
     assert code == EXIT_USAGE
     assert expected in err
+
+
+def test_the_report_prints_the_schema_without_being_given_a_document() -> None:
+    """`--schema` is how a consumer learns the shape without reading our code or our repository."""
+    code, out, _ = run("report", "--schema")
+    assert code == EXIT_OK
+    schema = json.loads(out)
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert "redaction" in schema["required"]
+
+
+def test_the_schema_the_command_prints_is_the_schema_that_is_committed() -> None:
+    """One source. A consumer who reads the file and one who runs the command see one shape."""
+    code, out, _ = run("report", "--schema")
+    assert code == EXIT_OK
+    committed = (Path(__file__).resolve().parents[2] / "docs/report.schema.json").read_text(
+        encoding="utf-8"
+    )
+    assert out == committed
+
+
+def test_the_report_refuses_to_render_a_document_that_does_not_validate(tmp_path: Path) -> None:
+    """A half-understood document would render a half report, with the missing half invisible.
+
+    So the refusal names the field and points at the schema, rather than rendering what it found.
+    """
+    path = tmp_path / "results.json"
+    document = results_fixture()
+    del document["redaction"]
+    document["findings"] = [{"check": "x"}]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    code, out, err = run("report", "--input", str(path))
+    assert code == EXIT_USAGE
+    assert out == ""
+    assert "is not an api-guard results document" in err
+    assert "redaction" in err
+    assert "findings.0.title" in err
+    assert "docs/report.schema.json" in err
+
+
+def test_the_report_requires_an_input_unless_the_schema_was_asked_for() -> None:
+    code, _, err = run("report")
+    assert code == EXIT_USAGE
+    assert "--input is required unless --schema" in err
+
+
+def test_a_report_rendered_from_a_saved_document_carries_the_redaction_state(
+    tmp_path: Path,
+) -> None:
+    """The reader of a saved report must be able to see that a sweep ran, and what it found."""
+    code, out, _ = run("report", "--input", str(write_results(tmp_path)))
+    assert code == EXIT_OK
+    assert "**Redaction:** applied, 0 replacement(s) - nothing matched" in out
 
 
 def test_the_report_refuses_a_missing_input(tmp_path: Path) -> None:
