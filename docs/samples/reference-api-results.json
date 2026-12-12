@@ -1,0 +1,111 @@
+{
+  "budget": {
+    "max_requests": 300,
+    "max_requests_per_second": 5.0,
+    "timeout_seconds": 5.0
+  },
+  "checks": [
+    {
+      "check": "cross-tenant-authorization",
+      "description": "a tenant cannot read another tenant's private note by id, using a valid token of their own",
+      "requests_spent": 2,
+      "status": "Passed"
+    },
+    {
+      "check": "mass-assignment",
+      "description": "the note update endpoint refuses a body field that is not in its schema, and does not apply it",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "security-headers",
+      "description": "every sampled response carries the expected security headers, error responses included",
+      "requests_spent": 3,
+      "status": "Passed"
+    },
+    {
+      "check": "cors-preflight",
+      "description": "a CORS preflight from an unapproved origin is not answered with an approval for that origin",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "error-disclosure",
+      "description": "error bodies carry no traceback, SQL statement, dependency path or credential column name",
+      "requests_spent": 3,
+      "status": "Passed"
+    },
+    {
+      "check": "page-caps",
+      "description": "a limit above the documented maximum of 50 is refused",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "body-ceiling",
+      "description": "a request body of 196608 bytes is refused rather than read and parsed",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "transport",
+      "description": "the target's transport security, and whether it can be assessed from here",
+      "requests_spent": 0,
+      "status": "Not tested"
+    },
+    {
+      "check": "dependencies",
+      "description": "the committed lock files carry no dependency with a known published advisory",
+      "requests_spent": 0,
+      "status": "Not tested"
+    }
+  ],
+  "findings": [],
+  "finished_at": "2026-12-12T17:22:52.829075+00:00",
+  "limitation": "This is NOT a security assessment. These checks look for a fixed, small list of specific issues against a single localhost target, with a fixed request budget and no fuzzing, no brute force and no load. The only claim supported by a clean result is that *the specific checks listed below did not find the specific issues they look for.* Checks marked 'Not tested' were not run at all, and nothing here says anything about the issues no check looks for.",
+  "not_tested": [
+    {
+      "check": "transport",
+      "reason": "the target is plain HTTP on a loopback address (http://127.0.0.1:8000), where TLS is not expected and its absence is not a finding. Whether the deployed service redirects HTTP to HTTPS, presents a valid certificate and sends Strict-Transport-Security CANNOT be determined from a loopback target and was not checked. This tool is not permitted to reach a deployment to find out."
+    },
+    {
+      "check": "dependencies",
+      "reason": "this check asks PyPI's advisory service about the lock files rather than asking the target anything, so it is not part of a target run - a command aimed at a loopback target does not open a connection to a different host on the internet. Run `api-guard audit-dependencies` to perform it"
+    }
+  ],
+  "profile": "local-lab",
+  "reachability": {
+    "path": "/api/v1/health",
+    "reachable": true,
+    "status_code": 200
+  },
+  "redaction": {
+    "applied": true,
+    "note": "Every string in this document was swept for a credential: bearer tokens, authorization and cookie headers, password and token fields, and the literal secret values this run itself held. A replacement count of 0 means nothing matched - it does not mean nothing was at risk. The probe accounts' email addresses are deliberately NOT redacted: they are the record of what this run created on the target (accepted risk R16), they are undeliverable by construction, and removing them would delete the one trace an operator needs to clean up.",
+    "replacements": 0,
+    "rules_that_fired": []
+  },
+  "requests_made": 22,
+  "run_kind": "target run",
+  "schema_version": "1.0",
+  "scope_entry": {
+    "authorized_by": "built-in (loopback)",
+    "base_url": "http://127.0.0.1:8000",
+    "expires": null,
+    "purpose": "the local reference API or the local lab",
+    "source": "built-in"
+  },
+  "seconds_spent_waiting_for_the_rate_cap": 3.306,
+  "started_at": "2026-12-12T17:22:48.269787+00:00",
+  "target": "http://127.0.0.1:8000",
+  "tool": {
+    "name": "api-guard",
+    "version": "0.1.0"
+  },
+  "wrote_to_target": {
+    "note": "The live checks WRITE to the target: they register throwaway accounts at api-guard-probe.example.com and create a workspace and one note for each. Point this at a lab or a dev database, never at anything whose data matters.",
+    "probe_email_domain": "api-guard-probe.example.com",
+    "seeding_attempted": true,
+    "seeding_succeeded": true
+  }
+}
