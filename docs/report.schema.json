@@ -1,0 +1,450 @@
+{
+  "$defs": {
+    "BudgetInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "max_requests": {
+          "title": "Max Requests",
+          "type": "integer"
+        },
+        "max_requests_per_second": {
+          "title": "Max Requests Per Second",
+          "type": "number"
+        },
+        "timeout_seconds": {
+          "title": "Timeout Seconds",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_requests",
+        "max_requests_per_second",
+        "timeout_seconds"
+      ],
+      "title": "BudgetInfo",
+      "type": "object"
+    },
+    "CheckSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "title": "Check",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "requests_spent": {
+          "default": 0,
+          "title": "Requests Spent",
+          "type": "integer"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check",
+        "status",
+        "description"
+      ],
+      "title": "CheckSummary",
+      "type": "object"
+    },
+    "EvidenceOut": {
+      "additionalProperties": false,
+      "properties": {
+        "excerpt": {
+          "title": "Excerpt",
+          "type": "string"
+        },
+        "how_to_reproduce": {
+          "title": "How To Reproduce",
+          "type": "string"
+        },
+        "what_was_examined": {
+          "title": "What Was Examined",
+          "type": "string"
+        }
+      },
+      "required": [
+        "what_was_examined",
+        "excerpt",
+        "how_to_reproduce"
+      ],
+      "title": "EvidenceOut",
+      "type": "object"
+    },
+    "FindingOut": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "title": "Check",
+          "type": "string"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "does_not_establish": {
+          "title": "Does Not Establish",
+          "type": "string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/EvidenceOut"
+        },
+        "subject": {
+          "title": "Subject",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check",
+        "title",
+        "subject",
+        "detail",
+        "evidence",
+        "does_not_establish"
+      ],
+      "title": "FindingOut",
+      "type": "object"
+    },
+    "NotTestedOut": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "title": "Check",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check",
+        "reason"
+      ],
+      "title": "NotTestedOut",
+      "type": "object"
+    },
+    "ReachabilityInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "reachable": {
+          "title": "Reachable",
+          "type": "boolean"
+        },
+        "status_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status Code"
+        }
+      },
+      "required": [
+        "path",
+        "reachable"
+      ],
+      "title": "ReachabilityInfo",
+      "type": "object"
+    },
+    "RedactionInfo": {
+      "additionalProperties": false,
+      "description": "What the redaction pass did, in the document, because a reader cannot see it otherwise.\n\n`replacements: 0` means **nothing matched**, not \"nothing was at risk\". The distinction is\nthe whole reason this block exists: a report with no redaction block and a report with an\nempty one are different claims, and only the second one says a sweep ran.",
+      "properties": {
+        "applied": {
+          "title": "Applied",
+          "type": "boolean"
+        },
+        "note": {
+          "title": "Note",
+          "type": "string"
+        },
+        "replacements": {
+          "title": "Replacements",
+          "type": "integer"
+        },
+        "rules_that_fired": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Rules That Fired",
+          "type": "array"
+        }
+      },
+      "required": [
+        "applied",
+        "replacements",
+        "note"
+      ],
+      "title": "RedactionInfo",
+      "type": "object"
+    },
+    "ScopeEntryInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "authorized_by": {
+          "title": "Authorized By",
+          "type": "string"
+        },
+        "base_url": {
+          "title": "Base Url",
+          "type": "string"
+        },
+        "expires": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires"
+        },
+        "purpose": {
+          "title": "Purpose",
+          "type": "string"
+        },
+        "source": {
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "base_url",
+        "authorized_by",
+        "purpose",
+        "source"
+      ],
+      "title": "ScopeEntryInfo",
+      "type": "object"
+    },
+    "ToolInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "title": "ToolInfo",
+      "type": "object"
+    },
+    "WroteToTarget": {
+      "additionalProperties": false,
+      "description": "Accepted risk R16 as a field. Three states, never one boolean - see `describe_writes`.",
+      "properties": {
+        "note": {
+          "title": "Note",
+          "type": "string"
+        },
+        "probe_email_domain": {
+          "title": "Probe Email Domain",
+          "type": "string"
+        },
+        "seeding_attempted": {
+          "title": "Seeding Attempted",
+          "type": "boolean"
+        },
+        "seeding_succeeded": {
+          "title": "Seeding Succeeded",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "seeding_attempted",
+        "seeding_succeeded",
+        "probe_email_domain",
+        "note"
+      ],
+      "title": "WroteToTarget",
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/erbolka25/api-guard/blob/main/docs/report.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The document `api-guard test-local` and `api-guard audit-dependencies` write, and `api-guard report` reads. Generated from api_guard.report_generator.ResultsDocument; regenerate with `api-guard report --schema --out docs/report.schema.json`.",
+  "properties": {
+    "budget": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BudgetInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "checks": {
+      "items": {
+        "$ref": "#/$defs/CheckSummary"
+      },
+      "title": "Checks",
+      "type": "array"
+    },
+    "findings": {
+      "items": {
+        "$ref": "#/$defs/FindingOut"
+      },
+      "title": "Findings",
+      "type": "array"
+    },
+    "finished_at": {
+      "title": "Finished At",
+      "type": "string"
+    },
+    "limitation": {
+      "title": "Limitation",
+      "type": "string"
+    },
+    "not_tested": {
+      "items": {
+        "$ref": "#/$defs/NotTestedOut"
+      },
+      "title": "Not Tested",
+      "type": "array"
+    },
+    "profile": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Profile"
+    },
+    "reachability": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReachabilityInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "redaction": {
+      "$ref": "#/$defs/RedactionInfo"
+    },
+    "requests_made": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Requests Made"
+    },
+    "run_kind": {
+      "title": "Run Kind",
+      "type": "string"
+    },
+    "schema_version": {
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "scope_entry": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScopeEntryInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "seconds_spent_waiting_for_the_rate_cap": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Seconds Spent Waiting For The Rate Cap"
+    },
+    "started_at": {
+      "title": "Started At",
+      "type": "string"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Target"
+    },
+    "tool": {
+      "$ref": "#/$defs/ToolInfo"
+    },
+    "wrote_to_target": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WroteToTarget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_kind",
+    "tool",
+    "started_at",
+    "finished_at",
+    "limitation",
+    "checks",
+    "findings",
+    "not_tested",
+    "redaction"
+  ],
+  "title": "api-guard results document",
+  "type": "object"
+}

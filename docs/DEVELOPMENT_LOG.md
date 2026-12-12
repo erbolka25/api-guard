@@ -4,7 +4,82 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-12 (latest) — Milestone 3: Phase 6b committed, re-measured and opened as a pull request
+## 2026-12-12 (latest) - Phase 6c: the report becomes a described thing, and redaction grows a proof
+
+Milestone 4. The checks shipped in 6b; what they produced was a dictionary assembled inline in
+`cli.py`, with a second overlapping one in `audit-dependencies` and nothing describing either.
+
+### What was built
+
+| | |
+|---|---|
+| `api_guard/report_generator.py` | one `ResultsDocument` for both commands, the redaction pass, the renderer, the schema generator |
+| `docs/report.schema.json` | generated from the model, committed, asserted byte-for-byte current |
+| `docs/samples/` | two real runs - the reference API and the lab - with a README recording the commands and the date |
+| `tests/unit/test_report_generator.py` | 59 tests, 46 of them the field-by-field coverage proof |
+| `tests/unit/test_report_schema.py` | the currency check and its own non-vacuity case |
+| `tests/unit/test_sample_reports.py` | the three properties that keep a committed sample honest |
+| CI job `api-guard self-check` | the only job that runs the installed binary over a real socket |
+
+### The two probes, and the gap the second one found
+
+A test that cannot fail proves nothing, so both halves of the redaction requirement were probed
+by breaking the thing they test.
+
+```
+1. The walker, broken so it no longer descends into lists:
+   24 failed, 34 passed   ->  restored: 59 passed
+2. The `authorization header` rule, deleted:
+   59 passed              <-- the gap. Nothing depended on it.
+```
+
+The second result is the useful one. The rule was dead weight as far as the suite could tell,
+because every test that exercised it used `Authorization: Bearer ...`, which the *bearer token*
+rule matches first. It is not redundant: `Authorization: Basic` carries a base64 of
+`user:password`, which no bearer pattern can see. So a case only that rule can satisfy was added,
+and the probe repeated:
+
+```
+   The `authorization header` rule, deleted, with the new case present:
+   1 failed, 58 passed    ->  restored: 59 passed
+```
+
+### The claim that was carefully not made
+
+The DoD says "the JSON validated against a committed JSON Schema". What is true: the schema is
+generated from the model, committed, and a test asserts the committed bytes are what the model
+produces. What is **not** true is that a validator reads that file at runtime - pydantic validates
+against the model. Both facts are in `report_generator`'s header, in the test module's header, in
+the ROADMAP and in decision **D23**, because "schema-validated" is precisely what a reader in a
+hurry rounds that up to. The alternative was a `jsonschema` dependency, rejected for two reasons:
+a runtime dependency in a tool whose argument for being safe to own is a small reviewable surface,
+and two authorities for one shape. It would also have needed the owner's approval under
+`CLAUDE.md`; nothing here did, because pydantic is already a runtime dependency.
+
+### Measured, with the real output
+
+```
+api-guard scope show --target https://example.com            -> exit 3, no lookup, no request
+api-guard test-local --target http://127.0.0.1:8001 (lab)    -> 3 Confirmed, 6 findings, exit 1
+api-guard test-local --target http://127.0.0.1:8000 (ref API) -> 7 Passed,   0 findings, exit 0
+api-guard report --input docs/samples/lab-results.json       -> exit 1
+diff docs/report.schema.json <(api-guard report --schema)    -> identical
+pytest -m "not integration"                                   -> 952 passed in 45.43s
+ruff check .                                                  -> All checks passed!
+```
+
+Both sample runs are the committed documents in `docs/samples/`, so the numbers above and the
+files are the same run rather than two descriptions of one.
+
+### One gap recorded rather than closed
+
+The self-check job **is not a required status check.** Branch protection requires exactly three
+(D8), and adding a fourth is the owner's call, so today a red self-check does not block a merge.
+It is in the PR description and the ROADMAP as an open question rather than left to be noticed.
+
+---
+
+## 2026-12-12 — Milestone 3: Phase 6b committed, re-measured and opened as a pull request
 
 The previous session left Phase 6b **in the working tree**: seven commits of check modules on the
 branch, and fifteen modified or new files - the rewritten lab, its tests and five documents -
