@@ -74,6 +74,17 @@ EXIT_SERVICE_UNAVAILABLE = 4
 #: The default target: the reference API as the README's own instructions start it.
 DEFAULT_TARGET = "http://127.0.0.1:8000"
 
+#: The one sentence an operator is shown before this tool writes anything, and the same sentence
+#: the results document carries. **One string, deliberately:** the warning on the terminal and the
+#: record in the report must not be able to disagree, and the domain is interpolated rather than
+#: retyped because a hardcoded copy of it already went stale once - it still said `.invalid` after
+#: the probe domain moved to `example.com`.
+WRITE_NOTE = (
+    "The live checks WRITE to the target: they register throwaway accounts at "
+    f"{PROBE_EMAIL_DOMAIN} and create a workspace and one note for each. Point this at a lab or "
+    "a dev database, never at anything whose data matters."
+)
+
 #: Printed in the header of every report, every time, with no flag to suppress it. The sentence
 #: this tool exists to not overstate.
 LIMITATION = (
@@ -421,16 +432,9 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
     # Said before the first write, not in a footnote after it. The live checks register two
     # throwaway accounts and create a workspace and a note for each, through the public API; an
     # operator who pointed this at a database they cared about deserves to have been told.
-    if _needs_seeded_state(only):
-        # The domain is interpolated, not retyped: this sentence is the only warning an operator
-        # gets before the tool writes, and a hardcoded copy of the domain is exactly the kind of
-        # detail that goes stale silently. It already did once - it still said `.invalid` after
-        # the domain moved to `example.com`.
-        stderr.write(
-            "note: the live checks WRITE to the target - they register throwaway accounts at "
-            f"{PROBE_EMAIL_DOMAIN} and create a workspace and one note for each. Point this at "
-            "a lab or a dev database, never at anything whose data matters.\n"
-        )
+    seeding_attempted = _needs_seeded_state(only)
+    if seeding_attempted:
+        stderr.write(f"note: {WRITE_NOTE}\n")
 
     with BoundedClient(entry, budget) as client:
         try:
@@ -462,7 +466,7 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
         # that has one, and rate limiting is a control this project tests FOR.
         probes: tuple[Probe, Probe] | None = None
         seed_failure: str | None = None
-        if _needs_seeded_state(only):
+        if seeding_attempted:
             try:
                 probes = seed_two_tenants(client)
             except SeedFailed as exc:
@@ -535,6 +539,18 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
             "timeout_seconds": budget.timeout_seconds,
         },
         "requests_made": requests_made,
+        # Accepted risk R16, recorded in the document and not only on the operator's terminal: a
+        # report read a week later is the only surviving record that the target was written to,
+        # and whoever reads it may not be the person who saw the warning. Two facts rather than
+        # one boolean, because a seed that FAILED did not necessarily write nothing - the
+        # registration can succeed and the step after it fail, and "seeded_accounts: false"
+        # alone would read as "nothing was created".
+        "wrote_to_target": {
+            "seeding_attempted": seeding_attempted,
+            "seeding_succeeded": probes is not None,
+            "probe_email_domain": PROBE_EMAIL_DOMAIN,
+            "note": WRITE_NOTE,
+        },
         "seconds_spent_waiting_for_the_rate_cap": round(slept, 3),
         "reachability": reachability,
         "limitation": LIMITATION,
@@ -597,6 +613,27 @@ def _command_audit_dependencies(
     return _render_check_results([result], stdout)
 
 
+def _describe_write_record(record: object) -> str:
+    """One header line saying whether this run created data on the target (accepted risk R16).
+
+    A document produced before this field existed is rendered as **not recorded**, never as
+    "no": absent evidence is not evidence of absence, and the one thing a reader must not be
+    told is that a run which may have created accounts created nothing. A seed that failed is
+    its own third answer for the same reason - the registration can succeed and the step after
+    it fail.
+    """
+    if not isinstance(record, dict):
+        return "not recorded by the run that produced this document"
+    if not record.get("seeding_attempted"):
+        return "no - no selected check needed an account, so nothing was created"
+    if record.get("seeding_succeeded"):
+        return (
+            f"YES - two throwaway accounts at {record.get('probe_email_domain', '?')}, each "
+            "with a workspace and one note"
+        )
+    return "ATTEMPTED and failed - rows may still exist from before the step that failed"
+
+
 def render_markdown(results: dict[str, object]) -> str:
     """A minimal renderer. The finding schema, the JSON Schema and redaction land in Phase 6c.
 
@@ -623,6 +660,7 @@ def render_markdown(results: dict[str, object]) -> str:
         f"{budget.get('max_requests', '?')} "
         f"(cap {budget.get('max_requests_per_second', '?')}/s, "
         f"{budget.get('timeout_seconds', '?')}s per request)",
+        f"- **Wrote to the target:** {_describe_write_record(results.get('wrote_to_target'))}",
         "",
         "## What this report is not",
         "",

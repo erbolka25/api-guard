@@ -34,10 +34,12 @@ from api_guard.cli import (
     EXIT_USAGE,
     LIMITATION,
     PLANNED_CHECKS,
+    WRITE_NOTE,
     main,
     render_markdown,
 )
 from api_guard.cli import run as console_script_entry
+from api_guard.probes import PROBE_EMAIL_DOMAIN
 
 
 def run(*argv: str) -> tuple[int, str, str]:
@@ -492,6 +494,100 @@ def test_test_local_writes_to_stdout_when_no_out_is_given(
     )
     assert code == EXIT_OK
     assert json.loads(out)["target"] == loopback_server
+
+
+def test_a_read_only_selection_records_that_nothing_was_written(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    """`--check cors-preflight` needs no account, so the run must both stay silent about
+    writing and *say in the document* that it wrote nothing.
+
+    The pair matters: the terminal warning is seen once by one person, and the document is the
+    only record anybody reading the report a week later has.
+    """
+    code, out, err = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--check",
+        "cors-preflight",
+    )
+    assert code == EXIT_OK
+    assert "WRITE" not in err
+    record = json.loads(out)["wrote_to_target"]
+    assert record["seeding_attempted"] is False
+    assert record["seeding_succeeded"] is False
+    assert record["probe_email_domain"] == PROBE_EMAIL_DOMAIN
+    # The same string the operator would have been shown, not a second copy of the sentence.
+    assert record["note"] == WRITE_NOTE
+
+
+def test_a_run_that_needs_an_account_warns_before_it_writes_and_records_the_attempt(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    """The stub server cannot be registered against, so seeding is *attempted* and fails.
+
+    That is the third state on purpose, and it is why the record is two fields rather than one
+    boolean: a failed seed is not proof that nothing was created, because the registration can
+    succeed and the step after it fail.
+    """
+    code, out, err = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--out",
+        str(tmp_path / "results.json"),
+    )
+    assert code == EXIT_FINDINGS, err
+    assert WRITE_NOTE in err
+    assert PROBE_EMAIL_DOMAIN in err
+    assert "no probe state could be created" in err
+    record = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))[
+        "wrote_to_target"
+    ]
+    assert record["seeding_attempted"] is True
+    assert record["seeding_succeeded"] is False
+
+
+def test_the_warning_and_the_document_cannot_disagree_about_the_probe_domain() -> None:
+    """One sentence, named once. A second hardcoded copy of the domain already went stale."""
+    assert PROBE_EMAIL_DOMAIN in WRITE_NOTE
+    assert "WRITE" in WRITE_NOTE
+    assert ".invalid" not in WRITE_NOTE
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (None, "not recorded"),
+        ({"seeding_attempted": False, "seeding_succeeded": False}, "no -"),
+        (
+            {
+                "seeding_attempted": True,
+                "seeding_succeeded": True,
+                "probe_email_domain": PROBE_EMAIL_DOMAIN,
+            },
+            "YES",
+        ),
+        ({"seeding_attempted": True, "seeding_succeeded": False}, "ATTEMPTED and failed"),
+    ],
+)
+def test_the_markdown_header_says_whether_the_run_wrote_to_the_target(
+    record: object, expected: str
+) -> None:
+    """Four states, and the first one is the point: a document from before this field existed
+    renders as *not recorded*, never as "no". Rendering an absent record as "nothing was
+    written" would invent the one reassurance a reader must not be given."""
+    overrides = {} if record is None else {"wrote_to_target": record}
+    rendered = render_markdown(results_fixture(**overrides))
+    header = next(
+        line for line in rendered.splitlines() if line.startswith("- **Wrote to the target:**")
+    )
+    assert expected in header, header
 
 
 # ---------------------------------------------------------------------------------- report
