@@ -25,6 +25,7 @@ import pytest
 
 from api_guard import __version__
 from api_guard.cli import (
+    ALL_CHECK_NAMES,
     DEFAULT_TARGET,
     EXIT_FINDINGS,
     EXIT_OK,
@@ -33,10 +34,12 @@ from api_guard.cli import (
     EXIT_USAGE,
     LIMITATION,
     PLANNED_CHECKS,
+    WRITE_NOTE,
     main,
     render_markdown,
 )
 from api_guard.cli import run as console_script_entry
+from api_guard.probes import PROBE_EMAIL_DOMAIN
 
 
 def run(*argv: str) -> tuple[int, str, str]:
@@ -190,16 +193,75 @@ def openapi_document() -> dict[str, object]:
     }
 
 
-def test_inspect_openapi_counts_and_lists_the_operations(tmp_path: Path) -> None:
+def test_inspect_openapi_counts_the_operations_and_runs_module_as_checks(
+    tmp_path: Path,
+) -> None:
+    """The counts, and the three module A checks reported by name with a status each.
+
+    Every check appears, Passed ones included. A report that prints only what it found cannot be
+    told apart from a report in which nothing ran.
+    """
     path = tmp_path / "openapi.json"
     path.write_text(json.dumps(openapi_document()), encoding="utf-8")
     code, out, _ = run("inspect-openapi", str(path))
-    assert code == EXIT_OK
+    assert code == EXIT_FINDINGS, "the fixture declares no security, so there are findings"
     assert "title:      API Guard" in out
     assert "paths:      3" in out
     assert "operations: 6" in out, "a non-method key such as 'parameters' was counted"
-    assert "DELETE  /api/v1/notes/{note_id}" in out
-    assert "Phase 6b" in out, "the inventory must say what it does not yet check"
+    for check in (
+        "openapi-security-declared",
+        "openapi-security-explicitly-disabled",
+        "openapi-deprecated-operations",
+    ):
+        assert check in out, f"{check} is missing from the summary"
+    assert "Passed" in out and "Confirmed" in out
+    assert "DOES NOT ESTABLISH:" in out
+
+
+def test_inspect_openapi_lists_each_operation_as_open_or_authenticated_with_inventory(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    code, out, _ = run("inspect-openapi", str(path), "--inventory")
+    assert code == EXIT_FINDINGS
+    assert "[OPEN] DELETE  /api/v1/notes/{note_id}" in out
+    assert "security schemes: (none)" in out
+
+
+def test_the_public_allow_list_turns_the_findings_into_a_clean_run(tmp_path: Path) -> None:
+    """And the exit code goes with it: 1 while there is a Confirmed finding, 0 once the operations
+    are named as public on purpose. A tool in a script is read by its exit code."""
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    public = [
+        arg
+        for name in (
+            "GET /api/v1/health",
+            "GET /api/v1/notes",
+            "POST /api/v1/notes",
+            "GET /api/v1/notes/{note_id}",
+            "PATCH /api/v1/notes/{note_id}",
+            "DELETE /api/v1/notes/{note_id}",
+        )
+        for arg in ("--public", name)
+    ]
+    code, out, _ = run("inspect-openapi", str(path), *public)
+    assert code == EXIT_OK
+    assert "No check produced a finding" in out
+    assert "not a clean bill of health" in out, (
+        "a zero-finding offline run must still say a document can be right about a wrong API"
+    )
+
+
+def test_a_run_with_findings_and_no_public_list_says_the_list_is_the_callers_to_curate(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "openapi.json"
+    path.write_text(json.dumps(openapi_document()), encoding="utf-8")
+    _, out, _ = run("inspect-openapi", str(path))
+    assert "nothing was named public" in out
+    assert "this tool cannot know it" in out
 
 
 def test_inspect_openapi_reads_the_real_applications_schema(tmp_path: Path) -> None:
@@ -212,10 +274,13 @@ def test_inspect_openapi_reads_the_real_applications_schema(tmp_path: Path) -> N
 
     path = tmp_path / "openapi.json"
     path.write_text(json.dumps(create_app().openapi()), encoding="utf-8")
-    code, out, _ = run("inspect-openapi", str(path))
-    assert code == EXIT_OK
-    assert "GET     /api/v1/health" in out
-    assert "POST    /api/v1/auth/login" in out
+    code, out, _ = run("inspect-openapi", str(path), "--inventory")
+    assert code == EXIT_FINDINGS, "five operations of this API are public, and none was named"
+    assert "[OPEN] GET     /api/v1/health" in out
+    assert "[OPEN] POST    /api/v1/auth/login" in out
+    assert "[auth] GET     /api/v1/users/me" in out, (
+        "an authenticated operation must be marked differently from a public one"
+    )
 
 
 def test_inspect_openapi_opens_no_socket_and_takes_no_url(tmp_path: Path) -> None:
@@ -337,6 +402,12 @@ def test_test_local_writes_a_results_document_against_a_real_loopback_target(
         loopback_server,
         "--scope-file",
         str(tmp_path / "absent.toml"),
+        # `--check cors-preflight` narrows the run to the one check a bare stub server can
+        # actually answer. Unnarrowed, this stub legitimately produces findings - it has no
+        # security headers and no body ceiling - and asserting EXIT_OK there would have meant
+        # weakening a check to keep an old test green.
+        "--check",
+        "cors-preflight",
         "--out",
         str(out_path),
     )
@@ -353,7 +424,10 @@ def test_test_local_writes_a_results_document_against_a_real_loopback_target(
         "status_code": 200,
         "reachable": True,
     }
-    assert results["requests_made"] == 1
+    # The reachability probe plus the one narrowed check. Asserted exactly, because the request
+    # count is what the budget is spent from and a check that quietly made extra requests would
+    # be a check whose cost nobody could predict from the report.
+    assert results["requests_made"] == 2
     assert results["findings"] == []
     assert results["limitation"] == LIMITATION
     assert datetime.fromisoformat(results["started_at"]).tzinfo is not None
@@ -363,7 +437,12 @@ def test_a_results_document_names_every_check_that_did_not_run(
     tmp_path: Path, loopback_server: str
 ) -> None:
     """A report whose 'Not tested' section is empty reads as a report in which everything was
-    tested. The 6b checks are listed by name from 6a onwards for exactly that reason."""
+    tested, so every check reports a status and every skipped one carries a reason.
+
+    The exit code here is EXIT_FINDINGS, not EXIT_OK: the stub server answers only
+    `/api/v1/health`, so it genuinely has no security headers and no body ceiling, and those are
+    real findings about it. Asserting EXIT_OK would mean weakening a check to keep a test green.
+    """
     code, _, _ = run(
         "test-local",
         "--target",
@@ -373,12 +452,28 @@ def test_a_results_document_names_every_check_that_did_not_run(
         "--out",
         str(tmp_path / "results.json"),
     )
-    assert code == EXIT_OK
+    assert code == EXIT_FINDINGS, (
+        "the stub server really has no security headers and no body ceiling; those are findings "
+        "about it, and this test runs the whole suite on purpose"
+    )
     results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
-    not_tested = {item["check"] for item in results["not_tested"]}
-    assert not_tested == {name for name, _ in PLANNED_CHECKS}
-    assert len(not_tested) == 10
+    # Every check reports a status, and every Not tested one carries a reason. The stub server
+    # answers only /api/v1/health, so most checks cannot complete against it - which is exactly
+    # the shape this assertion is for: a reason per skipped check, never a silent omission.
+    reported = {item["check"] for item in results["checks"]}
+    assert reported == set(ALL_CHECK_NAMES), reported
     assert all(item["reason"] for item in results["not_tested"])
+    not_tested = {item["check"] for item in results["not_tested"]}
+    assert not_tested, "nothing was skipped against a stub server, so this proved nothing"
+    assert PLANNED_CHECKS == (), (
+        "every named check now exists; a planned-check list that outlives its checks claims a "
+        "check did not run when it did, which is the same lie as the reverse and harder to notice"
+    )
+    # Module D is reported, never run, by a target command.
+    assert "dependencies" in not_tested
+    assert "PyPI" in next(
+        item["reason"] for item in results["not_tested"] if item["check"] == "dependencies"
+    )
 
 
 def test_test_local_writes_to_stdout_when_no_out_is_given(
@@ -390,9 +485,109 @@ def test_test_local_writes_to_stdout_when_no_out_is_given(
         loopback_server,
         "--scope-file",
         str(tmp_path / "absent.toml"),
+        # `--check cors-preflight` narrows the run to the one check a bare stub server can
+        # actually answer. Unnarrowed, this stub legitimately produces findings - it has no
+        # security headers and no body ceiling - and asserting EXIT_OK there would have meant
+        # weakening a check to keep an old test green.
+        "--check",
+        "cors-preflight",
     )
     assert code == EXIT_OK
     assert json.loads(out)["target"] == loopback_server
+
+
+def test_a_read_only_selection_records_that_nothing_was_written(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    """`--check cors-preflight` needs no account, so the run must both stay silent about
+    writing and *say in the document* that it wrote nothing.
+
+    The pair matters: the terminal warning is seen once by one person, and the document is the
+    only record anybody reading the report a week later has.
+    """
+    code, out, err = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--check",
+        "cors-preflight",
+    )
+    assert code == EXIT_OK
+    assert "WRITE" not in err
+    record = json.loads(out)["wrote_to_target"]
+    assert record["seeding_attempted"] is False
+    assert record["seeding_succeeded"] is False
+    assert record["probe_email_domain"] == PROBE_EMAIL_DOMAIN
+    # The same string the operator would have been shown, not a second copy of the sentence.
+    assert record["note"] == WRITE_NOTE
+
+
+def test_a_run_that_needs_an_account_warns_before_it_writes_and_records_the_attempt(
+    tmp_path: Path, loopback_server: str
+) -> None:
+    """The stub server cannot be registered against, so seeding is *attempted* and fails.
+
+    That is the third state on purpose, and it is why the record is two fields rather than one
+    boolean: a failed seed is not proof that nothing was created, because the registration can
+    succeed and the step after it fail.
+    """
+    code, out, err = run(
+        "test-local",
+        "--target",
+        loopback_server,
+        "--scope-file",
+        str(tmp_path / "absent.toml"),
+        "--out",
+        str(tmp_path / "results.json"),
+    )
+    assert code == EXIT_FINDINGS, err
+    assert WRITE_NOTE in err
+    assert PROBE_EMAIL_DOMAIN in err
+    assert "no probe state could be created" in err
+    record = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))[
+        "wrote_to_target"
+    ]
+    assert record["seeding_attempted"] is True
+    assert record["seeding_succeeded"] is False
+
+
+def test_the_warning_and_the_document_cannot_disagree_about_the_probe_domain() -> None:
+    """One sentence, named once. A second hardcoded copy of the domain already went stale."""
+    assert PROBE_EMAIL_DOMAIN in WRITE_NOTE
+    assert "WRITE" in WRITE_NOTE
+    assert ".invalid" not in WRITE_NOTE
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (None, "not recorded"),
+        ({"seeding_attempted": False, "seeding_succeeded": False}, "no -"),
+        (
+            {
+                "seeding_attempted": True,
+                "seeding_succeeded": True,
+                "probe_email_domain": PROBE_EMAIL_DOMAIN,
+            },
+            "YES",
+        ),
+        ({"seeding_attempted": True, "seeding_succeeded": False}, "ATTEMPTED and failed"),
+    ],
+)
+def test_the_markdown_header_says_whether_the_run_wrote_to_the_target(
+    record: object, expected: str
+) -> None:
+    """Four states, and the first one is the point: a document from before this field existed
+    renders as *not recorded*, never as "no". Rendering an absent record as "nothing was
+    written" would invent the one reassurance a reader must not be given."""
+    overrides = {} if record is None else {"wrote_to_target": record}
+    rendered = render_markdown(results_fixture(**overrides))
+    header = next(
+        line for line in rendered.splitlines() if line.startswith("- **Wrote to the target:**")
+    )
+    assert expected in header, header
 
 
 # ---------------------------------------------------------------------------------- report

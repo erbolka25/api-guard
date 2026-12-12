@@ -1,0 +1,1930 @@
+{
+  "components": {
+    "schemas": {
+      "AdminAuditEventPage": {
+        "additionalProperties": false,
+        "description": "One page of the audit trail, newest first.\n\n``next_cursor`` is ``None`` on the last page, and it is opaque by contract. Unlike the three\nother paginated endpoints in this project, a tampered cursor here **can** move the window\nanywhere in the table - because the query has no scoping predicate to fall back on, by design.\nThat is not a weakening: the caller is a platform administrator who may read every row\nanyway, so the worst a forged cursor achieves is a different page of rows they were already\nentitled to, or a 422. It is called out because the reasoning written on\n``SecurityEventPage`` (\"the query is scoped to the caller regardless of what the cursor\nsays\") is the one sentence in this project that is **not** true of this endpoint, and a\nreader who carried it over would believe a guarantee that is not there.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/AdminAuditEventRead"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "title": "AdminAuditEventPage",
+        "type": "object"
+      },
+      "AdminAuditEventRead": {
+        "additionalProperties": false,
+        "description": "One audit row, as a platform administrator sees it.\n\n``extra=\"forbid\"`` like every other schema in this project: on an output model it is the\nguard against a field arriving by accident from a future refactor that validated an ORM\nobject into this type.",
+        "properties": {
+          "actor_user_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor User Id"
+          },
+          "event_time": {
+            "format": "date-time",
+            "title": "Event Time",
+            "type": "string"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "resource_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Id"
+          },
+          "resource_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Type"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Id"
+          }
+        },
+        "required": [
+          "event_type",
+          "event_time",
+          "metadata"
+        ],
+        "title": "AdminAuditEventRead",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "LoginRequest": {
+        "additionalProperties": false,
+        "description": "Login input.\n\nNote which bound is here and which is deliberately **not**:\n\n- ``max_length`` on the password **is** enforced, for the same reason as on registration:\n  Argon2's cost is proportional to its input and the verification happens *before* the\n  caller is authenticated, so an unbounded password is unbounded work an anonymous client\n  can demand (T4.2). This bound is about the request, not about the account.\n- ``min_length`` is deliberately **absent**, even though registration requires 12. A\n  minimum on login would lock out every user whose password predates the current policy -\n  the policy is about what we let people *choose*, not about what we let them *prove*. It\n  would also turn a short guess into a 422 while a wrong guess of legal length returns 401,\n  which hands an attacker a free bit about the policy and breaks the identical-response\n  rule we are otherwise careful about.\n\n``extra=\"forbid\"`` for the usual reason (API3): a client sending\n``{\"email\": ..., \"password\": ..., \"is_platform_admin\": true}`` gets a 422 rather than a\nsilently ignored field.\n\nThe email is NOT normalised here, unlike ``UserCreate``. Normalisation happens in the\nservice, so that a caller typing ``Erbol@Example.com`` reaches the same stored row - and\nso that there is exactly one place where the lookup form is decided.",
+        "properties": {
+          "email": {
+            "format": "email",
+            "maxLength": 254,
+            "title": "Email",
+            "type": "string"
+          },
+          "password": {
+            "maxLength": 128,
+            "title": "Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "password"
+        ],
+        "title": "LoginRequest",
+        "type": "object"
+      },
+      "LogoutRequest": {
+        "additionalProperties": false,
+        "description": "What POST /auth/logout accepts, alongside a valid access token in the header.\n\nBoth credentials are needed, and each does a different job. The **access token** says who\nis asking, so that one user cannot log another out. The **refresh token** says which\nsession to end: a user may have several (phone, laptop, a CI job), and \"log out\" has to\nmean one of them rather than all of them. Ending every session on every logout would be a\nsurprising and occasionally destructive default.",
+        "properties": {
+          "refresh_token": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Refresh Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "refresh_token"
+        ],
+        "title": "LogoutRequest",
+        "type": "object"
+      },
+      "MemberAdd": {
+        "additionalProperties": false,
+        "description": "What a caller may send to `POST /api/v1/workspaces/{id}/members`.\n\n`role` is typed as the `Role` enum, so an undeclared value is a 422 from the framework\nbefore any code runs - the caller cannot reach the service with `role=\"superuser\"` or\n`role=\"Owner\"`. That the *caller's own* role permits granting this one is a separate\nquestion, answered by `may_assign` in the service, and the two must not be confused: this\nvalidation says the value is a role, not that the caller may hand it out.\n\nThere is no `user_id` field, only `email`. That is a deliberate narrowing: a `user_id` would\nlet a caller add an account they had learned the id of without knowing anything else about\nit, and ids leak (logs, links, screenshots) in a way addresses do not. An address is\nsomething the inviter has to actually know. The cost is accepted risk **R9** - the endpoint\nreveals to an owner or admin whether an address is registered - which is recorded in\n`docs/THREAT_MODEL.md` together with why the alternatives are worse.",
+        "properties": {
+          "email": {
+            "format": "email",
+            "title": "Email",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "email",
+          "role"
+        ],
+        "title": "MemberAdd",
+        "type": "object"
+      },
+      "MemberRoleUpdate": {
+        "additionalProperties": false,
+        "description": "What a caller may send to `PATCH /api/v1/workspaces/{id}/members/{user_id}`.\n\n**One field: the new role.** What is deliberately not here is the whole of this model's\nsecurity value:\n\n- **no `user_id`.** The member being changed is named in the **path**, never in the body.\n  One identifier for one thing: a body field as well would create two sources for the same\n  answer, and the only question then is which one the service reads - a bug that is invisible\n  until the two disagree, at which point the authorization check ran against one id and the\n  write against the other. That exact mismatch is a known class of IDOR.\n- **no `from_role` / `previous_role`.** A caller-supplied \"current\" role would be an\n  unverified claim deciding an authorization question (`may_manage` is keyed on the target's\n  current role) and would then be written into an append-only audit row. The service reads it\n  off the membership row inside the transaction instead.\n- **no `workspace_id`.** Same rule as the path/body split above, and the same rule\n  `NoteUpdate` follows by having no `workspace_id`: \"move this membership to another\n  workspace\" is not refused, it is **unexpressible**. A refusal is a check that can be got\n  wrong; an absent field cannot be.\n\n`role` is typed as the `Role` enum, so `\"superuser\"` or `\"Owner\"` is a 422 from the framework\nbefore any handler code runs. That the *caller* may grant this particular role is a separate\nquestion answered by `may_assign` in the service, and that the caller may touch this\nparticular *member* is a third answered by `may_manage`. This validation says only that the\nvalue is a role.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "MemberRoleUpdate",
+        "type": "object"
+      },
+      "MembershipRead": {
+        "additionalProperties": false,
+        "description": "A membership that was just created, as the caller who created it sees it.\n\nThree fields, and `email` is **not** among them. The caller sent the address, so echoing it\ntells them nothing - and a response model that carries another user's address is a model\nthat will eventually be reused on an endpoint where the reader did not supply it. The\n`user_id` is the identifier the caller needs to refer to this membership later.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "user_id",
+          "role"
+        ],
+        "title": "MembershipRead",
+        "type": "object"
+      },
+      "NoteCreate": {
+        "additionalProperties": false,
+        "description": "What a caller may send to `POST /api/v1/notes`. **Four fields.**\n\n`workspace_id` **is** here, unlike on `NoteUpdate`, and the asymmetry is deliberate rather\nthan an oversight: a note has to be created *somewhere*, so the caller must name a workspace,\nand that name is then authorized (`Action.NOTE_CREATE` -> a non-member gets 404). Choosing\nwhere to put a new note is a legitimate input; choosing to move an existing one is not an\noperation this API has.\n\nThere is no `owner_user_id`, no `id`, no `created_at` and no `updated_at`:\n\n- **`owner_user_id` does not exist**, so a note owned by somebody else cannot be asked for.\n  The author is the authenticated caller, resolved from a verified token.\n- **`id` does not exist**, so a caller cannot choose a note's identifier - which would let\n  them propose one, have it rejected as a duplicate, and learn that it already exists.\n- **the timestamps do not exist**, so they cannot be back-dated. `created_at` is the database\n  clock, which is the only clock an audit trail can rely on.",
+        "properties": {
+          "content": {
+            "maxLength": 20000,
+            "title": "Content",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility"
+          },
+          "workspace_id": {
+            "format": "uuid",
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "title",
+          "content",
+          "visibility"
+        ],
+        "title": "NoteCreate",
+        "type": "object"
+      },
+      "NotePage": {
+        "additionalProperties": false,
+        "description": "One page of visible notes, newest first.\n\n`next_cursor` is `None` on the last page. Opaque **by contract** - the client passes it back\nunchanged - which is what lets the keyset encoding change without a breaking API change. It is\n**not** a security boundary: it encodes a timestamp and a note id, and the query is scoped to\nthe caller regardless of what the cursor says, so a tampered cursor can only move the caller's\nown window within the notes they may already see, or be rejected as malformed.",
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/NoteRead"
+            },
+            "title": "Notes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "notes"
+        ],
+        "title": "NotePage",
+        "type": "object"
+      },
+      "NoteRead": {
+        "additionalProperties": false,
+        "description": "One note as a permitted reader sees it. An allow-list of seven fields.\n\n`owner_user_id` **is** exposed, and that is a decision with a cost. On a workspace-visible\nnote it tells every member of the workspace who wrote it, which is the point - a shared note\nwith no visible author is not useful, and the identifier is already implied by the content in\nmost real cases. It is a UUID rather than an email address, so the response does not hand out\nother people's contact details (the narrowing `MembershipRead` makes for the same reason).\n\nWhat is deliberately not here:\n\n- **no workspace name.** It would be a second place a workspace's name is served, from an\n  endpoint whose authorization is about the note. A client that needs it has\n  `GET /api/v1/workspaces/{id}`.\n- **no author email or display name.** Resolving it would be a join that puts another user's\n  personal data into every note read, for no caller that needs it (T3.3).\n- **no permission flags** (`can_edit`, `can_delete`). Tempting, because a client has to guess\n  otherwise - and rejected for now because it would be a *second* rendering of the policy,\n  served per row, free to disagree with `NOTE_PERMISSIONS` the day somebody computes it with\n  one conjunct missing. The matrix is published in `docs/SECURITY_ARCHITECTURE.md`; a client\n  that wants certainty gets it from a 403, which is the authoritative answer. Recorded as a\n  deliberate omission rather than a gap, and a reasonable thing for a later phase to add\n  *generated from the same table*.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "owner_user_id": {
+            "format": "uuid",
+            "title": "Owner User Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility"
+          },
+          "workspace_id": {
+            "format": "uuid",
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workspace_id",
+          "owner_user_id",
+          "title",
+          "content",
+          "visibility",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "NoteRead",
+        "type": "object"
+      },
+      "NoteUpdate": {
+        "additionalProperties": false,
+        "description": "What a caller may send to `PATCH /api/v1/notes/{id}`. **Three fields, all optional.**\n\nSee the module docstring for why `workspace_id` and `owner_user_id` are absent rather than\nrefused - it is the most important thing about this class.\n\nEvery field defaults to `None` meaning \"not supplied\", and **`None` may not be sent\nexplicitly**: the annotations are `str | None` only so that omission has a representation, and\neach validator below refuses an explicit `null`. Without that, `{\"title\": null}` would be\nindistinguishable from an omitted title inside the service - and the two mean completely\ndifferent things to a caller (\"leave it alone\" versus \"clear it\"). Clearing a title is not an\noperation (the database forbids a blank one), so the honest answer to `null` is 422.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "NoteUpdate",
+        "type": "object"
+      },
+      "RefreshRequest": {
+        "additionalProperties": false,
+        "description": "What POST /auth/refresh accepts.\n\nThe token arrives in the JSON body rather than in an ``Authorization`` header, because it\nis not a credential for *this* request - it is the thing being exchanged. Putting it in the\nheader would also mean two different credential types sharing one header, and code that has\nto guess which it received.",
+        "properties": {
+          "refresh_token": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Refresh Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "refresh_token"
+        ],
+        "title": "RefreshRequest",
+        "type": "object"
+      },
+      "Role": {
+        "description": "A membership's role. **Workspace-scoped** (D1): meaningful only with its workspace.\n\n``StrEnum`` rather than a plain class of constants, which is the opposite of the choice made\nfor ``AuditEventType`` - and the difference is worth stating, because the reasoning is not\n\"whichever felt nicer\".\n\n``AuditEventType`` is a plain class because its values have to be written into a ``CHECK``\nconstraint inside a migration, and a migration cannot import application code; so the list\nnecessarily exists twice and a test asserts the two agree. That is also true of ``Role``'s\nvalues - they are in migration 0009's ``CHECK`` too - but ``Role`` has a second job\n``AuditEventType`` does not: it is a **key into the permission matrix**, and it is compared,\niterated and used as a parameter type throughout the service layer. An enum gives that an\nexhaustive membership (``set(Role)``), which is what lets the matrix tests prove they cover\nevery role rather than every role somebody remembered. ``StrEnum`` specifically, so the\nvalue stored in the database is the plain string ``\"owner\"`` and a comparison against one\ncannot silently be false.",
+        "enum": [
+          "owner",
+          "admin",
+          "member"
+        ],
+        "title": "Role",
+        "type": "string"
+      },
+      "SecurityEventPage": {
+        "additionalProperties": false,
+        "description": "One page of events, newest first.\n\n``next_cursor`` is ``None`` on the last page. It is an opaque string by contract - the\nclient must pass it back unchanged and must not parse it - which is what lets the keyset\nencoding change later without breaking anybody. It is **not** a security boundary: it\nencodes a timestamp and a row id, both of which belong to the caller's own events, and the\nquery is scoped to the caller regardless of what the cursor says. A cursor that has been\ntampered with can therefore only move the caller's own window, or be rejected as malformed\n- it cannot reach another user's rows.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SecurityEventRead"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "title": "SecurityEventPage",
+        "type": "object"
+      },
+      "SecurityEventRead": {
+        "additionalProperties": false,
+        "description": "One event, as the account's owner sees it.",
+        "properties": {
+          "event_time": {
+            "format": "date-time",
+            "title": "Event Time",
+            "type": "string"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_type",
+          "event_time",
+          "summary"
+        ],
+        "title": "SecurityEventRead",
+        "type": "object"
+      },
+      "TokenPairResponse": {
+        "additionalProperties": false,
+        "description": "The login and refresh response: an access token plus its refresh token.\n\nField names follow the OAuth 2.0 bearer-token response (RFC 6749 §5.1). We are not an\nOAuth server, but these are the names every HTTP client, test tool and code generator\nalready understands, so inventing our own would be churn with no benefit.\n\n``expires_in`` is a duration in seconds rather than an absolute timestamp, and it describes\nthe **access** token only. A duration keeps the client's behaviour from depending on its\nown clock being right - a skewed clock would otherwise discard valid tokens or keep expired\nones. The server's ``exp`` claim remains the authority; this field is a hint for the\nclient's refresh scheduling, not something the API trusts when a token comes back.\n\nThe refresh token's lifetime is deliberately **not** reported. A client can do nothing\nuseful with it: its correct behaviour is to refresh when the access token expires and to\nre-login if that fails. Publishing it would tell an attacker who found one exactly how long\nit is worth keeping.\n\nDeliberately absent: anything about the user. A login response carrying the user's id,\nemail or flags is how an endpoint acquires a second, unversioned view of a resource that\nnobody remembers to keep in sync with ``UserRead``. The client can call\n``GET /api/v1/users/me`` with the access token it just received.",
+        "properties": {
+          "access_token": {
+            "title": "Access Token",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "refresh_token": {
+            "title": "Refresh Token",
+            "type": "string"
+          },
+          "token_type": {
+            "default": "bearer",
+            "title": "Token Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "access_token",
+          "refresh_token",
+          "expires_in"
+        ],
+        "title": "TokenPairResponse",
+        "type": "object"
+      },
+      "UserCreate": {
+        "additionalProperties": false,
+        "description": "Registration input. Everything the client is allowed to decide, and nothing else.",
+        "properties": {
+          "email": {
+            "format": "email",
+            "maxLength": 254,
+            "title": "Email",
+            "type": "string"
+          },
+          "password": {
+            "maxLength": 128,
+            "minLength": 12,
+            "title": "Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "password"
+        ],
+        "title": "UserCreate",
+        "type": "object"
+      },
+      "UserRead": {
+        "additionalProperties": false,
+        "description": "Registration/profile output: an explicit allow-list of three fields.\n\nListing what goes *out* (rather than excluding what must not) means a column added to the\nmodel later - a password reset token, an internal flag, a billing id - is invisible here by\ndefault. Opt-in exposure fails safe; opt-out exposure fails open (T3.3).\n\nDeliberately absent: ``password_hash`` (A2 - offline cracking material, and nothing a client\ncan use), ``is_platform_admin`` (tells an attacker which accounts are worth targeting), and\n``is_active`` (an internal state signal).",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "title": "Email",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "created_at"
+        ],
+        "title": "UserRead",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "Visibility": {
+        "description": "How widely a note is shared. Stored on the note row; half of every policy lookup.\n\n``StrEnum`` for the reasons :class:`Role` gives: the value stored in the database is the\nplain string, it is a key into a policy table, and ``set(Visibility)`` is what lets the tests\nprove they cover every value rather than every value somebody remembered.\n\nTwo values and no third, deliberately. ``\"public\"`` is not here: this API has no\nunauthenticated read path at all, and a visibility level whose enforcement does not exist\nwould be a policy the system cannot honour - the same reason :class:`Action` is not\npre-populated with actions for endpoints that have not been built.",
+        "enum": [
+          "private",
+          "workspace"
+        ],
+        "title": "Visibility",
+        "type": "string"
+      },
+      "WorkspaceCreate": {
+        "additionalProperties": false,
+        "description": "What a caller may send to `POST /api/v1/workspaces`. **Exactly one field.**\n\nThere is no `owner_id`, no `role`, no `id` and no `created_at`, and the absence is the\ncontrol:\n\n- **`owner_id` does not exist**, so there is no way to ask for a workspace owned by somebody\n  else. The owner is the authenticated caller, resolved from a verified token in\n  `create_workspace`, which is a value the request cannot influence.\n- **`role` does not exist**, so there is no way to ask to be created as anything but the\n  owner.\n- **`id` does not exist**, so a caller cannot choose a workspace's identifier - which would\n  let them pick one, have it rejected as a duplicate, and learn that it already exists.\n\nWith `extra=\"forbid\"`, sending any of them is a 422 and **no row is created**. The tests\nassert both halves, because \"returns 422\" and \"wrote nothing\" are different claims and only\nthe second one is about the database.",
+        "properties": {
+          "name": {
+            "description": "Display name for the workspace. Not unique.",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "WorkspaceCreate",
+        "type": "object"
+      },
+      "WorkspaceDeleteConfirmation": {
+        "additionalProperties": false,
+        "description": "What a caller must send to `DELETE /api/v1/workspaces/{id}`: the workspace's exact name.\n\nThis is the project's answer to OWASP **API6 (Unrestricted Access to Sensitive Business\nFlows)**, and the category is worth stating precisely because it is the one most often\nmisread as a rate-limiting problem. API6 is about a flow that is **correctly authorised** and\nharmful when it is executed *without deliberation* - by a mis-click, a retried script, a\ncopied cURL line, or a request an attacker persuaded a logged-in owner's browser to make.\nEvery authorization check in this project would pass all four of those, because in each case\nthe owner really did make the request.\n\nRequiring the name means the request cannot be **assembled** without naming what it destroys.\nA script that deletes \"the workspace at this id\" has to be a script that knows which\nworkspace that is.\n\n**It is not a second credential, and must never be described as one.** Any member of the\nworkspace can read its name from `GET /api/v1/workspaces/{id}`, so an attacker who has got\nthis far can supply it. What it stops is the *accidental* and the *blind* request; what stops\nthe thief is the freshness gate, and what stops the unauthorised is the permission matrix.\nThree independent controls, each honest about which failure it closes - the confirmation\npretending to be an authorization factor would be the dangerous version, because it would\nlook like a reason not to have the other two.\n\n**Why a body and not a `?confirm=` query parameter.** A query string lands in access logs,\nbrowser history, referrer headers and proxy logs; a deletion confirmation sitting in a log\nline is a deletion confirmation an attacker can copy. The body is also what makes the\n`extra=\"forbid\"` + `min_length=1` validation meaningful - an omitted field is a 422 naming it,\nwhere a missing query parameter would default to empty and have to be special-cased.\n\nThe cost, recorded because it is a real interoperability risk: **some proxies and HTTP client\nlibraries drop a body on `DELETE`.** RFC 9110 permits one and defines no semantics for it. A\n`POST /workspaces/{id}/deletion` would avoid that entirely at the price of an endpoint whose\nmethod lies about what it does. The method was kept; the caveat is in `README.md` and in the\nreport's \"what was not checked\".",
+        "properties": {
+          "confirm_name": {
+            "description": "The workspace's exact name, as a deliberate confirmation. Case-sensitive. Surrounding whitespace is trimmed, matching how the name was stored.",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Confirm Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirm_name"
+        ],
+        "title": "WorkspaceDeleteConfirmation",
+        "type": "object"
+      },
+      "WorkspacePage": {
+        "additionalProperties": false,
+        "description": "One page of the caller's workspaces, newest membership first.\n\n`next_cursor` is `None` on the last page. Opaque **by contract** - the client passes it back\nunchanged and must not parse it - which is what lets the keyset encoding change without a\nbreaking API change. It is **not** a security boundary: it encodes a timestamp and a\nmembership id that both belong to the caller's own rows, and the query is scoped to the\ncaller regardless of what the cursor says, so a tampered cursor can only move the caller's\nown window or be rejected as malformed.",
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceRead"
+            },
+            "title": "Workspaces",
+            "type": "array"
+          }
+        },
+        "required": [
+          "workspaces"
+        ],
+        "title": "WorkspacePage",
+        "type": "object"
+      },
+      "WorkspaceRead": {
+        "additionalProperties": false,
+        "description": "One workspace as a member sees it, **plus that member's own role in it**.\n\nAn allow-list of four fields. What is deliberately not here:\n\n- **no member list and no member count.** Who else is in a workspace is a separate endpoint\n  with its own authorization decision, and it still does not exist - 3c-1 added the\n  endpoints that *change* a membership, not one that lists them, so an owner can change a\n  role only for a user id they already know. Folding a member list in here would mean every\n  read of a workspace discloses a list of email addresses, which is OWASP API3 / threat T3.3\n  by convenience.\n- **no `created_by`.** It would be an identifier for another user in a response, for no\n  caller that needs it.\n\n`role` is the **caller's** role, not a property of the workspace - two members reading the\nsame workspace correctly get different values. It is here because \"which of your workspaces\ncan you administer?\" is otherwise an N+1 of extra requests, and because the field being the\nreader's own role (rather than anybody else's) is what keeps it free of other people's data.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "role"
+        ],
+        "title": "WorkspaceRead",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "Bearer": {
+        "description": "Paste the access_token returned by POST /api/v1/auth/login.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "API Guard",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/admin/audit-events": {
+      "get": {
+        "description": "The audit trail of the whole deployment, newest first. Keyset-paginated.\n\nThis is the only endpoint in the API that returns rows belonging to somebody other than the\ncaller or their tenant. Every other read is scoped by a ``WHERE`` clause - to the caller's own\nid, or to a workspace their membership was resolved against - and that predicate *is* the\nauthorization control (OWASP API1). Here there is no such predicate, by design, so the control\nmoves entirely to the gates below and to the fact that the read is recorded.\n\nWhat refuses a caller, in the order the refusals happen\n-------------------------------------------------------\n1. **Not authenticated** - 401, from ``get_current_caller`` through ``PlatformAdmin``.\n2. **Not a platform administrator** - **404**, byte-identical to a path that does not exist.\n   The reasoning, including why not 403 and what the choice does and does not buy, is on\n   ``require_platform_admin._admin_surface_not_found``.\n3. **Authenticated too long ago** - 401 with the RFC 9470 challenge\n   ``error=\"insufficient_user_authentication\"``, from 3c-1's freshness gate, reused rather\n   than reimplemented. A thief holding a live access token for an administrator's account\n   therefore cannot read the trail: rotation cannot renew ``auth_time`` (``start_session`` is\n   its only writer), so refreshing a stolen family every minute for a week never makes it\n   fresh. This is the second use of the gate outside security-events and the first on a read\n   that is not the caller's own.\n4. **Over the per-administrator limit** - 429 with ``Retry-After``.\n\nWhy freshness on a *read*, when 3c-1 spent it only on destructive writes. The gate's policy\nnote says it is spent where the damage is \"irreversible or total\". A full read of the audit\ntrail is neither irreversible nor destructive - and it is **total**: it is every security\nevent of every account and every tenant in one place, which makes it the highest-value\ndisclosure the API can make. It is also, for an attacker who has reached an administrator's\nsession, the single most useful request available - it tells them which of their own steps\nwere recorded. So the window is spent here, and the cost is honest: an administrator who\ncomes back to the page an hour later re-enters their password.\n\nWhy this read is audited when ordinary reads are not\n----------------------------------------------------\nEvery successful call writes one ``admin_audit_read`` event, in the same transaction as the\nread. The full argument is on ``AdminAuditReadMetadata``; the three-line version is that this\nis the one endpoint where somebody reads data that is not theirs, that the audit trail is the\nmechanism by which every *other* privileged action is reviewable - so a reader of the whole\ntrail who left no trace would be the one actor the system cannot describe - and that the\nvolume objection which exempts ordinary reads does not apply, because the rate limit bounds\nhow many such rows one administrator can write per hour by configuration rather than by their\nenthusiasm.\n\nThe row records the **query** (how many rows were served, and the filters), never the result.\nRecording the result would copy a page of the audit log into the audit log.\n\nWhat the response does not contain\n----------------------------------\nThe row's own ``id``: the cursor is the only handle needed to continue, and an event id would\nbe an identifier for a resource with no endpoint. Nothing is rendered or summarised -\n``metadata`` is returned as stored, which is a statement about what the **write** side is\nallowed to store (every schema has ``extra=\"forbid\"``) rather than a hole here. See\n`app/schemas/admin.py` for why this differs from the user-facing endpoint.",
+        "operationId": "read_audit_events_api_v1_admin_audit_events_get",
+        "parameters": [
+          {
+            "description": "How many events to return (1-50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "description": "How many events to return (1-50).",
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque continuation token from a previous page's next_cursor.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque continuation token from a previous page's next_cursor.",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Only events of this type. Validated against the allow-list.",
+            "in": "query",
+            "name": "event_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only events of this type. Validated against the allow-list.",
+              "title": "Event Type"
+            }
+          },
+          {
+            "description": "Only events recorded against this workspace.",
+            "in": "query",
+            "name": "workspace_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only events recorded against this workspace.",
+              "title": "Workspace Id"
+            }
+          },
+          {
+            "description": "Only events at or after this instant (ISO-8601).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only events at or after this instant (ISO-8601).",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Only events at or before this instant (ISO-8601).",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only events at or before this instant (ISO-8601).",
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminAuditEventPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Not authenticated, or the password was verified too long ago (WWW-Authenticate: Bearer error=\"insufficient_user_authentication\")"
+          },
+          "404": {
+            "description": "The caller is not a platform administrator. **Byte-identical to the 404 for a path that does not exist** - see `require_platform_admin` for why this is a 404 and not a 403."
+          },
+          "422": {
+            "description": "Invalid limit, cursor, event_type or time window"
+          },
+          "429": {
+            "description": "Per-administrator rate limit exceeded"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "The whole audit trail, across every tenant (platform administrators only)",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "description": "Authenticate and mint a short-lived access token plus a refresh token.\n\nOne response for three different failures\n-----------------------------------------\nAn unknown address, a wrong password and a deactivated account all produce **exactly** this\n401 with **exactly** this body. Any difference - a different status, a different wording,\nan extra header, even a different body length - is an account enumeration oracle: it lets\nan unauthenticated caller test whether an address has an account here, which is both a\nprivacy leak (A6) and the first step of a targeted attack, because a confirmed address is\nworth phishing and an unconfirmed one is not (T2.4).\n\nThe response-time half of that oracle is handled in the service layer (a dummy Argon2\nverify on the unknown-address path, and ``is_active`` checked only after the password), so\nthe two halves of the same leak are closed in the two places they arise.\n\nNote the honest gap: ``POST /auth/register`` still answers 409 for an address that exists,\nwhich is the same leak by a different route. It is accepted risk R1 in THREAT_MODEL §8 -\nclosing it properly needs an out-of-band email confirmation flow we do not have. Being\ncareful here and careless there would be theatre, so it is recorded as an open gap rather\nthan quietly ignored.\n\nNo ``WWW-Authenticate`` header on this 401, unlike the protected routes\n----------------------------------------------------------------------\nThat header invites the client to retry *this same request* with HTTP authentication, and\nin a browser it pops the native basic-auth dialog. Credentials here arrive in a JSON body,\nnot in an ``Authorization`` header, so advertising a challenge scheme would be both wrong\nand user-hostile. 401 is still the right status: the request failed for lack of valid\ncredentials.",
+        "operationId": "login_api_v1_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenPairResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid email or password"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exchange credentials for an access token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "description": "Revoke the refresh token's family **and** the access token used to make this request.\n\nBoth halves are necessary, and leaving either out makes \"logged out\" a lie:\n\n- revoking only the refresh family leaves the current access token valid for up to 15 more\n  minutes, so the user is told they are logged out while their token still opens every\n  endpoint;\n- revoking only the access token leaves the refresh token able to mint a new one\n  immediately, so the logout lasts exactly as long as the client chooses to honour it.\n\n**Always 200, whatever happened.** If the refresh token does not exist, or exists but\nbelongs to somebody else, the response is identical to a successful logout and *nothing is\nchanged*. The ownership check lives in the service's ``WHERE`` clause, so another user's\ntoken is not merely rejected - it is never found, and there is no code path on which it\ncould be acted upon.\n\nTwo reasons for the uniform 200. First, a 404 for \"no such token\" would make this endpoint\nan oracle for testing whether a token is live, which is useful to someone who has found one\nin a log. Second, there is no action the client could take differently: a caller asking to\nend a session it does not have has already got what it wanted.\n\nThe access token is revoked *even when* the refresh token was not ours, because the caller\ndid authenticate with it and did ask to be logged out - honouring the half of the request\nthat is unambiguously theirs is better than refusing both.\n\n**Deliberately not rate limited** (2c-2), unlike the other three auth routes. Each of those\nis reachable with no credential at all, which is what makes an unbounded request rate an\nanonymous resource-consumption lever. This one requires a valid, unrevoked access token, so\nan attacker must already hold a live credential to reach the write at all - and a caller\nholding one can do more interesting things than log themselves out repeatedly. Limiting it\nwould also mean an attacker who floods it could stop a legitimate user from logging out,\nwhich inverts the control: the security-relevant direction here is that logout always\nworks.",
+        "operationId": "logout_api_v1_auth_logout_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogoutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Logout Api V1 Auth Logout Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "End the session this refresh token belongs to",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/refresh": {
+      "post": {
+        "description": "Rotate a refresh token: the presented one is consumed, a new pair is returned.\n\nDeliberately **unauthenticated** in the ``Authorization`` sense. The whole point of this\nendpoint is to be callable once the access token has expired - requiring a valid access\ntoken to get a new one would make the refresh mechanism useless. The refresh token in the\nbody *is* the credential.\n\nEvery failure - unknown token, expired token, a token already rotated, a token whose owner\nhas been deleted or deactivated - returns this same 401 with this same body. The reasons\nare distinguished only in the internal log (decision D6). That matters more here than on\nlogin: \"this token was already used\" versus \"this token never existed\" would tell an\nattacker holding a stolen token whether the victim has refreshed since the theft, which is\nprecisely the information that tells them whether to act now.\n\nNo ``WWW-Authenticate`` header, for the same reason as login: the credential is in a JSON\nbody, so advertising an HTTP auth challenge would be wrong and would pop a browser dialog.\n\n**Rate limited per source address since 2c-2.** An attacker guessing refresh tokens is\nguessing at 2^256, so that was never the endpoint's weak point; the reason it needs a limit\nis that each call is a database write, and an unauthenticated write endpoint with no\nceiling is a resource-consumption problem (T4.3) regardless of whether the guesses can ever\nsucceed.",
+        "operationId": "refresh_api_v1_auth_refresh_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenPairResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Invalid refresh token"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exchange a refresh token for a new token pair",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/register": {
+      "post": {
+        "operationId": "register_api_v1_auth_register_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register a new user",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "liveness_api_v1_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Liveness Api V1 Health Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Liveness",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/v1/health/ready": {
+      "get": {
+        "operationId": "readiness_api_v1_health_ready_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Readiness",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/v1/notes": {
+      "get": {
+        "description": "Only the notes this caller may see, inside one workspace. Keyset-paginated, newest first.\n\n`workspace_id` is **required**, not optional, and that is a deliberate narrowing. A\ncross-workspace \"all my notes\" feed would be a second query shape with its own predicate -\na second place for the tenant boundary to be written, which is one more than this project\nwants. A client that needs the union makes one request per workspace, which it can do because\n`GET /api/v1/workspaces` tells it which workspaces it has.\n\n**Two independent reasons another tenant's note cannot appear here**: the workspace gate\nrefuses a non-member before the query runs, and the query itself joins through the caller's\nmembership. Either alone would be sufficient; both are present because the first is an\nauthorization check (which could be deleted) and the second is the shape of the query (which\ncould not be deleted without breaking it).\n\nA member of a workspace with no visible notes gets `{\"notes\": [], \"next_cursor\": null}` and a\n200 - not a 404. An empty collection is a successful answer to a well-formed question.",
+        "operationId": "list_in_workspace_api_v1_notes_get",
+        "parameters": [
+          {
+            "description": "Only notes in this workspace. Required.",
+            "in": "query",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "Only notes in this workspace. Required.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "How many to return (1-50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "description": "How many to return (1-50).",
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque continuation token from a previous page's next_cursor.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque continuation token from a previous page's next_cursor.",
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "No such workspace, **or** the caller is not a member"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "The notes in one workspace that the caller may see",
+        "tags": [
+          "notes"
+        ]
+      },
+      "post": {
+        "description": "Create a note. The caller is its author, by construction.\n\n**The author is not an input.** `NoteCreate` has no `owner_user_id` field and `extra=\"forbid\"`\nmakes sending one a 422 with no row created. The author is `current_user`, resolved from a\nverified token in exactly one place in this codebase - stronger than validating a submitted\nid against the caller's own, because there is no input to get the comparison wrong about\n(OWASP API3 / T3.1).\n\nThe caller must be a member of the workspace they name, which is checked as\n`Action.NOTE_CREATE` before anything about the note is evaluated - so a non-member gets the\nworkspace 404 and cannot learn whether the workspace exists by trying to write to it.",
+        "operationId": "create_api_v1_notes_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "No such workspace, **or** the caller is not a member"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many note writes by this caller"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Create a note in a workspace the caller belongs to",
+        "tags": [
+          "notes"
+        ]
+      }
+    },
+    "/api/v1/notes/{note_id}": {
+      "delete": {
+        "description": "Delete a note. The author always; a workspace owner or admin **only if it is shared**.\n\nThe one operation in this API where a user may act on another user's object, which is why it\nis the note operation that is audited: `note_deleted` records the author's id, whether a\nmoderator rather than the author did it, and the note's visibility at the moment of deletion -\nthe last being what makes the trail able to show that the rule was honoured, since the note\ndoes not exist afterwards.\n\nA *private* note is never deletable by anybody but its author, and the refusal is a **404\nrather than a 403**: the scoped query never returns it, so a workspace admin cannot even\nestablish that it exists.\n\n204 with no body. There is nothing left to describe, and echoing the deleted note's content\nback would be a copy of exactly what the caller asked to be rid of.",
+        "operationId": "delete_api_v1_notes__note_id__delete",
+        "parameters": [
+          {
+            "description": "The note's UUID.",
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "description": "The note's UUID.",
+              "format": "uuid",
+              "title": "Note Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted. No body."
+          },
+          "403": {
+            "description": "The caller may see this note and may not delete it - a workspace-visible note they did not write, when they are a plain member"
+          },
+          "404": {
+            "description": "No such note, or the caller may not see it"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many note writes by this caller"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Delete a note (author, or a moderator for a shared note)",
+        "tags": [
+          "notes"
+        ]
+      },
+      "get": {
+        "description": "Read one note. The core OWASP API1 surface of this project.\n\nThe check is not in this function, and there is no state in which this handler holds a note\nthe caller may not read: `read_note` resolves it through the scoped query, so a note that\nfails either predicate produces no row at all.",
+        "operationId": "read_one_api_v1_notes__note_id__get",
+        "parameters": [
+          {
+            "description": "The note's UUID.",
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "description": "The note's UUID.",
+              "format": "uuid",
+              "title": "Note Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "No such note, **or** it is in another workspace, **or** it is a private note the caller did not write. All three are deliberately indistinguishable - see the module docstring."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "One note the caller may read",
+        "tags": [
+          "notes"
+        ]
+      },
+      "patch": {
+        "description": "Edit a note. **The author only**, at either visibility.\n\nNot even a workspace owner may edit a colleague's note. The reasoning is in\n`app/core/permissions.py` and is worth repeating here because this is the endpoint it governs:\nan admin who could edit a member's note could change what that person is recorded as having\nwritten, under their name. That is attribution forgery rather than moderation, and the\nmoderation need - something must be done about this note - is served by DELETE, which removes\ncontent without rewriting authorship.\n\n`workspace_id` and `owner_user_id` are **not fields on `NoteUpdate`**, so moving a note to\nanother workspace and transferring its ownership are not operations this API has. They are\n422s from validation rather than refusals by a check; see the schema module for why absence is\nthe stronger control.",
+        "operationId": "update_api_v1_notes__note_id__patch",
+        "parameters": [
+          {
+            "description": "The note's UUID.",
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "description": "The note's UUID.",
+              "format": "uuid",
+              "title": "Note Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "The caller may see this note but did not write it"
+          },
+          "404": {
+            "description": "No such note, or the caller may not see it"
+          },
+          "422": {
+            "description": "A malformed body, an oversized field, an explicit `null`, **or** a `workspace_id` / `owner_user_id` field - which do not exist on the model, so they are refused by validation and nothing is changed"
+          },
+          "429": {
+            "description": "Too many note writes by this caller"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Edit a note's title, content or visibility (author only)",
+        "tags": [
+          "notes"
+        ]
+      }
+    },
+    "/api/v1/users/me": {
+      "get": {
+        "description": "Return the caller's own record.\n\nNote there is no ``/users/{id}`` route in this phase, and that is the point: \"me\" is\nresolved from the verified token, never from a path parameter, so there is no identifier\nfor a caller to change. An endpoint that took an id would need an object-level\nauthorization check to be safe (OWASP API1 / T1.1), and that machinery lands in Phase 3\nalong with the cross-tenant tests that prove it. Until then the API offers no way to ask\nabout another user at all, which is the strongest version of that control.",
+        "operationId": "read_current_user_api_v1_users_me_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "The authenticated caller's own profile",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/v1/users/me/security-events": {
+      "get": {
+        "description": "The caller's own security history: sign-ins, failed sign-ins, sign-outs, token reuse.\n\nThis is the channel that makes reuse detection visible to the person it concerns. Until it\nexisted, a stolen refresh token was detected, the session was killed, a log line was\nwritten - and the user experienced an unexplained logout, which is also exactly what R2's\nfalse positive looks like. A genuine theft and a benign double-refresh were\nindistinguishable to the only person who could act on the difference.\n\nWhy nothing here names a user\n-----------------------------\nThere is **no user identifier in this route** - no path parameter, no query parameter, no\nfield in a body. The identity comes from ``CurrentUser``, which is resolved from a verified\ntoken in exactly one place in this codebase. That is deliberately stronger than adding an\nauthorization check to a ``/users/{id}/security-events`` route: a check can be forgotten, or\nbe subtly wrong about which id it compares, and the classic OWASP API1 bug is precisely a\nhandler that loads by a path id and then forgets to ask whose it is. Here there is no input\nto get the check wrong about. The scoping predicate additionally lives in the query's\n``WHERE`` clause (``list_security_events``), so no intermediate value ever holds another\nuser's row - two independent reasons the answer cannot contain somebody else's events.\n\nWhy a thief cannot read this, and the window in which they still can\n-------------------------------------------------------------------\nAn earlier design gated this endpoint on a *fresh password login*, reasoning that a thief\nholds refresh tokens and not the password. **That reasoning was wrong** and the correction\nis recorded in ``docs/THREAT_MODEL.md``: an access token minted from a stolen family stayed\nvalid for up to 15 minutes after reuse detection, so the thief could read this page and\nlearn they had been detected - which is the one fact the whole design exists to withhold.\n\nWhat closes it is the ``fid`` claim: every access token names its refresh family, and\n``get_current_user`` refuses a token whose family has no live row. The moment reuse\ndetection kills the family, every access token minted from it stops working - here and\neverywhere else.\n\nWhat narrows the window before detection: step-up freshness\n-----------------------------------------------------------\n``FreshCaller`` adds a second requirement on top of the family check (2c-4): the **password**\nmust have been verified within ``SECURITY_EVENTS_MAX_AUTH_AGE_MINUTES`` (default 10), read\nfrom the session's row in the database and never from a token claim. A caller who is merely\n*authenticated* is not enough, because every access token in the system traces back to some\nlogin; what is required is a *recent* one.\n\nThe property the whole gate rests on is that **rotation cannot renew it**. ``auth_time`` is\nwritten only by ``start_session``, which runs only after a password verifies, so a thief who\nrefreshes a stolen family every minute for a week never becomes fresh. Getting that\ninheritance rule backwards - stamping ``auth_time`` at rotation - would produce a gate that\nis permanently open for exactly the attacker it is meant to stop, and it would fail\nsilently, which is why there is a test asserting the value is byte-identical after ten\nrotations and another asserting it has exactly one assignment site in the application.\n\nA stale session gets **401** with ``WWW-Authenticate: Bearer\nerror=\"insufficient_user_authentication\"`` (RFC 9470) and the same generic body as every\nother 401 - 401 rather than 403 because the deficiency is in the authentication and the\ncaller can fix it by re-entering their password, which is what a challenge means. The\nreasoning, and the cost of making this one 401 distinguishable, is in\n``app/api/deps.py:_stale_authentication``.\n\nThe honest remainder: within those minutes, a thief holding a valid access token from a\nlive family is indistinguishable from the owner and can read this page. Freshness narrows\nR7's window from \"until the owner's next refresh\" to \"the first few minutes after a real\nlogin\", and does not close it - a token stolen inside that window is fresh by construction,\nand what covers it is the ``fid`` check plus reuse detection. A thief who stole the\n*password* reads everything regardless, now and under any future design.\n\nWhat the response deliberately does not contain\n-----------------------------------------------\nThree fields: the event type, the time, and a sentence. No raw metadata, no row ids, no IP\naddresses (none are stored), no addresses or tokens (none are stored). The summary is\nrendered server-side, so the day somebody adds a field to an event's metadata schema it\ndoes **not** silently appear in an API response.",
+        "operationId": "read_my_security_events_api_v1_users_me_security_events_get",
+        "parameters": [
+          {
+            "description": "How many events to return (1-50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "description": "How many events to return (1-50).",
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque continuation token from a previous page's next_cursor.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque continuation token from a previous page's next_cursor.",
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityEventPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Not authenticated, or the password was verified too long ago (WWW-Authenticate: Bearer error=\"insufficient_user_authentication\")"
+          },
+          "422": {
+            "description": "Invalid limit or cursor"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "The authenticated caller's own security events",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/v1/workspaces": {
+      "get": {
+        "description": "Only the workspaces the caller is a member of. Keyset-paginated, newest membership first.\n\n**This route takes no user identifier** - no path parameter, no query parameter, no field in\na body. The identity comes from `CurrentUser`, and the scoping predicate lives in the\nquery's `WHERE` clause (`list_workspaces_for_user`), so no intermediate value ever holds a\nworkspace the caller does not belong to. Two independent reasons the answer cannot contain\nanother tenant's workspace, and the first one means there is no input to get a check wrong\nabout (OWASP API1 / T1.3).\n\nA caller who belongs to nothing gets `{\"workspaces\": [], \"next_cursor\": null}` and a 200 -\nnot a 404. An empty collection is a successful answer to a well-formed question; 404 would\nbe saying the endpoint does not exist.",
+        "operationId": "list_mine_api_v1_workspaces_get",
+        "parameters": [
+          {
+            "description": "How many to return (1-50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "description": "How many to return (1-50).",
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque continuation token from a previous page's next_cursor.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque continuation token from a previous page's next_cursor.",
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "The workspaces the caller belongs to",
+        "tags": [
+          "workspaces"
+        ]
+      },
+      "post": {
+        "description": "Create a workspace. The caller becomes its `owner`, in one transaction.\n\n**The owner is not an input.** There is no `owner_id` field on `WorkspaceCreate` and no\n`role` field, and with `extra=\"forbid\"` sending either is a 422 with no row created. The\nowner is `current_user`, resolved from a verified token in exactly one place in this\ncodebase. That is stronger than validating an `owner_id` against the caller's own id, because\nthere is no input to get the comparison wrong about (OWASP API3 / T3.1).\n\n**No permission check, deliberately.** At this moment the caller has no role in a workspace\nthat does not exist, so there is no `(role, action)` pair to look up - which is why\n`Action` has no `WORKSPACE_CREATE` member. Authentication is the whole gate. The reasoning is\nwritten out in `app/core/permissions.py`, because an absent check should be a decision\nsomebody can find rather than a gap somebody notices.",
+        "operationId": "create_api_v1_workspaces_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Create a workspace; the caller becomes its owner",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}": {
+      "delete": {
+        "description": "Delete a workspace, its memberships and its notes. **Owner only, confirmed, and fresh.**\n\nThe only irreversible operation in the API, and the only one that destroys content belonging\nto users who did not ask for it - every note in the tenant goes with it, through the\n`ON DELETE CASCADE` on `notes`. Three independent gates, each closing a failure the other two\ndo not:\n\n- **Authorization.** `WORKSPACE_DELETE` is `owner` alone (§2.1 of the architecture document).\n  An admin runs a workspace; ending it is not part of that.\n- **`confirm_name`.** OWASP **API6**: the flow is correctly authorised and harmful without\n  deliberation. A mis-clicked button, a retried script and a request an attacker induced a\n  logged-in owner's browser to make all pass every authorization check in this project,\n  because in each case the owner really did make the request. Requiring the name means the\n  request cannot be *assembled* without naming what it destroys. It is **not** a second\n  credential - any member can read the name - and `WorkspaceDeleteConfirmation` says so at\n  length, because a confirmation mistaken for an authorization factor would look like a\n  reason not to have the third gate.\n- **Freshness**, unconditionally. The one thing a token holder cannot renew is a recent\n  password verification (`start_session` is the only writer of `auth_time`), so this is what\n  stops a thief holding a live access token - who passes the first gate, because as far as\n  the system can tell they *are* the owner, and can pass the second, because they can read\n  the name.\n\nA mismatched name is a **409 and not a 422**: the body is well-formed and processable, the\nvalue in it is simply not true of the resource. The refusal does not echo the real name,\nbecause that would complete the confirmation on the caller's behalf.\n\n**The audit row outlives the workspace.** `audit_events.workspace_id` has no foreign key -\nthe permanent Phase 3a decision - and this endpoint is the moment it exists for: all three\nreferential actions would either destroy the evidence or make deletion impossible. One\n`workspace_deleted` event is written, carrying how many memberships and notes were destroyed;\nno `member_removed` events are written for the people who lose access, which is a stated\nlimitation (§7) rather than an oversight.",
+        "operationId": "delete_one_workspace_api_v1_workspaces__workspace_id__delete",
+        "parameters": [
+          {
+            "description": "The workspace's UUID.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "The workspace's UUID.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceDeleteConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The workspace, its memberships and its notes are gone. No body."
+          },
+          "401": {
+            "description": "The caller's password was verified too long ago (RFC 9470 step-up challenge). Required unconditionally for this endpoint."
+          },
+          "403": {
+            "description": "Only an owner may delete a workspace"
+          },
+          "404": {
+            "description": "No such workspace, or the caller is not a member"
+          },
+          "409": {
+            "description": "`confirm_name` is not this workspace's name. Nothing was deleted."
+          },
+          "422": {
+            "description": "`confirm_name` is missing, blank or over-long"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Delete a workspace and everything in it (owner only, confirmed by name)",
+        "tags": [
+          "workspaces"
+        ]
+      },
+      "get": {
+        "description": "Members only. A non-member gets the same 404 as a workspace that does not exist.\n\nThis is the project's first endpoint that takes an **object identifier belonging to a shared\nresource**, which makes it the first real OWASP API1 surface (T1.3). Everything before it was\neither `/users/me`-shaped - no identifier at all - or scoped by a `WHERE` clause on the\ncaller's own rows.\n\nThe check is not in this function. `read_workspace` resolves the caller's membership of\n*this* workspace, and the query that does so has the caller's id in its `WHERE` clause, so\nthere is no state in which this handler holds a workspace the caller is not a member of.",
+        "operationId": "read_one_api_v1_workspaces__workspace_id__get",
+        "parameters": [
+          {
+            "description": "The workspace's UUID.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "The workspace's UUID.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "No such workspace, **or** the caller is not a member. The two are deliberately indistinguishable - see the module docstring."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "One workspace the caller is a member of",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/members": {
+      "post": {
+        "description": "Add a user to this workspace, enforcing both the action and the role-assignment rules.\n\n**Rate limit first**, and called at the top of the handler rather than declared as a\n`dependencies=[Depends(...)]` - the same choice the auth routes make, for the same reason:\nwith a dependency the ordering is a property of FastAPI's resolution order, true today,\ninvisible in the route and verifiable only by somebody who knows the framework's internals.\nHere it is the first thing a reviewer reads.\n\nIt is keyed on the **authenticated caller**, which is the only dimension in the policy that\nthe caller cannot change for free, and that is what makes it a real bound on accepted risk\n**R9**: this endpoint tells an owner or admin whether an email address is registered, so the\nlimit is literally \"how many address-existence checks one account may make per hour\". An IP\nlimit would be no limit at all against somebody who can change address.\n\nWhy a 404 for an unknown email is safe here even though the workspace 404 has a different\nbody\n--------------------------------------------------------------------------------------------\nThe two 404s carry **different** detail strings, which looks like an oracle and is not. To\nreach the \"no such user\" branch a caller must already have passed the membership check - so\nthey are provably an owner or admin of this workspace and already know it exists. A\nnon-member, whatever email they send, always gets the workspace 404 and learns nothing: the\nmembership check runs first, unconditionally, and nothing about the email is evaluated\nbefore it.\n\nThat ordering is the control, not the wording. If the email were resolved first, a non-member\ncould probe address existence against any workspace id at all, and the distinct bodies would\nthen genuinely leak. The service enforces the order\n(`authorize_action` -> `may_assign` -> email lookup) and\n`test_a_non_member_cannot_probe_email_existence` asserts it.",
+        "operationId": "add_one_member_api_v1_workspaces__workspace_id__members_post",
+        "parameters": [
+          {
+            "description": "The workspace's UUID.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "The workspace's UUID.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "The caller's role does not permit adding a member at that role"
+          },
+          "404": {
+            "description": "No such workspace / the caller is not a member, **or** no registered user has that email address (accepted risk R9)"
+          },
+          "409": {
+            "description": "That user is already a member"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "description": "Too many member additions by this caller"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Add a registered user to a workspace",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/members/{user_id}": {
+      "delete": {
+        "description": "Remove a member. **Pointing at yourself is \"leave\", and every role may do that.**\n\nOne endpoint for two actions, selected in the service by whether the path id is the caller's\nown. They are two different `Action` members (`MEMBER_REMOVE` and `MEMBER_LEAVE`) rather than\none action with a flag, so the self case has its own row in the published permission matrix\ninstead of living in a conditional - and so that an admin, who may not act on another admin,\nis not thereby trapped in a workspace.\n\n**A removed member loses access on their very next request**, with nothing revoked. Their\naccess token remains cryptographically valid and correct: being evicted from a workspace is\nnot being logged out, and they may still read `/users/me`. What ends immediately is their\n*workspace* access, because every workspace-scoped request resolves the membership row from\nthe database on the way in - so the row's absence is the whole of the revocation.\n`test_a_removed_members_still_valid_token_is_refused_immediately` asserts it with the token\nthe member was holding before the removal.\n\n**Their notes are not touched.** A removal deletes one membership row and nothing else: no\nnote is deleted, moved or reassigned. The reasoning is accepted risk **R10** - removal is\nreversible and content destruction is not - and the consequence is that the removed member's\n*private* notes become unreachable by anybody while they are out, and readable again the\nmoment they are re-added.\n\n204 with no body. There is nothing to return - the resource is gone - and an empty 200 would\ninvite a client to parse a body that is not there.",
+        "operationId": "remove_one_member_api_v1_workspaces__workspace_id__members__user_id__delete",
+        "parameters": [
+          {
+            "description": "The workspace's UUID.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "The workspace's UUID.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The member's user UUID (not the membership row's id).",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "description": "The member's user UUID (not the membership row's id).",
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The membership is gone. No body."
+          },
+          "401": {
+            "description": "The caller's password was verified too long ago, for the removal of an `owner` (RFC 9470 step-up challenge)"
+          },
+          "403": {
+            "description": "The caller's role does not permit removing anybody, **or** not a member holding that role"
+          },
+          "404": {
+            "description": "No such workspace / the caller is not a member, **or** that user is not a member of it"
+          },
+          "409": {
+            "description": "The removal would leave the workspace with no owner"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Remove a member, or leave the workspace",
+        "tags": [
+          "workspaces"
+        ]
+      },
+      "patch": {
+        "description": "Change one member's role. Promotion and demotion, including to and from `owner`.\n\n**Ownership transfer is this endpoint used twice.** Promote the successor to `owner`, then\ndemote or remove yourself. There is no `POST .../transfer`, deliberately: a transfer endpoint\nwould be the only place in the API where one call both grants and revokes the highest\nprivilege there is, and it would have to decide on the caller's behalf whether \"transfer\"\nmeans demote-to-admin, demote-to-member or remove. Two requests, two audit rows, each\nrefusable on its own merits.\n\nThree independent authorization questions, all answered in the service and none of them here:\nmay the caller change roles at all, may they act on a member holding *that* role, and may\nthey grant *this* role. An admin passes the first and must fail at least one of the others\nfor every escalation they might attempt - which is why there are three tables in\n`app/core/permissions.py` and nothing in this function.\n\n**`freshness_gate` is passed in, not applied here.** The gate is 2c-4's\n`require_fresh_authentication`, deferred: whether this request needs a recent password\ndepends on the target's current role, and a route may not query the membership tables. The\nservice invokes it exactly when `requires_fresh_authentication` says the policy demands it -\nfor a change with `owner` on either end, and not otherwise. See `app/api/deps.py` for why\nthis is one mechanism with two call shapes rather than two mechanisms.",
+        "operationId": "change_one_member_role_api_v1_workspaces__workspace_id__members__user_id__patch",
+        "parameters": [
+          {
+            "description": "The workspace's UUID.",
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "description": "The workspace's UUID.",
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The member's user UUID (not the membership row's id).",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "description": "The member's user UUID (not the membership row's id).",
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberRoleUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MembershipRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "The caller's password was verified too long ago, for a change that grants or revokes `owner` (RFC 9470 step-up challenge)"
+          },
+          "403": {
+            "description": "The caller's role does not permit role changes, **or** not changes to a member holding that role, **or** not changes to that role"
+          },
+          "404": {
+            "description": "No such workspace / the caller is not a member, **or** that user is not a member of it (indistinguishable from a user id that does not exist)"
+          },
+          "409": {
+            "description": "The change would leave the workspace with no owner"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ],
+        "summary": "Change a member's role",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    }
+  }
+}

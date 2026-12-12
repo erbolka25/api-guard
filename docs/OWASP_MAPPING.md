@@ -166,6 +166,41 @@ headline evidence is an inventory over response *types* and not over endpoints.
 | **Six API2 tests moved from the app's connection to the owner's** | ✅ | The six arrangements that flipped `is_active` through the runtime role are now `writes_committed` tests in `tests/integration/test_deactivated_subject.py`, where the **arrangement** commits as the owner and the **request under test** runs as `apiguard_app`: *escalate the setup step, not the test*. Two of them are this project's headline API2 evidence - `test_the_three_login_failure_responses_are_byte_identical` and `test_every_refresh_failure_returns_a_byte_identical_body` (D6) - and until this phase they were the ones never exercising the runtime role's grants |
 | The 500 handler and HSTS both depend on configuration this repo cannot observe | 🟡 | **Accepted risk R14.** HSTS, `ALLOWED_HOSTS` and the reverse proxy's own body limit (4a) are deployment requirements written down rather than controls claimed. Production start-up refusal is the strongest thing a codebase can do about a fact it cannot observe, and it deliberately does **not** cover HSTS: a deployment behind a proxy that sets the header itself would then be unable to start, and a start-up refusal that fires on a correct configuration is one somebody routes around. Revisit when there is a real deployment, where a Phase 6 CLI check can verify it **from outside** - which no unit test can |
 
+## Phase 6b checks (the security-testing CLI, mapped to the items it tests for)
+
+This table is about the **tool**, not about the API: every row above is a control this codebase
+implements, and every row here is a check `api_guard/` performs against a running target. The two
+are deliberately kept apart - a control and a check for that control are different claims, and
+collapsing them is how "we tested it" comes to mean "we built it".
+
+**The status column means something narrower than elsewhere in this document.** ✅ means *this
+check has been shown to find the bug it looks for*: a bug of that exact shape is planted in
+`lab/vulnerable_app/`, the check reports **Confirmed** against the lab, and the same check reports
+**Passed** against the hardened reference API. 🟡 means the check runs and reports a status, but
+**no planted bug proves it can find anything** - it has only ever been run against an application
+built to resist it, and a clean result from that pairing is indistinguishable from a broken check.
+Both halves are asserted by `tests/integration/test_cli_checks_against_the_lab.py`, parametrised
+over `lab.vulnerable_app.PLANTED_BUGS`.
+
+| Check | Item | Status | What it does, and what it does not establish |
+|---|---|---|---|
+| `cross-tenant-authorization` | **API1:2023** | ✅ | Seeds two unrelated tenants and has each try to read the other's **private** note by id, **both directions** - a scoping bug that happens to be correct one way round is exactly what a single-direction check misses. Confirmed against **LAB-1** (the route does a bare `db.get(Note, note_id)`), Passed against the reference API. It does not establish that any *other* object-bearing route is scoped: it tests the note-read route it was given, with two identities. |
+| `mass-assignment` | **API3:2023** | ✅ | Sends a note update carrying `owner_user_id`, a field that exists in no input schema, and asserts **both halves**: that the request was accepted *and* that the field took effect. Confirmed against **LAB-2**, Passed against the reference API (422 from `extra="forbid"`, raised before any handler runs). A check that only read the status code could pass on the weaker half, which can be true while nothing changed. |
+| `security-headers` | **API8:2023** | ✅ | Samples three response types - a 200, a 401 and a 404 - and reports a finding per response missing any expected header, because headers are a property of **every** response rather than of a route. Confirmed against **LAB-3** (the lab's own header middleware sends three of the four expected headers and never sends `Content-Security-Policy`): three findings, one per sampled response. It does not sample the **500**, which is the response that bypasses middleware and the one 4b had to fix separately - no check here forces an error. |
+| `cors-preflight` | **API8:2023** | 🟡 | Sends an `OPTIONS` preflight from an unapproved `Origin` and reports a finding only if the response **approves** it. No planted bug: the lab does not weaken CORS, so this check has never been shown to fire. Passed against both targets, which is consistent with a working check and with a broken one. |
+| `error-disclosure` | **API8:2023** / **API5** | 🟡 | Reads error bodies for a traceback, SQL text, a filesystem path or a credential column name. No planted bug. It cannot establish that no endpoint discloses anything: it reads the errors it can provoke within the budget, and the richest disclosure is usually the one nobody can provoke on purpose. |
+| `page-caps` | **API4:2023** | 🟡 | Authenticates as a seeded probe, scopes the request to that probe's own workspace, and asks for a `limit` above the documented maximum. No planted bug. Seeding is why it answers at all: the first version could not authenticate and reported `Not tested` on every run, which is a permanently useless line in a report. |
+| `body-ceiling` | **API4:2023** | 🟡 | Sends a body larger than the documented ceiling and reports a finding if it is parsed rather than refused. No planted bug, and the honest limit is that one over-sized body is not a resource-consumption test - this project does not build load or flooding tools (`CLAUDE.md`), so what is checked is the **ceiling's existence**, not the system's behaviour under pressure. |
+| `openapi-security-declared` · `openapi-security-explicitly-disabled` · `openapi-deprecated-operations` | **API9:2023** | 🟡 | Module A, offline, on a document from disk. Three checks on what a document **says about itself**: an operation with no security requirement, an operation that disables it explicitly, and a deprecated operation still published. No planted bug, and the limit is demonstrated rather than claimed - run against the **lab's own** document, with its three genuinely public operations named, all three report `Passed` on an application with a confirmed BOLA: the lab declares its bearer scheme, so the document states that `GET /api/v1/notes/{note_id}` needs a credential, which is true, while the route served does not enforce **object-level** authorization. A document can be right about an API that is wrong, and no offline check can see it. |
+| `transport` | **API8:2023** / **R14** | ⚪ | `Not tested` on every run **by design**, with the reason in the report: the target is loopback, where plain HTTP is correct, and whether a *deployment* refuses HTTP, presents a valid certificate and sends HSTS cannot be learned from here. This is the check the 4b row above said "a Phase 6 CLI check can verify from outside"; it can, and only against a deployment that exists. |
+| `dependencies` | **API8:2023** (supply chain) | ⚪ | Module D wraps `pip-audit` over both committed locks, and it is **a command of its own** (`api-guard audit-dependencies`, decision D21): a target run reports it as `Not tested` with that reason, because it is the one check that leaves this machine and a command documented as localhost-only must not quietly open a connection to the internet. Every way the scan can fail to run - no scanner, no lock, a timeout, unparseable output - is `Not tested`, never clean. |
+
+**What the whole tool does not establish**, printed in every report and repeated here because this
+document is where a reader goes looking for the opposite: these are a fixed, small list of checks
+against a single localhost target, with a request budget, no fuzzing, no brute force and no load.
+A clean run supports exactly one claim - *the specific checks listed did not find the specific
+issues they look for* - and says nothing about the issues no check looks for.
+
 ## 1. OWASP API Security Top 10 (2023)
 
 | Risk ID | Name | How it could appear in THIS app | Planned control | How we will test it | MVP phase |
