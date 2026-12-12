@@ -22,9 +22,20 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 3 — Phase 6b, in review.** Milestones 0-2 are merged (`f34aacd`, `61da9fc`,
-`4d76b34`). Milestone 3's work is committed and its pull request is open; 3.8 ticks on the
-merge, and Milestone 4 begins from `main` after it.
+**Milestone 4 — Phase 6c: reporting and the CI self-check.** Milestones 0-3 are closed and all
+four are merged (`f34aacd`, `61da9fc`, `4d76b34`, `c57cb88`). Branch `phase-6c` is cut from
+`c57cb88`.
+
+Milestone 3 was verified on the final tree rather than on the commits it inherited: the full suite
+on the exact HEAD (`1541 passed in 633.25s`, exit 0), `ruff`, both databases at `0013 (head)` with
+`alembic check` clean, gitleaks over 187 commits, and the tool run end to end over real sockets
+against **both** targets. CI agreed on that HEAD: `1541 passed in 219.63s`.
+
+Milestone 4's first task is `report_generator.py` with a committed JSON Schema. Two things already
+land in it from 6b: the results document carries a `wrote_to_target` block that the Markdown
+header renders (4.4's header requirement, part-done), and the credential-redaction rule is met at
+the *finding* level only - 4.3 is redaction over the **whole document**, with its own non-vacuity
+proof.
 
 Milestone 3 was verified on the final tree rather than on the commits it inherited: the full
 suite, `ruff`, both databases at `0013 (head)` with `alembic check` clean, and the tool run end to
@@ -168,11 +179,11 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 3.7 Integration tests: each planted bug Confirmed against the lab, Passed against the
       reference API — `tests/integration/test_cli_checks_against_the_lab.py`,
       `13 passed in 2.61s`, parametrised over `PLANTED_BUGS`
-- [ ] 3.8 Docs, CI green, merged — **not yet**: the branch is pushed and the pull request
-      is open; this ticks when CI is green on its exact HEAD and the merge is recorded
+- [x] 3.8 Docs, CI green, merged — PR #9, all three checks green on `5db783a`, squash-merged
+      as `c57cb88`
 
 ### Milestone 4 — Phase 6c: reporting and the CI self-check
-- [ ] 4.1 Branch `phase-6c`
+- [x] 4.1 Branch `phase-6c`, cut from `c57cb88`
 - [ ] 4.2 `report_generator.py`: one model, Markdown and JSON, JSON validated against a
       committed JSON Schema
 - [ ] 4.3 Redaction, with a non-vacuity proof
@@ -210,6 +221,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 | 4b | #6 | `9c17486` | `f34aacd` | 2026-12-10 |
 | 5 | #7 | `290c093` | `61da9fc` | 2026-12-11 |
 | 6a | #8 | `ba22f9f` | `4d76b34` | 2026-12-11 |
+| 6b | #9 | `5db783a` | `c57cb88` | 2026-12-12 |
 
 ---
 
