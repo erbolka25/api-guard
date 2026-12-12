@@ -22,21 +22,20 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 3 — Phase 6b: the checks, and the lab that proves they find anything.** Milestones 1
-and 2 are closed and merged (`61da9fc`, `4d76b34`).
+**Milestone 3 — Phase 6b, in review.** Milestones 0-2 are merged (`f34aacd`, `61da9fc`,
+`4d76b34`). Milestone 3's work is committed and its pull request is open; 3.8 ticks on the
+merge, and Milestone 4 begins from `main` after it.
 
-Phase 6a's P4 conditions were met on the PR's exact HEAD `ba22f9f` and re-measured on that commit
-rather than on an earlier one:
+Milestone 3 was verified on the final tree rather than on the commits it inherited: the full
+suite, `ruff`, both databases at `0013 (head)` with `alembic check` clean, and the tool run end to
+end over real sockets against **both** targets. The numbers are in SESSION NOTES below and in
+`docs/DEVELOPMENT_LOG.md`.
 
-```
-gh pr checks 8     ->  test pass 3m0s · audit pass 38s · secrets pass 6s   (all on ba22f9f)
-pytest -q          ->  1366 passed in 501.29s (0:08:21)     [exit 0]
-ruff check .       ->  All checks passed!
-alembic current / -x db=test current / check  ->  0013 (head) / 0013 (head) / no new operations
-```
-
-Next: branch `phase-6b`, and the first decision to make before any code is written is **where
-Module B's two test accounts come from** — see the open decision below.
+Milestone 4's first task is `report_generator.py` with a committed JSON Schema. Two things already
+land in it from 6b: the results document now carries a `wrote_to_target` block that the Markdown
+header renders (4.4's header requirement, part-done), and the credential-redaction rule is met at
+the *finding* level only - 4.3 is redaction over the **whole document**, with its own non-vacuity
+proof.
 
 ## BLOCKED
 
@@ -59,6 +58,26 @@ the MERGE RECORD below. Branch protection is never bypassed, nothing is force-pu
 PR is never merged. This grant covers merging only; it does not relax any rule in `CLAUDE.md`.
 
 ## OPEN DECISION for Milestone 3 (recorded before the code, not after)
+
+> **SUPERSEDED on 2026-12-11 by decision D20. Left in place rather than rewritten (D12).**
+> The decision below - a gitignored `lab/accounts.toml` holding two real credentials - was made
+> before a line of module B existed, and **the code that followed does not implement it.** What
+> was built instead: each run **seeds its own two throwaway accounts** through the public
+> registration endpoint, so the tool holds no credential file at all and there is nothing to
+> gitignore, redact, rotate or forget. The entry's reasoning against `--account-a user:password`
+> and against environment variables still stands and is not the part that was wrong; what it
+> missed is that the strongest way to handle a secret is not to have one.
+>
+> Of the two rules it says this implies: the first - **a credential must never be sent to a
+> non-loopback target** - is satisfied more strongly than it was written, because the target
+> allow-list is loopback-only and not configurable at all (D18), so nothing can leave this
+> machine. The second - **no credential in a report, a log line or a finding's evidence** - is met
+> at the level this phase reached: `probes.excerpt_of` builds every excerpt without an
+> `Authorization` header *by construction*, and
+> `test_no_probe_credential_or_token_appears_in_any_finding` asserts that no finding contains a
+> bearer token, a probe password or a probe email, with its own non-vacuity line. What is **not**
+> done, and stays in Milestone 4 as written, is redaction over the *whole document* rather than
+> over findings, with its formal non-vacuity proof (4.3).
 
 **Where do Module B's two test accounts come from?** The BOLA and BFLA replays need two real
 credentials on the target: user A must try to reach user B's note and be refused, and a member
@@ -132,16 +151,25 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 - [x] 2.7 Docs, CI green, merged
 
 ### Milestone 3 — Phase 6b: the checks
-- [ ] 3.1 Branch `phase-6b`
-- [ ] 3.2 Module A `openapi_inspector.py` (offline) + committed `openapi.json` snapshot with a
-      CI currency check
-- [ ] 3.3 Module B `authorization_checks.py` (live, local lab): status **and** side-effect
-- [ ] 3.4 Module C `config_checks.py` (live, bounded)
-- [ ] 3.5 Module D dependency checks (wraps `pip-audit`, or "Not tested" with the command)
-- [ ] 3.6 `lab/vulnerable_app/` with exactly three planted bugs, clearly labelled
-- [ ] 3.7 Integration tests: each planted bug Confirmed against the lab, Passed against the
-      reference API
-- [ ] 3.8 Docs, CI green, merged
+- [x] 3.1 Branch `phase-6b`
+- [x] 3.2 Module A `openapi_inspector.py` (offline) + committed `openapi.json` snapshot with a
+      CI currency check — `tests/unit/test_openapi_snapshot.py` compares the committed bytes with
+      what the application renders, so a stale snapshot is a red test in CI
+- [x] 3.3 Module B `authorization_checks.py` (live, local lab): status **and** side-effect — the
+      mass-assignment check reads the note back and requires the author to have changed
+- [x] 3.4 Module C `config_checks.py` (live, bounded) — headers, CORS preflight, error
+      disclosure, page caps, body ceiling (one request, size clamped), transport
+- [x] 3.5 Module D dependency checks — a command of its own (D21); a target run reports
+      `dependencies` as `Not tested` **with the reason**
+- [x] 3.6 `lab/vulnerable_app/` with exactly three planted bugs, clearly labelled — **built
+      twice**: the second is stand-alone (no database, no `Settings`, no import from `app`,
+      loopback peers only) after the owner rejected fixing a dev-database exposure with an
+      instruction. D19 superseded by D22; seven containment properties, each held by a test
+- [x] 3.7 Integration tests: each planted bug Confirmed against the lab, Passed against the
+      reference API — `tests/integration/test_cli_checks_against_the_lab.py`,
+      `13 passed in 2.61s`, parametrised over `PLANTED_BUGS`
+- [ ] 3.8 Docs, CI green, merged — **not yet**: the branch is pushed and the pull request
+      is open; this ticks when CI is green on its exact HEAD and the merge is recorded
 
 ### Milestone 4 — Phase 6c: reporting and the CI self-check
 - [ ] 4.1 Branch `phase-6c`
@@ -188,6 +216,59 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 ## SESSION NOTES
 
 Short per-phase reports (10–15 lines each). The full report comes once, at the end.
+
+### 2026-12-12 — Milestone 3 committed and opened: the closeout session
+
+Found: Phase 6b's lab rewrite, its tests and five documents **uncommitted**, and the previous
+session's closing suite run stopped mid-line at 18%. Nothing was ticked on trust.
+
+Re-measured here, first-hand, on the committed tree: `1541 passed in 949.26s`, exit 0 · `ruff`
+clean · both databases `0013 (head)` with `alembic check` clean · gitleaks over the full history
+`187 commits scanned … no leaks found` · and the pairing claim re-run over real sockets - the lab
+at `:8001` **23 requests, 6 findings, exit 1**, the reference API at `:8000` **22 requests, 0
+findings, exit 0**, matching the recorded numbers to the request.
+
+Two defects, both in documents that had never been committed, so both corrected in place rather
+than struck through (D12 governs evidence, not a draft): `docs/OWASP_MAPPING.md`'s new checks
+table still described the **first** lab - "no `SecurityHeadersMiddleware`: 3 responses x 4
+headers", where the lab that shipped omits exactly one header - and **this file ticked `3.8 Docs,
+CI green, merged` with no pull request and nothing pushed.** The second one is the failure its own
+header warns about, in the file that carries the warning.
+
+Phase 6b committed as four commits by subject: the write record, the lab rewrite (`refactor!`,
+breaking because the entry point moved to `python -m lab.vulnerable_app`), the decisions and
+risks, and this.
+
+### 2026-12-11 — Milestone 3 (Phase 6b): the checks, the lab, and a lab rebuilt on the owner's call
+
+Resumed mid-phase: seven commits on `phase-6b` carrying four check modules, the lab and the
+integration tests, plus four modified documents in the working tree and no pull request. Nothing
+was ticked on trust.
+
+Three defects were found while closing it, each by checking rather than by reading:
+
+1. **The README claimed the writes were recorded "in every report header". They were not** - the
+   warning existed on stderr, and the results document said nothing about having created accounts.
+   Fixed: a `wrote_to_target` block, a header line rendered from it, one shared `WRITE_NOTE`
+   string, and three states rather than one boolean - attempted, succeeded, and **absent**, which
+   renders as "not recorded" and never as "no". Probed both ways.
+2. **Two accepted risks were missing**, not wrong: **R16** (the live checks write to their target,
+   and why cleanup would be the *worse* risk) and **R17** (a deliberately vulnerable application
+   lives in this repository).
+3. **The lab's documented run command pointed it at the development database.** Its page said
+   "against the test database — never the dev one"; the command set only the opt-in phrase, and
+   `Settings()` reads `.env`. Measured: the documented command resolved to `apiguard`.
+
+**The owner's call on (3) is the most useful thing in the phase.** The drafted repair was one more
+line in the command. Rejected: *an instruction is a control whose enforcement is somebody
+remembering it*, and the person it protects against is the one who copies three lines out of four.
+So the lab was **rebuilt stand-alone** - no database, no `Settings`, no `.env`, no import from
+`app`, loopback peers only (HTTP 403 otherwise), no `--host` argument to type, and an AST test
+over every file under `lab/` that fails on a forbidden import, with its own non-vacuity probe.
+D19 is struck through and superseded by **D22**; R17 was rewritten for the smaller risk. Three
+things improved rather than merely got safer: the pairing proof needs no Docker
+(`13 passed in 2.61s`), the plants no longer have to shadow routes to avoid damaging their own
+control group, and "do not expose it" became a property instead of a sentence.
 
 ### 2026-12-10 — Milestone 0 closed: PR #6 merged, Phase 4 done
 

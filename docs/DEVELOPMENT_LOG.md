@@ -4,7 +4,410 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-11 (latest) — Phase 6a: the CLI's safety core, and no checks at all
+## 2026-12-12 (latest) — Milestone 3: Phase 6b committed, re-measured and opened as a pull request
+
+The previous session left Phase 6b **in the working tree**: seven commits of check modules on the
+branch, and fifteen modified or new files - the rewritten lab, its tests and five documents -
+committed nowhere. Its last act was a full suite run as closing evidence, and that run **did not
+finish**: the log it was writing to ends mid-line at 18% with two `E`s. So nothing was ticked on
+trust and the phase's claims were re-measured here before anything was pushed.
+
+### Re-verified, first-hand, on this tree
+
+| | |
+|---|---|
+| `ruff check .` | `All checks passed!` |
+| `pytest -m "not integration"` | `868 passed, 673 deselected in 60.88s` |
+| `pytest` (everything) | `1541 passed in 949.26s (0:15:49)`, exit 0 - slower than the usual ~8 min because gitleaks, two local servers and two end-to-end runs shared the machine with it |
+| `alembic current` / `check`, both databases | `0013 (head)`, `No new upgrade operations detected.` |
+| gitleaks, CI's digest-pinned image and command | `187 commits scanned … no leaks found` (exit 0) |
+
+And the claim the whole phase rests on, re-run over real sockets against both targets rather than
+read out of the previous session's notes:
+
+```
+api-guard test-local --target http://127.0.0.1:8001          (the lab)
+  Confirmed  cross-tenant-authorization · mass-assignment · security-headers
+  Passed     cors-preflight · error-disclosure · page-caps · body-ceiling
+  Not tested transport · dependencies            (each with its reason printed)
+  6 findings · requests_made: 23 · exit 1
+
+api-guard test-local --target http://127.0.0.1:8000          (the reference API)
+  Passed     all seven live checks
+  Not tested transport · dependencies
+  0 findings · requests_made: 22 · exit 0
+```
+
+Both match the numbers the previous session recorded, to the request. `wrote_to_target` in the lab
+document reads `seeding_attempted: true`, `seeding_succeeded: true`,
+`probe_email_domain: api-guard-probe.example.com` - the record R16 exists to leave behind.
+
+### Two defects found while closing, both in documents nobody had committed yet
+
+1. **`docs/OWASP_MAPPING.md` described the first lab, not the one that shipped.** The new
+   checks table said `security-headers` was "Confirmed against **LAB-3** (no
+   `SecurityHeadersMiddleware`): 3 responses x 4 headers". That was true of the lab built on top of
+   the reference API, which had no header middleware at all. The lab that shipped **has** header
+   middleware and omits exactly one header, so the real result is three findings - one per sampled
+   response - which is what my own run above produced. Corrected in place rather than struck
+   through, because it had never been committed: there is no record for a reader to reconcile, and
+   D12 is about rewriting evidence, not about fixing a draft.
+2. **`docs/FINISH_PLAN.md` ticked `3.8 Docs, CI green, merged`** while there was no pull request
+   and the branch had never been pushed. Unticked with the condition written next to it. This is
+   the exact failure mode the file's own header warns about - "a session that starts with Resume
+   does not trust a tick blindly" - arriving in the file that contains the warning.
+
+### How the phase was committed
+
+Four commits, by subject rather than by file:
+
+| | |
+|---|---|
+| `a83474a` | `feat`: the results document records the writes (`wrote_to_target`), not only stderr |
+| `d36c3fc` | `refactor!`: the lab becomes stand-alone - no database, no `Settings`, no import from `app` |
+| `178a9a4` | `docs`: D19→D22, D20, D21, accepted risks R16 and R17, the ROADMAP's ticks and the checks table |
+| | `docs`: this entry and the finish plan |
+
+The `refactor!` is marked breaking because the lab's entry point changed: `python -m
+lab.vulnerable_app --port 8001`, and there is deliberately no `--host` to pass.
+
+---
+
+## 2026-12-11 — Phase 6b: the checks, and the lab that proves they find anything
+
+Milestone 3. Four check modules, a deliberately vulnerable build of the API with exactly three
+planted bugs, and the pair of assertions the whole phase rests on: each planted bug **Confirmed**
+against the lab and **Passed** against the hardened reference API.
+
+The second half is the load-bearing one. A check that fires against the lab proves only that it
+can see *something*; a check that also fires against the hardened API is not detecting the bug, it
+is detecting which application it was pointed at.
+
+### What was built
+
+| | |
+|---|---|
+| `api_guard/findings.py` | one finding model, written **before** the second check module existed |
+| `api_guard/openapi_inspector.py` | module A — three offline checks on what a document says about itself |
+| `api_guard/probes.py` | the throwaway identities the live checks seed |
+| `api_guard/authorization_checks.py` | module B — cross-tenant object read, mass assignment |
+| `api_guard/config_checks.py` | module C — headers, CORS, error disclosure, page caps, body ceiling, transport |
+| `api_guard/dependency_checks.py` | module D — `pip-audit`, deliberately outside a target run |
+| `lab/vulnerable_app/` | the lab: a **stand-alone** application, three planted bugs, seven containment properties |
+| `app/scripts/render_openapi.py` + `docs/openapi.json` | the committed snapshot, generated and asserted current |
+
+### The measured result, both directions
+
+```
+api-guard test-local --target http://127.0.0.1:8000        (the reference API)
+  Passed      cross-tenant-authorization  a tenant cannot read another tenant's private note by id
+  Passed      mass-assignment             the note update endpoint refuses a body field not in its schema
+  Passed      security-headers            every sampled response carries the expected security headers
+  Passed      cors-preflight              a preflight from an unapproved origin is not approved
+  Passed      error-disclosure            error bodies carry no traceback, SQL, path or credential column
+  Passed      page-caps                   a limit above the documented maximum of 50 is refused
+  Passed      body-ceiling                a request body of 196608 bytes is refused rather than parsed
+  Not tested  transport                   (plain HTTP on loopback; a deployment's TLS is unreachable)
+  Not tested  dependencies                (asks PyPI, not the target; run audit-dependencies)
+  requests_made: 22    exit 0
+
+api-guard test-local --target http://127.0.0.1:8001        (the lab)
+  Confirmed   cross-tenant-authorization
+  Confirmed   mass-assignment
+  Confirmed   security-headers
+  Passed      cors-preflight · error-disclosure · page-caps · body-ceiling
+  Not tested  transport · dependencies
+  6 finding(s):
+    [1] tenant-b read tenant-a's PRIVATE note by id (cross-tenant object read)
+    [2] tenant-a read tenant-b's PRIVATE note by id (cross-tenant object read)
+    [3] `owner_user_id` was accepted in a note update and reassigned the note's author
+    [4] GET /api/v1/health (HTTP 200) is missing 1 security header(s): content-security-policy
+    [5] GET /api/v1/notes (HTTP 401) is missing 1 security header(s): content-security-policy
+    [6] GET /api/v1/this-route-does-not-exist (HTTP 404) is missing 1 security header(s): ...
+  requests_made: 23    exit 1
+```
+
+> **Correction, same day.** The block above was first written against the *first* lab, which was
+> the reference API with three controls replaced, and it said `missing 4 security header(s)` for
+> each sampled response and `exit 1` with no request count. Both numbers belonged to that lab: it
+> had no header middleware at all, so all four expected headers were absent. The lab was then
+> rewritten (owner's call, below), LAB-3 became **one** missing header rather than four, and the
+> numbers above are re-measured over real sockets on the final code. The reference-API half of the
+> block was re-run on the same code and is unchanged at 22 requests, 0 findings, exit 0.
+
+The four checks with **no** planted bug Pass against both targets. That is the signal that they
+detect the bug rather than the application, and it is why the comparison is worth running at all.
+
+### The designed demonstration of module A's own limit
+
+Module A, run on the lab's own OpenAPI document with the same public allow-list:
+
+```
+api-guard inspect-openapi <the lab's openapi.json> --public ... (five operations)
+  title:      API Guard LAB - DELIBERATELY VULNERABLE
+  Passed      openapi-security-declared
+  Passed      openapi-security-explicitly-disabled
+  Passed      openapi-deprecated-operations
+No check produced a finding. That is not a clean bill of health: these checks read a
+DOCUMENT, and a document can be right about an API that is wrong.
+  exit 0
+```
+
+Three Passed, on a document belonging to an application with a confirmed BOLA. The lab declares
+its bearer scheme, so the document states that `GET /api/v1/notes/{note_id}` requires a credential
+— which is **true** — while the route served does not enforce *object-level* authorization. Module
+A is right, module B is right, and the closing sentence is literally demonstrated rather than
+asserted.
+
+> **Correction, same day.** In the first lab this demonstration was a side effect of the shadowing
+> mechanism: the plants sat in front of the real routes, so FastAPI's schema generation still
+> reached the real operation and the document described it. That mechanism no longer exists. When
+> the lab was rewritten the first measurement of this command reported **Confirmed with 8
+> findings** instead — the new application authenticated through a plain header parameter, so its
+> document declared no security scheme anywhere and module A was right to say so. The
+> demonstration was then restored deliberately rather than inherited: the lab declares
+> `HTTPBearer`, and the three genuinely public operations are named with `--public`. It is a
+> better version of the same point, because it now rests on something a reader can see in the
+> source rather than on an accident of route resolution.
+
+### pip-audit, run by hand, in both directions
+
+```
+.venv-audit\Scripts\pip-audit.exe -r requirements.lock -r requirements-audit.lock
+  ->  Passed, 0 findings
+
+(throwaway lock, written to a scratch directory outside the repository and deleted)
+jinja2==2.11.3
+  ->  8 advisories:
+      jinja2==2.11.3 PYSEC-2026-1473 fix=('3.1.3',)
+      jinja2==2.11.3 PYSEC-2026-1474 fix=('3.1.4',)
+      jinja2==2.11.3 PYSEC-2026-1475 fix=('3.1.5',)
+      jinja2==2.11.3 PYSEC-2026-1471 fix=('3.1.6',)
+```
+
+The second run is the non-vacuity proof the mocked unit tests cannot give. Dependencies did not
+change in this phase, so this is evidence rather than the required post-change audit.
+
+### Six defects, every one found by running the thing rather than reading it
+
+**1. The lab's first plant mechanism would have corrupted its own control group.** The first
+version *removed* routes. This FastAPI version keeps an included router as a single lazy entry in
+`app.router.routes` and resolves through it at request time, so the reference API's note routes
+live on module-level `APIRouter` objects that **every application built in the process shares** —
+removing one would have weakened the real application too, including the control group a
+comparison test builds moments later. That would have turned "Confirmed against the lab, Passed
+against the real API" into a comparison of two weakened programs. Caught by a direct experiment
+before any of it was committed: build the lab, then build a real app in the same process and
+check it still refuses. The plants now insert at the front of `app.router.routes`, which is
+per-instance. Measured: lab `X-Content-Type-Options` absent, real app present.
+
+**2. The probe email domain was refused by the API, and the API was right.** `.invalid` is the
+strongest RFC 2606 reservation, which is why it was chosen — and `email-validator` rejects
+reserved names *precisely because* they cannot carry mail:
+
+```
+{"detail":[{"loc":["body","email"],"msg":"value is not a valid email address: The part after
+the @-sign is a special-use or reserved name that cannot be used with email."}]}
+```
+
+So registration was a 422 and **the two most important checks in the suite reported `Not tested`
+on every run.** Now `api-guard-probe.example.com`: also RFC 2606, also unregistrable, also
+accepts no mail. `FOREIGN_ORIGIN` in module C still uses `.invalid`, correctly — nothing
+validates an `Origin` header, so there the stronger reservation costs nothing.
+
+**3. `page-caps` could not authenticate, so it could never answer its own question.** An
+anonymous list request is a 401. The first version reported `Not tested` on every run — a
+permanently useless line in the report, and the exact failure mode this project's honesty rules
+are supposed to surface rather than hide. It now seeds a probe and scopes the request to that
+probe's own workspace, because the endpoint requires `workspace_id` and a request without one is
+a 422 about the missing parameter rather than about the limit, which would have made the check
+pass for entirely the wrong reason.
+
+**4. The tool tripped the target's own registration rate limit.** Per-check seeding meant five
+registrations in a full run, and the fifth got **HTTP 429** — the reference API allows five per IP
+per hour. The symptom was the worst kind: a check reported `Not tested` in a full run and `Passed`
+when run alone, which reads as a property of the target. **A security checker whose own
+housekeeping trips a rate limit cannot be run against anything that has one — and rate limiting is
+a control this project tests for.** The pair is now seeded once per run and shared; a check that
+modifies a note creates its own, so it cannot silently change what a later check is testing.
+Requests for a full run fell from 30-odd to 22, with two registrations instead of five.
+
+A sub-lesson, worth more than the fix: `pkill -f` on Git Bash did **not** kill the uvicorn process,
+the replacement failed to bind silently, and the "restarted" server was the original one with its
+rate-limit bucket intact. Two runs were interpreted against a process that had not restarted.
+`Get-Process`/`Stop-Process` with the PID from `netstat` is the reliable form on this machine.
+
+**5. A skipped check printed its entire docstring where a one-line description belongs.** Both
+runners used `check.__doc__`. In this project a docstring is several paragraphs of reasoning, so a
+rate-limited run dumped the body-ceiling essay into the report. Each module now has
+`CHECK_DESCRIPTIONS` holding the same one-liner the check uses when it runs.
+
+**6. The write warning carried a stale copy of the probe domain.** It still said `.invalid` after
+the domain moved. That sentence is the only warning an operator gets before the tool writes, so it
+is now interpolated from `PROBE_EMAIL_DOMAIN` rather than retyped.
+
+One more, found by the test suite rather than by a run: the integration tests' first execution
+returned `400 host_not_allowed` for every seeding request. `tests/conftest.py` pins
+`allowed_hosts` to the TestClient's own host so the Host allow-list is enabled for every test in
+the suite — a good decision, kept — but the tool addresses a target as `http://127.0.0.1:<port>`.
+Both applications built in `tests/integration/test_cli_checks_against_the_lab.py` - the lab and
+its control group - now override it with `allowed_hosts=["127.0.0.1"]`; `tests/conftest.py` is
+unchanged. Still one named host, never `"*"`, so the allow-list is still on, and it now names the
+host the tool really sends.
+
+### A seventh defect, found by the documentation rather than by a run
+
+Closing the phase meant writing the limitation down, and the sentence written was: *the live
+checks write to the target, and that is stated before the first write and in every report header.*
+The first half was true - `test-local` prints the warning on stderr before it opens the client.
+**The second half was not.** The results document recorded the target, the budget, the request
+count and the limitation paragraph, and said nothing at all about having created accounts.
+
+That is the worse half to get wrong. The terminal warning is seen once, by the person who ran the
+command; the document is the only record anybody reading the report a week later has, and a report
+that lists no writes reads as a run that performed none. So the document now carries a
+`wrote_to_target` block and the Markdown header a line rendered from it, and the sentence the
+operator sees is `WRITE_NOTE` - **one string**, used by both, because a warning and a report that
+can disagree eventually will. The probe domain is interpolated into it, which is the fix for
+defect 6 kept rather than re-earned.
+
+Three things it records rather than one, and the shape is the honesty:
+
+- **`seeding_attempted`** and **`seeding_succeeded`** are separate, because a seed that *failed*
+  is not a run that wrote nothing: registration can succeed and the step after it fail. One
+  boolean reading `false` would have said "nothing was created" on exactly the run where nobody
+  can be sure.
+- **An absent record renders as "not recorded by the run that produced this document"**, never as
+  "no". A results file written before this field existed must not be rendered into the one
+  reassurance its author never gave.
+
+Probed both ways, one assertion at a time: making the absent case render as "no" fails
+`test_the_markdown_header_says_whether_the_run_wrote_to_the_target[None-not recorded]`, and
+renaming the document's key fails both run tests with `KeyError: 'wrote_to_target'`.
+
+The documentation also produced two accepted risks that were missing rather than wrong:
+**R16** (the live checks write to their target, why cleaning up after itself would be the *worse*
+risk - a checker that deletes its own audit rows is the shape of the thing an audit trail exists
+to catch - and the five things that bound it) and **R17** (a deliberately vulnerable application
+lives in this repository, its containment properties, and the plain statement that they contain
+an accident and not an operator who means it - rewritten later the same day, for the much smaller
+risk the stand-alone lab carries). `docs/OWASP_MAPPING.md` gained a Phase 6b
+section mapping each check to its Top 10 item, with a status column that means something narrower
+than the rest of that document: ✅ only where a planted bug proves the check can find something,
+🟡 for the four checks that have never been shown to fire.
+
+### The owner's call: the lab was rewritten to share nothing, and why an instruction was not a fix
+
+The seventh defect above was found by writing the documentation. The **eighth was found by trying
+to fix the documentation**, and it is the most useful thing in this phase.
+
+`lab/vulnerable_app/README.md` said, in its own "Running it" section: *"against the **test**
+database — never the dev one"*. The command printed underneath it set the opt-in phrase and
+nothing else. `create_vulnerable_app()` built `Settings()`, `Settings` reads `.env`, and `.env`
+holds `DATABASE_URL`. So the documented way to run a knowingly vulnerable application pointed it
+at the **development** database. Measured rather than argued:
+
+```
+DATABASE_URL=...  python -c "print(Settings().database_url ... )"   ->  override_proof
+                  python -c "print(Settings().database_url ... )"   ->  apiguard
+```
+
+The second line is the documented command's actual target. The first is only there to prove the
+mechanism — an environment variable wins over `.env` in `pydantic-settings` — because the repair
+drafted first was **one more line in the command**, exporting `DATABASE_URL` from the test entry.
+
+**The owner rejected that repair, and the reasoning is the part worth keeping:** an instruction is
+a control whose enforcement is somebody remembering it, and the person it protects against is the
+one who copies three lines out of four. Fix by construction instead. The lab now:
+
+- imports **nothing** from `app` — no `create_app`, no `Settings`, no `get_db`, no SQLAlchemy;
+- has **no database**: users, tokens, workspaces and notes are dictionaries on the application
+  object, and its tokens are opaque random strings in a dict rather than anything JWT-shaped;
+- **refuses every request whose peer is not a loopback address** (HTTP 403, before any handler),
+  and its runner takes no `--host` argument at all;
+- serves **only** the endpoints the checks exercise, asserted as an equality so it cannot grow
+  into an imitation of the real API.
+
+**What was given up, stated rather than denied.** D19's drift argument was correct: a route the
+reference API renames is now a plant that must be rewritten here. What makes that a managed cost
+is the pairing itself — the control-group half of every test would stop reporting `Passed` — and
+`tests/unit/test_lab_isolation.py`, which parses every file under `lab/` and fails on an import of
+`app`, `sqlalchemy`, `psycopg` or `alembic` or a mention of `Settings`, `get_db` or a database URL.
+It has its own non-vacuity probe, one offence at a time, because a checker that cannot fail proves
+nothing — which is the argument the whole lab exists to make, now applied to the lab's own guard.
+
+**Three things got better rather than merely safer**, and they are the measurements that say the
+rewrite was not just risk-shuffling:
+
+| | before | after |
+|---|---|---|
+| the pairing proof | needed PostgreSQL and Docker | `13 passed in 2.61s`, no container |
+| plant mechanism | had to **shadow** routes, because removing one would have weakened the control group built moments later in the same process | ordinary route definitions; nothing is shared to damage |
+| "do not expose it" | a sentence in a README | HTTP 403 for a non-loopback peer, and no `--host` to type |
+
+**Two things found while doing it**, both by running rather than reading:
+
+1. `MutableHeaders` has no `.pop`, so LAB-3's first implementation raised `AttributeError` on
+   every response — caught by the first in-process smoke run, before any test existed.
+2. FastAPI resolves a parameter's annotation against the function's **module globals**, so the
+   dependency alias defined inside the factory raised `NameError` at route registration under
+   `from __future__ import annotations`. The dependency is module level now and finds its store
+   through `request.app.state`, which is also what keeps two labs in one process from sharing an
+   identity (a property a module-level dict would have quietly destroyed — the same class of
+   shared mutable state the rewrite was for).
+
+One claim in this entry was checked and is **not** true of the new lab, so it is withdrawn here
+rather than left to be noticed: the first lab's three bugs were three *replacements* of real
+behaviour, and this one's are three ordinary route handlers. "Exactly three planted bugs, clearly
+labelled" survives - each is still marked `# LAB-n >>>` / `# <<< LAB-n` and asserted by
+`test_each_planted_bug_is_marked_inline_in_the_source` - but the argument that a reimplementation
+would hide them does not apply to a single 730-line file, most of which is docstring and comment,
+whose endpoint list is asserted as an equality.
+
+### Decisions
+
+- ~~**D19** — the lab weakens the real application rather than reimplementing it.~~ Superseded
+  the same day by **D22** and struck through rather than deleted (D12).
+- **D22** — the lab is a **stand-alone** application: no database, no `Settings`, no `.env`, no
+  import from `app`, and it refuses any request whose peer is not loopback. See the owner's call
+  below for why an instruction was not an acceptable fix.
+- **D20** — the live checks seed their own accounts, once per run, and say so before the first
+  write. This is a recorded **narrowing** of the ROADMAP's "two supplied test accounts".
+- **D21** — module D is a separate command, never part of a target run.
+
+### Two design choices worth defending in an interview
+
+**Three statuses and deliberately no fourth.** `Confirmed`, `Passed`, `Not tested`. No "possible",
+"likely", "warning" or "informational", and the absence is the design: a security report's failure
+mode is a long list of maybes the reader cannot act on, learns to skim, and then misses the one
+that mattered. A check that cannot produce evidence has a *suspicion*, and the honest shape for a
+suspicion is `Not tested` with the reason — *we looked and could not establish it*, not *we think
+so*. Asserted as a set equality, because the failure that matters is a status being added.
+
+**Two fields with no default, so nobody can forget them.** `Finding.does_not_establish` is one
+sentence saying what the finding does **not** prove — a reader's instinct is to over-read a
+security finding, and the author is the only person who knows the limit. `Evidence.how_to_reproduce`
+is the cheapest possible form of this project's promise that every finding is reproducible. Both
+raise `TypeError` when omitted, and a JSON round-trip test asserts neither is quietly dropped on
+the way to the report.
+
+### Verification
+
+```
+pytest -q                 ->  1515 passed in 317.27s (0:05:17)
+pytest tests/unit -q      ->  842 passed
+ruff check .              ->  All checks passed!
+pip-audit (both locks)    ->  Passed, 0 findings
+```
+
+### Next
+
+Milestone 4 / Phase 6c: `report_generator.py`, the committed JSON Schema, redaction with a
+non-vacuity proof, two sample reports, and a CI job that runs the tool against the lab.
+
+---
+
+## 2026-12-11 — Phase 6a: the CLI's safety core, and no checks at all
 
 Milestone 1 closed and Milestone 2 shipped. The session began by re-verifying a tick it had
 inherited rather than trusting it, which is what `docs/FINISH_PLAN.md` says to do, and ended with
