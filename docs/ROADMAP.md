@@ -1888,8 +1888,12 @@ committed, and a CI job that runs the tool against the lab.
   a green run is one in which the tool found the three planted bugs, and exit 0 would mean it had
   gone blind. It asserts the saved *document* rather than the terminal output, and the scope
   control's refusal of an external target (exit 3) before any target exists.
-  **It is not a required status check** - branch protection requires three (D8) and adding a
-  fourth is the owner's call, so a red self-check does not block a merge today.
+  **It IS a required status check, from 2026-12-13** - the owner's call, bounded: add it only
+  after a green run proved the context name resolves, because a required check whose name never
+  arrives blocks every merge and reads as a stuck PR rather than a typo. It resolved green on
+  `4b0f755` and `e676cd4` first. Branch protection on `main` now requires **four** checks; D8 is
+  amended with the reasoning and the cost. The line this replaces said a red self-check did not
+  block a merge, which was true when it was written and is no longer.
 
 ## Phase 7 — Security review ⚪
 
