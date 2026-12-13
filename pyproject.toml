@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api-guard"
-version = "0.1.0"
+version = "1.0.0"
 description = "Defensive API security learning platform: secure FastAPI reference API + bounded localhost-only security checks."
 readme = "README.md"
 # SPDX expression (PEP 639), with the file itself listed rather than only named. Two reasons

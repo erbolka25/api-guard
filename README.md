@@ -68,11 +68,65 @@ wrong the day after it is written.
 > specific issues they look for.* Each phase's [development log](docs/DEVELOPMENT_LOG.md) entry
 > ends with a "what was not checked" section.
 
+## Demo in 2 minutes
+
+The shortest path to seeing what this project actually is: **a security checker finding real bugs
+in a deliberately broken API, and finding nothing in the hardened one.** No database needed, and
+nothing leaves your machine.
+
+```powershell
+# 1. Install (Python 3.13). ~40 seconds.
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
+.venv\Scripts\python.exe -m pip install --no-deps -e .
+
+# 2. Prove the tool refuses to leave localhost - no request is sent, and nothing is resolved.
+.venv\Scripts\api-guard.exe scope show --target https://example.com    # exit 3, REFUSED
+
+# 3. Start the deliberately vulnerable lab. No database, no .env; it serves loopback only.
+$env:API_GUARD_LAB_I_UNDERSTAND_THIS_IS_VULNERABLE = "yes, this app is deliberately vulnerable"
+.venv\Scripts\python.exe -m lab.vulnerable_app --port 8001
+
+# 4. In a second terminal, point the checker at it.
+.venv\Scripts\api-guard.exe test-local --target http://127.0.0.1:8001
+```
+
+**What you should see:** `3 Confirmed, 4 Passed, 2 Not tested`, six findings, and **exit code 1**.
+Each finding carries a real request/response excerpt, a `reproduce:` line, and a
+`DOES NOT ESTABLISH:` line naming what it does *not* prove.
+
+> **Exit 1 is the pass condition here.** A green run of the equivalent CI job is one in which the
+> tool *found* the planted bugs. Exit 0 would mean the checker had gone blind — which is the one
+> failure a suite full of passing checks cannot see, and the reason the job is a required check
+> on `main`.
+
+Then, to see the other half — the control group — start the real API (step 5 of
+[Setup](#setup-windows-powershell-from-a-clean-clone), which does need Docker and PostgreSQL) and
+run the same command against port 8000. You should get **`7 Passed, 0 findings, exit 0`**. The
+four checks with no planted bug pass against **both** targets; a check that fired against both
+would be detecting which application it was pointed at rather than any bug.
+
+Both runs are committed as real output in [docs/samples/](docs/samples/), and
+`tests/unit/test_sample_reports.py` asserts each Markdown file is byte-for-byte what the renderer
+produces from the JSON beside it — so a hand-tidied sample is a red test.
+
+**If you have 2 more minutes,** read [docs/FINDINGS.md](docs/FINDINGS.md): eleven things wrong
+with this project, including two Level 1 ASVS failures, written by the person who built it.
+
 ## Architecture
 
 ```mermaid
 flowchart LR
     client["Client"]
+
+    subgraph mw["ASGI middleware — runs before the app is entered"]
+        direction TB
+        rid["Request id"]
+        host["Host allow-list"]
+        body["Body ceiling 128 KiB<br/>app/core/body_limit.py"]
+        hdrs["Security headers"]
+        rid --> host --> body --> hdrs
+    end
 
     subgraph app["FastAPI application (single uvicorn worker)"]
         direction TB
@@ -88,12 +142,52 @@ flowchart LR
 
     db[("PostgreSQL 18 — 127.0.0.1 only<br/>role apiguard_app: owns nothing,<br/>no DDL, audit table INSERT + SELECT")]
     migrations["alembic<br/>role apiguard_owner:<br/>schema and table grants"]
-    ci["CI on every push and PR:<br/>tests, pip-audit, gitleaks"]
 
-    client -- "bearer access token" --> routes
+    client -- "bearer access token" --> mw
+    hdrs --> routes
     query --> db
     migrations --> db
-    ci -. "gates merges to main" .-> app
+```
+
+**The checker, and the lab that proves the checker works.** These are separate programs; neither
+is part of the API, and the CLI cannot be pointed off this machine.
+
+```mermaid
+flowchart LR
+    cli["api-guard CLI<br/>api_guard/"]
+    scope{"Target scope<br/>api_guard/target_scope.py"}
+    refused["exit 3 — REFUSED<br/>no DNS lookup, no request"]
+
+    api["Reference API :8000<br/>the hardened one"]
+    lab["Vulnerable lab :8001<br/>lab/ — 3 planted bugs<br/>no database, no .env,<br/>loopback peers only"]
+
+    report["Report — Markdown + JSON<br/>api_guard/report_generator.py<br/>redacted, schema generated"]
+
+    cli --> scope
+    scope -- "any other host" --> refused
+    scope -- "127.0.0.1 · localhost · ::1" --> api
+    scope -- "127.0.0.1 · localhost · ::1" --> lab
+    api -- "7 Passed, 0 findings, exit 0" --> report
+    lab -- "3 Confirmed, 6 findings, exit 1" --> report
+```
+
+```mermaid
+flowchart LR
+    push["Push or pull request"]
+    t["test<br/>py3.13 + postgres 18"]
+    a["audit<br/>pip-audit, both locks"]
+    s["secrets<br/>gitleaks, full history"]
+    sc["api-guard self-check<br/>binary vs the lab<br/>exit 1 is the pass"]
+    main["main — all four REQUIRED<br/>enforce_admins, strict"]
+
+    push --> t
+    push --> a
+    push --> s
+    push --> sc
+    t --> main
+    a --> main
+    s --> main
+    sc --> main
 ```
 
 The three database roles, three URLs and three passwords are decision **D7**; the runtime role's
@@ -103,8 +197,8 @@ refuses to serve if the answer is wrong.
 ## Status
 
 **Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5**,
-**all of Phase 6** and **Phase 7** are done. Phase 8 — the portfolio finish (README pass, study
-guide, architecture diagram, `v1.0.0`) — is next.
+**all of Phase 6**, **Phase 7** and **Phase 8** are done — **this is v1.0.0**. Phase 9 is a
+list of extensions that are deliberately not scheduled.
 
 **Phase 7 reviewed this API against ASVS 5.0 requirement by requirement and it did not pass.**
 110 requirements: 63 Met, 10 Partial, **9 Not met**, 26 N/A, 2 Deployment — and **two of the
@@ -438,7 +532,7 @@ cd api-guard
 # 1. Virtual environment. Calling the venv's python.exe directly means you don't need
 #    Activate.ps1, so there's no need to change your PowerShell execution policy.
 py -3.13 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.lock      # exact versions of everything
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock   # exact versions AND exact bytes
 .venv\Scripts\python.exe -m pip install --no-deps -e .            # the project itself
 
 # 2. Local config. Copy the template, then replace EVERY CHANGE_ME value.
@@ -914,7 +1008,9 @@ Also true, and smaller:
   deliberately accepted: the 11 review findings, the 17 accepted risks, the recorded-but-unscheduled
   hardening, and what nobody has looked for. **Start here if you are deciding whether to trust
   this code**
-- [Roadmap](docs/ROADMAP.md)
+- **[Study guide](docs/STUDY_GUIDE.md)** — 28 controls, each with the threat it addresses,
+  the trade-off it cost, and the `file:function` to read. Written to be defended out loud
+- [Roadmap](docs/ROADMAP.md) — every phase's final status, and the post-MVP list with reasons
 - [Development log](docs/DEVELOPMENT_LOG.md)
 - [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
 - [The isolated lab](lab/README.md) — what the CLI is allowed to point at, and `scope.example.toml`, the template for authorising anything else

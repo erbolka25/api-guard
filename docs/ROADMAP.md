@@ -8,6 +8,69 @@ Each phase ends with a commit, an updated [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.m
 | ⚪ | Not started |
 | ✅ | Done |
 
+## Final status — every phase, at v1.0.0 (2026-12-13)
+
+| Phase | Status | What it shipped, and what it deliberately did not |
+|---|---|---|
+| 0 — Learning & threat model | ✅ | The threat model and the OWASP/ASVS mapping, written **before** the code |
+| 1 — FastAPI foundation | ✅ | App factory, settings, structured logging, error envelope. Hash-pinned installs deferred to 7 and **done there** |
+| 2 — Authentication | ✅ 2a–2e | Argon2id with a start-up floor, HS256 access tokens, opaque rotating refresh tokens with reuse detection, rate limiting on two axes, an append-only audit trail, three database roles. **No MFA, no password change, no reset** — see F1, F4 |
+| 3 — Authorization | ✅ | The permission matrix, three separate tables for three separate questions, tenant isolation in the `WHERE` clause, note-level object policy, the platform-admin surface. **The core of the project** |
+| 4 — Security controls | ✅ 4a, 4b | Body ceiling, hashing cap, database timeouts, security headers, host allow-list, CORS, the operator deactivation script |
+| 5 — Security test suite | ✅ | **At a deliberately narrowed scope:** the secret-leak guard, the testing methodology, two document checks. Three DoD items left **unticked with their measurements**; mutation testing deferred |
+| 6 — API Guard CLI | ✅ 6a, 6b, 6c | 6a the safety core with **no checks at all**, 6b the checks and the lab, 6c the report model, generated schema and redaction. **Localhost-only and not configurable** |
+| 7 — Security review | ✅ | Hash-pinned installs for both locks; an ASVS 5.0 review of 110 requirements that **did not pass** — 9 Not met, two of them Level 1. RLS evaluated and rejected |
+| 8 — Documentation | ✅ | This table, the study guide, the demo, the diagrams, `v1.0.0` |
+| 9 — Extensions | ⚪ | Not scheduled. See below |
+
+**The honest summary of the whole project.** Every control it set out to build is built, tested,
+and in several places enforced at a layer below the application — and a requirement-by-requirement
+review of it found eleven gaps, nine of which are controls that were never built at all. Both
+halves are true, and the second one is the half a portfolio project normally omits.
+
+## Post-MVP — not scheduled, with the reason
+
+Gathered here so that "deferred" does not decay into "forgotten". Each item is already recorded
+in detail somewhere; this is the index.
+
+### Would close a Level 1 ASVS failure
+
+| Item | Where | Why not yet |
+|---|---|---|
+| **Password change + reset** (F1, V6.2.2) | `docs/FINDINGS.md` | The highest-value item on this list. Not a one-endpoint change: it needs the current password re-verified, an audit event, and **every other session terminated** — which this project can do properly because revocation is already immediate. The reset half needs email, a single-use time-bounded token, and a new enumeration surface |
+| **Common-password list** (F3, V6.2.4) | `docs/FINDINGS.md` | A bundled top-3000 list satisfies Level 1 with **no network**, and is blocked on nothing but work. The usual implementation — a per-request call to a breach API — conflicts with the rule that this application reaches no external host |
+
+### Would close a reviewed gap
+
+| Item | Where | Why not yet |
+|---|---|---|
+| Session inactivity timeout (F5) | `docs/FINDINGS.md` | Rotation and reuse detection catch a thief who uses a token beside the victim; an idle timeout is what catches one who waits |
+| Session listing and selective termination (F7) | `docs/FINDINGS.md` | The security-events page shows a user a login they do not recognise and gives them nothing to do about it |
+| A documented concurrent-session policy (F6) | `docs/FINDINGS.md` | "Unlimited" is the current behaviour and was never written down as a decision |
+| A log inventory and a retention answer (F8, R6) | `docs/FINDINGS.md` | Cheap, and it collides with R6's recorded conflict: retention weakens the evidence by as much as it satisfies storage limitation |
+| MFA (F4) | `docs/FINDINGS.md` | Would make five currently-`N/A` ASVS rows applicable, which is why they are kept in the review rather than dropped |
+
+### Hardening, decided and deliberately deferred
+
+| Item | Where | Why not yet |
+|---|---|---|
+| `NOLOGIN` database roles | **D11**, H1 | Doubles the roles and passwords for a benefit that is mostly credential rotation, which this project has no story for. **First step of F9.** Revisit with the first real deployment |
+| Row-Level Security | threat model §8, `FINDINGS.md` §4 | **Evaluated in Phase 7 and rejected:** a second authorization authority for the same decision, in a different language. Revisit if the query layer ever stops being the single path to data |
+| Scheduled token cleanup | **R3** | A command exists; a schedule is a crontab line in a README, not code |
+| Shared rate-limiter state | **R4** | Needs Redis; one uvicorn worker today |
+| A secrets vault | F10 | Deployment-shaped, and there is no deployment |
+| Log shipping and egress restriction | F11, **R14** | Deployment-shaped by construction |
+
+### Testing and tooling
+
+| Item | Where | Why not yet |
+|---|---|---|
+| Mutation testing | Phase 5 DoD | Deferred by the owner with its four-module scope recorded |
+| More weakened lab variants | Phase 7 DoD | The DoD said "variants"; there is **one** lab with three planted bugs, recorded as a narrowing rather than reworded |
+| A tenant audit-events endpoint | **D14** | Phase 9. Needs its own decision about which event types a workspace role may see; bolting a `workspace_id` predicate onto the cross-tenant page is how that decision gets made by accident |
+| Load, soak and chaos testing | `docs/FINDINGS.md` §5 | The Phase 4a resource controls are tested for correctness, never under real contention |
+| An independent reviewer | **R11** | The one item on this page that cannot be done by the author, and the most important |
+
 ---
 
 ## Phase 0 — Learning & threat model ✅ Done (2026-11-24)
@@ -1735,7 +1798,7 @@ was true and was not enough.
 attacks the API. That is Phase 6, and until then the standing claim applies to every control in
 the project: *the specific checks we ran did not find the specific issues they look for.*
 
-## Phase 6 — API Guard CLI
+## Phase 6 — API Guard CLI ✅ Done (6a, 6b, 6c)
 
 Split into three sub-phases, and the split is the risk decision: **6a is the safety core and
 ships no checks at all.** A tool that can find something before it can be stopped from pointing
@@ -1936,14 +1999,42 @@ Passed against the reference API, so a lab that stopped resembling the real API 
 a control group that no longer passes - but "variants" implied a matrix of weakened builds and
 there is not one. Building more variants is post-MVP; what exists is recorded accurately here.
 
-## Phase 8 — Documentation ⚪
+## Phase 8 — Documentation ✅ Done (2026-12-13)
 
 **Deliverable:** Final README (setup, architecture, security design decisions), `docs/ENDPOINTS.md`, `docs/ARCHITECTURE.md`, interview-ready "design decisions" write-up.
 
 **DoD:**
-- A new developer can clone the repo, run the lab, and run all tests by following the README alone
-- Each security decision is explained with the threat it addresses and its trade-off
-- Known limitations and residual risks are stated plainly
+- [x] A new developer can clone the repo, run the lab, and run all tests by following the README
+      alone - and the shortest useful path is now its own section, **"Demo in 2 minutes"**, which
+      needs **no Docker and no database**: install, prove the scope control refuses an external
+      target (exit 3), start the lab, point the checker at it, see `3 Confirmed ... exit 1`. The
+      full setup (Docker, three database roles, both migrations) remains below it for the
+      reference API. One stale instruction was fixed in passing: step 1 installed **without**
+      `--require-hashes`, so the README was telling a new developer to skip the verification CI
+      performs
+- [x] Each security decision is explained with the threat it addresses and its trade-off -
+      **`docs/STUDY_GUIDE.md`**, 28 entries, each naming a `file:function`, the threat, and what
+      the control cost. `tests/unit/test_study_guide_doc.py` (33 tests) resolves every reference
+      against the tree, so an entry cannot rot into a pointer to renamed code
+- [x] Known limitations and residual risks are stated plainly - **`docs/FINDINGS.md`** (Phase 7)
+      is the single list: 11 review findings, 17 accepted risks, the recorded-but-unscheduled
+      hardening, and a "what nobody has looked for" section. The README's Status section now
+      **leads** with the fact that the ASVS review did not pass, and its known-limitations list
+      names the two Level 1 failures
+- [x] Architecture diagram updated for the CLI and the lab - **three** diagrams rather than one:
+      the request path including the ASGI middleware that runs *before* the application is
+      entered, the checker and the lab with the scope gate that refuses everything else, and the
+      four required CI checks
+
+**Two DoD items from the deliverable were NOT built, and are dropped rather than quietly
+reinterpreted.** `docs/ENDPOINTS.md` and `docs/ARCHITECTURE.md` do not exist. The endpoint
+inventory is already generated and asserted current in `docs/openapi.json` (with
+`tests/unit/test_openapi_snapshot.py` comparing the committed bytes against what the application
+renders), and the architecture is in `README.md` and `docs/SECURITY_ARCHITECTURE.md`, whose
+permission matrix is generated from the code and checked back against it byte-for-byte. A
+hand-written `ENDPOINTS.md` would be a third description of the routes with nothing asserting it,
+which is the shape of every stale document this project has had to correct. The "interview-ready
+design decisions write-up" **was** built, as `docs/STUDY_GUIDE.md`.
 
 ## Phase 9 — Extensions, not scheduled ⚪
 
