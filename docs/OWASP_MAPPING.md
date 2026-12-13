@@ -232,6 +232,11 @@ issues they look for* - and says nothing about the issues no check looks for.
 
 We aim for **Level 1** across the board and selected **Level 2** items in V6, V8 and V9, where this app carries the most risk. We don't claim compliance. ASVS is used as a checklist to guide design and review.
 
+> **CORRECTION, 2026-12-13 (Phase 7).** The aim above is left as written (D12) and two things about it turned out to be wrong when a requirement-by-requirement review was actually done in `docs/ASVS_REVIEW.md`.
+>
+> 1. **"Level 1 across the board" is partly vacuous.** **V16 Security Logging and Error Handling has no Level 1 requirements at all** - all 17 are L2 or L3 - so honouring this aim literally would have meant reviewing nothing in one of the project's most developed areas. V7 has 6 L1 of 19 and V13 has 1 of 21, the same problem less starkly. The review therefore covers **every L1 requirement in the nine chapters plus every L2 in V6, V7, V8, V9, V13 and V16** - 110 requirements, 42 at L1 and 68 at L2 - and marks the 40 rows that go beyond this aim so that a gap outside the target cannot be read as a broken promise.
+> 2. **The aim is not met.** Two Level 1 requirements are **Not met**: **V6.2.2** (users cannot change their password - no such endpoint exists, and this was recorded nowhere before the review) and **V6.2.4** (no common-password check, which this document already tracked as an open gap). Both are findings **F1** and **F3** in `docs/FINDINGS.md`.
+
 | ASVS 5.0 chapter | What we'll implement | Why it applies (one line) |
 |---|---|---|
 | **V1 Encoding and Sanitization** | Parameterised queries only. JSON-only responses. No HTML rendering of note content server-side. | Notes are free text supplied by users and reach both the DB and other users. |
