@@ -196,9 +196,14 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5**,
-**all of Phase 6**, **Phase 7** and **Phase 8** are done — **this is v1.0.0**. Phase 9 is a
-list of extensions that are deliberately not scheduled.
+**v1.0.0, released 2026-12-13.** All eight phases are done — phases 0–2e, **all of Phase 3**,
+**all of Phase 4**, **Phase 5**, **all of Phase 6**, **Phase 7** and **Phase 8**. Phase 9 is a
+list of extensions that are deliberately **not** scheduled, each with the reason, in
+[docs/ROADMAP.md](docs/ROADMAP.md).
+
+**`v1.0.0` is not a claim that the project passed its own review** — it did not, and the next
+paragraph is why. The version number says the work the roadmap planned is finished, not that the
+result is secure.
 
 **Phase 7 reviewed this API against ASVS 5.0 requirement by requirement and it did not pass.**
 110 requirements: 63 Met, 10 Partial, **9 Not met**, 26 N/A, 2 Deployment — and **two of the
