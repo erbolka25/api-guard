@@ -42,7 +42,7 @@ so a finding cannot be raised in the review and quietly omitted from the list pe
 
 ### F1 — There is no password change. **(Level 1: V6.2.2)**
 
-**What it is.** The API exposes 15 operations and not one of them changes a credential. A user who
+**What it is.** The API exposes 21 operations and not one of them changes a credential. A user who
 believes their password is compromised cannot rotate it; a user who wants to stop using a password
 they have reused elsewhere cannot. There is also no password reset (V6.4.3), so a forgotten
 password is a permanently inaccessible account.

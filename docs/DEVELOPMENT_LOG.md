@@ -4,7 +4,104 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-13 (latest) - Phase 7: the review that found what the tests could not
+## 2026-12-13 (latest) - Phase 8: the finish, and a number that was wrong
+
+Milestone 6, and the end of the plan. Phase 7 merged as `dba262f` after four green checks on
+`bb0fd10` and `1654 passed in 329.61s` locally on that same commit - **the first PR gated on four
+required checks**, which is the proof the gate counts four rather than an assumption that it does.
+
+### What shipped
+
+**`docs/STUDY_GUIDE.md`** - 28 controls, each with a `file:function`, the threat it addresses and
+what it cost. The Trade-off line is the one that matters: "what did it cost?" is the question that
+separates someone who implemented a control from someone who chose it. Three entries are stories
+rather than summaries, because the mistake is the lesson - the `fid` claim whose threat was
+**initially missed**, the lab rebuilt stand-alone after the owner refused to fix a dev-database
+exposure with one more line in a documented command, and the two Phase 7 probes that did not fire
+where the *probe* was wrong and not the test.
+
+It links `FINDINGS.md` in its second paragraph and states that two Level 1 requirements are not
+met. A study guide listing only what works teaches the wrong lesson about security work.
+
+`tests/unit/test_study_guide_doc.py` (33 tests) resolves every reference against the tree, so an
+entry cannot rot into a pointer at renamed code. Probed four ways - a renamed function, a
+misspelled file, the removed `FINDINGS` link, a skipped entry number - each failing exactly the
+intended test, then `33 passed` restored.
+
+**README.** A "Demo in 2 minutes" section above Architecture, deliberately the path that needs
+**no Docker and no database**: install, prove the scope control refuses an external target
+(exit 3), start the lab, point the checker at it, see `3 Confirmed` and exit 1. It says plainly
+that **exit 1 is the pass condition** and why - exit 0 would mean the checker had gone blind.
+
+One stale instruction fixed while writing it, and it was the kind that matters: **setup step 1
+installed without `--require-hashes`**. So since Phase 7 the README had been telling a new
+developer to skip the verification CI performs on every push - a documentation bug that quietly
+undoes a control, which is the hardest kind to notice because nothing fails.
+
+**Three diagrams instead of one.** The single diagram was hiding the ASGI middleware that runs
+*before* the application is entered, which is the whole argument for the body ceiling bounding
+what is **spent** rather than what is stored. The `&` edge shorthand was avoided in favour of
+explicit edges: nothing else in this repository uses it, and a diagram that fails to render is
+worse than a plain one.
+
+**ROADMAP** gained a final status table at the top and a consolidated post-MVP list with the
+reason for each deferral, gathered so that "deferred" does not decay into "forgotten".
+
+**`docs/PROJECT_REPORT.md`** - the one report: what was built, what was measured, **what was not
+checked**, the open questions, and a reading order. It points rather than restates, and names the
+four documents that win if they disagree with it.
+
+### Two DoD items were DROPPED rather than quietly reinterpreted
+
+Phase 8's deliverable named `docs/ENDPOINTS.md` and `docs/ARCHITECTURE.md`. Neither exists and
+neither will. The endpoint inventory is already generated and asserted byte-for-byte current in
+`docs/openapi.json`; the architecture is in `README.md` and `SECURITY_ARCHITECTURE.md`, whose
+permission matrix is generated from the code and checked back against it. **A hand-written
+`ENDPOINTS.md` would be a third description of the routes with nothing asserting it** - the shape
+of every stale document this project has had to correct, including one found today.
+
+### The one real defect found today: a wrong number in a security review
+
+While verifying the report's figures I counted the API's operations instead of trusting what I had
+written, and **the review said 15 when the answer is 21**. The same number had reached
+`docs/ASVS_REVIEW.md`, `docs/FINDINGS.md` and yesterday's log entry.
+
+**The finding itself was never in doubt** - none of the 21 changes a credential, so V6.2.2 is not
+met either way. What the error cost is confidence in the surrounding numbers: a reader who checks
+one figure in a security review and finds it wrong has no way to tell which of the others to
+trust, and in that document **every number is load-bearing**. This is the second time this session
+that checking a figure I expected to be fine was worth more than the time it took; the first was
+the review's V8.2.3 row, which turned out to be correct precisely because it did *not* enumerate
+the grant's columns, one of which left that grant in Phase 4b.
+
+Corrected in place in the two current-state documents; **left visible with a dated correction note
+in yesterday's log entry**, because that entry is the record of what the review claimed on the day
+(D12). Then guarded rather than re-checked by hand:
+`test_every_claim_about_the_number_of_operations_is_the_real_number` parses any "exposes N
+operations" claim out of both documents and compares it with the snapshot `openapi.json` that
+another test already proves current - so it chains onto a guarded fact instead of counting routes
+a second way. Probed: restoring "15" fails with
+`FINDINGS.md says the API exposes 15 operations; docs/openapi.json has 21`.
+
+### Version
+
+`pyproject.toml` 0.1.0 -> 1.0.0, with the package reinstalled so the distribution metadata agrees:
+`api-guard --version` -> `api-guard 1.0.0`, and `test_the_version_is_the_installed_distributions`
+passes against that rather than a stale 0.1.0.
+
+### What was NOT done, and will not be
+
+- **No `ENDPOINTS.md`, no `ARCHITECTURE.md`** - dropped above, with the reason.
+- **The two Level 1 ASVS failures are still failures.** F1 (no password change) and F3 (no
+  common-password check) ship open and documented. `v1.0.0` is not a claim that the review passed;
+  the review's own counts are in the README's Status section, leading with the fact that it did
+  not.
+- **Still no independent reviewer** (R11), which remains the project's weakest control and applies
+  hardest to the documents written today, since they grade the author's own work.
+
+---
+
+## 2026-12-13 - Phase 7: the review that found what the tests could not
 
 Milestone 5. Two deliverables: hash-pinned installs, and a requirement-by-requirement ASVS 5.0
 review. The second one is why the phase matters.
@@ -14,9 +111,24 @@ review. The second one is why the phase matters.
 110 requirements reviewed: **63 Met, 10 Partial, 9 Not met, 26 N/A, 2 Deployment**. **Two Level 1
 requirements are not met**, and the project's stated aim is Level 1 across the board.
 
-- **V6.2.2 - there is no password-change endpoint.** The API exposes 15 operations and not one
+- **V6.2.2 - there is no password-change endpoint.** The API exposes ~~15~~ operations and not one
   changes a credential. No reset flow either. **This was recorded nowhere** - not in the threat
   model, not in the roadmap, not in the README's known-limitations list.
+
+  > **CORRECTION, 2026-12-13 (Phase 8).** This said "15 operations". **The API exposes 21**,
+  > counted from `docs/openapi.json`, which `test_openapi_snapshot.py` already asserts is
+  > byte-for-byte what the application renders. The same wrong number reached
+  > `docs/ASVS_REVIEW.md` and `docs/FINDINGS.md`, and both are corrected in place - this entry
+  > keeps the original visible because it is the record of what the review claimed on the day
+  > (D12). **The finding itself is unchanged and was never in doubt:** none of the 21 changes a
+  > credential, so V6.2.2 is not met either way. What the error cost is confidence in the
+  > surrounding numbers - a reader who checks one figure in a security review and finds it wrong
+  > has no way to tell which of the others to trust, and in that document every number is
+  > load-bearing. Guarded now rather than re-checked by hand:
+  > `test_every_claim_about_the_number_of_operations_is_the_real_number` parses any "exposes N
+  > operations" claim out of both documents and compares it with the snapshot, so the number
+  > cannot drift again. Probed: restoring "15" fails the test with the real counts in the
+  > message.
 - **V6.2.4 - no common-password check.** Tracked since Phase 2a; what the review added is that it
   is a *Level 1* failure rather than a nice-to-have.
 
