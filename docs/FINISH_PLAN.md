@@ -192,10 +192,23 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
       closing run caught (a 3-digit needle searched against a random hex request id)
 
 ### Milestone 5 — Phase 7: security review and supply chain
-- [ ] 5.1 Branch `phase-7`
-- [ ] 5.2 `docs/ASVS_REVIEW.md` with per-requirement status and evidence, counts at the top
-- [ ] 5.3 `docs/FINDINGS.md`: the CLI's run plus every accepted risk and hardening item
-- [ ] 5.4 Hash-pinned locks, CI installing with `--require-hashes`, tamper proof
+- [x] 5.1 Branch `phase-7`, cut from `5b336fa`
+- [x] 5.2 `docs/ASVS_REVIEW.md` with per-requirement status and evidence, counts at the top -
+      110 requirements (42 L1, 68 L2; 70 in the stated target, 40 beyond it): **63 Met, 10
+      Partial, 9 Not met, 26 N/A, 2 Deployment**, and **2 Level 1 failures** (V6.2.2, V6.2.4).
+      The scope comes from the standard's own export (`docs/asvs_scope.json`, provenance
+      recorded); `tests/unit/test_asvs_review_doc.py` (20 tests) asserts the rows equal the
+      scope in both directions, the counts block byte-for-byte, and that **every one of the 39
+      test names the document cites really exists** - which caught one I had invented. Probed
+      seven times
+- [x] 5.3 `docs/FINDINGS.md`: the CLI's run plus every accepted risk and hardening item -
+      F1-F11, R1-R17, five hardening items, and a "what nobody has looked for" section. The CLI
+      re-run on the day: lab 3 Confirmed / 6 findings / exit 1, reference API 7 Passed / 0
+      findings / exit 0, reproducing the committed samples request for request
+- [x] 5.4 Hash-pinned locks, CI installing with `--require-hashes`, tamper proof - both locks
+      (45 pins/1036 hashes, 27 pins/376 hashes), all three CI install sites, clean-venv installs
+      exit 0, and `THESE PACKAGES DO NOT MATCH THE HASHES` + exit 1 on a corrupted pin.
+      `tests/unit/test_lock_files.py` is the offline structural guard, probed three ways
 - [ ] 5.5 Docs, CI green, merged
 
 ### Milestone 6 — Phase 8: portfolio finish

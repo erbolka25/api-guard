@@ -1895,15 +1895,46 @@ committed, and a CI job that runs the tool against the lab.
   amended with the reasoning and the cost. The line this replaces said a red self-check did not
   block a merge, which was true when it was written and is no longer.
 
-## Phase 7 — Security review ⚪
+## Phase 7 — Security review ✅
 
 **Deliverable:** Supply-chain hardening: add `--hash` pins to `requirements.lock` and install with `pip --require-hashes` (deferred from Phase 1). **`pip-audit` is already in use from Phase 2a** (isolated in `.venv-audit`, pinned in `requirements-audit.lock`), so it is not introduced here; what Phase 7 adds is the hash pinning that makes an audit meaningful against a *tampered* artifact rather than only against a *known-vulnerable version*. pip-audit itself warns about this on every `--no-deps` run. Self-review against the threat model and the selected ASVS chapters. Run the CLI against intentionally weakened lab variants to prove it detects them. Evaluate PostgreSQL Row-Level Security as defence in depth.
 
 **DoD:**
-- `requirements.lock` carries hashes, and a clean install with `--require-hashes` succeeds
-- `docs/SECURITY_REVIEW.md` lists each control, its evidence, and remaining gaps
-- CLI detects each planted weakness in the lab (true positives) and flags nothing on the hardened app for those checks (no false positives)
-- Threat model updated with findings
+- [x] `requirements.lock` carries hashes, and a clean install with `--require-hashes` succeeds -
+      **both** locks: 45 pins / 1036 hashes and 27 pins / 376 hashes. Clean-venv installs exit 0;
+      all three CI install sites use the flag and the `test` job passed on Linux, which is the
+      case a locally-generated hash set gets wrong. Tamper-proved: both hashes of one pin
+      corrupted gives `ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE`,
+      exit 1
+- [x] ~~`docs/SECURITY_REVIEW.md`~~ lists each control, its evidence, and remaining gaps -
+      **delivered as TWO documents under different names, which is a change worth stating rather
+      than silently satisfying.** `docs/ASVS_REVIEW.md` is the per-requirement review (110
+      requirements of ASVS 5.0: 63 Met, 10 Partial, 9 Not met, 26 N/A, 2 Deployment) and
+      `docs/FINDINGS.md` is the gathered gap list (F1-F11, R1-R17, the hardening items, and what
+      nobody has looked for). Split because they answer different questions and have different
+      readers: one is a checklist walked in order, the other is "what is wrong with this?" in one
+      page. A single file doing both would bury eleven findings inside a hundred rows of
+      compliance table
+- [x] CLI detects each planted weakness in the lab (true positives) and flags nothing on the
+      hardened app for those checks (no false positives) - re-run on 2026-12-13 at `ee6316f`:
+      the lab **3 Confirmed, 4 Passed, 2 Not tested, 6 findings, 23 requests, exit 1**; the
+      reference API **7 Passed, 2 Not tested, 0 findings, 22 requests, exit 0**, reproducing the
+      committed samples request for request. The four checks with no planted bug pass against
+      **both**, which is the control group
+- [x] Threat model updated with findings - section 8 carries the two Level 1 failures (F1, F3)
+      and points at `docs/FINDINGS.md` for the rest
+- [x] **PostgreSQL Row-Level Security evaluated** (it is in the deliverable, not the DoD list, so
+      it is ticked here explicitly): **not adopted**, with the reason recorded in the threat
+      model's section 8 and `docs/FINDINGS.md` §4 - a second authorization authority for the same
+      decision, in a different language, is the arrangement this project refuses everywhere else
+
+**One DoD line was NOT met as written and is narrowed rather than reworded.** The deliverable
+says "run the CLI against intentionally weakened lab **variants** (plural) to prove it detects
+them". There is **one** lab with three planted bugs, not several variants. The pairing it does
+support is the one that matters - every planted bug is asserted Confirmed against the lab and
+Passed against the reference API, so a lab that stopped resembling the real API would show up as
+a control group that no longer passes - but "variants" implied a matrix of weakened builds and
+there is not one. Building more variants is post-MVP; what exists is recorded accurately here.
 
 ## Phase 8 — Documentation ⚪
 

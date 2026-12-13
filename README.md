@@ -102,9 +102,20 @@ refuses to serve if the answer is wrong.
 
 ## Status
 
-**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5** and
-**all of Phase 6** are done. Phase 7 — the ASVS review and supply-chain hardening (hash-pinned
-locks installed with `--require-hashes`) — is next. Phase 5 was shipped at a **deliberately narrowed scope** — the
+**Work in progress.** Phases 0–2e, **all of Phase 3**, **all of Phase 4**, **Phase 5**,
+**all of Phase 6** and **Phase 7** are done. Phase 8 — the portfolio finish (README pass, study
+guide, architecture diagram, `v1.0.0`) — is next.
+
+**Phase 7 reviewed this API against ASVS 5.0 requirement by requirement and it did not pass.**
+110 requirements: 63 Met, 10 Partial, **9 Not met**, 26 N/A, 2 Deployment — and **two of the
+failures are Level 1**, which is the level the project aims at across the board. The headline one
+is that **there is no password-change endpoint**, so a user who thinks their credential is
+compromised cannot rotate it; it was recorded nowhere before the review. Nine of the eleven
+findings are controls that were *never built* rather than controls built wrong — the class of gap
+a passing test suite cannot reveal. All of it is in [docs/ASVS_REVIEW.md](docs/ASVS_REVIEW.md)
+and gathered, with every accepted risk, in [docs/FINDINGS.md](docs/FINDINGS.md).
+
+Phase 5 was shipped at a **deliberately narrowed scope** — the
 secret-leak guard, the testing methodology and two document checks — and the ROADMAP leaves three
 of its original definition-of-done items **unticked with their measurements**, which is what an
 honest checkbox looks like when the scope changes. Full detail, including every definition-of-done
@@ -508,7 +519,13 @@ Dependencies:
 - **`pyproject.toml`** lists the **direct** dependencies we chose, pinned exactly. It's the intent.
 - **`requirements.lock`** lists **every** installed package, transitive ones included, at the exact versions we tested. It's the reproducible install.
 - After changing a dependency, run `pip install -e ".[dev]"`, run the full test suite, then regenerate the lock with `.venv\Scripts\python.exe -m pip freeze --exclude-editable > requirements.lock` and keep its header comment.
-- The lock does **not** yet pin hashes. Hash pinning (`--require-hashes`) is planned for Phase 7.
+- **Both locks pin hashes** (Phase 7), and all three CI install sites use
+  `pip install --require-hashes`, so a tampered or re-uploaded artifact fails to install
+  rather than installing quietly. Regenerate with
+  `.venv\Scripts\python.exe scripts\lock_hashes.py requirements.lock` — which asks the index
+  for **every** distribution file of each pinned version, not just the ones this machine
+  downloaded, because a platform-specific hash set installs here and fails in Linux CI.
+  `--check` re-asks the index and reports whether the file is still current.
 - **`httpx2` became a runtime dependency in Phase 6a** (decision D17), where before it was a
   test-only extra for Starlette's TestClient. The question recorded in the roadmap was "httpx or
   httpx2"; the answer is that **httpx is not installed here at all**, so choosing it would have
@@ -656,8 +673,10 @@ inserting one, alter a schema, delete a user, **rename** a workspace - that last
 load-bearing, because the name is what the deletion confirmation compares against - or, since
 Phase 3c-2, **make anybody a platform administrator**, which is a column the grant deliberately
 excludes. The layer that would restore something against tenant destruction by a compromised
-process is Phase 7's row-level security, not more application code; that is recorded as hardening
-item H2 rather than scheduled.
+process is row-level security, not more application code. **Phase 7 evaluated RLS and did not
+adopt it** — it would be a second authorization authority for the same decision, in a different
+language, which is the arrangement this project refuses everywhere else; the full reasoning and
+the conditions that would change the answer are in [docs/FINDINGS.md](docs/FINDINGS.md) §4.
 
 **A workspace owner cannot see, moderate or even discover a member's private note.** That is the
 design, not a gap (and it has no consent or break-glass path): a privacy control with an
@@ -828,9 +847,19 @@ Also true, and smaller:
 
 - There is **no push channel** — no email, no device notification — so a user learns about a
   detected theft only by opening the page.
-- The dependency lock does **not** pin hashes yet (`--require-hashes` is Phase 7), so the audit
-  protects against known-vulnerable *versions* and not against a tampered artifact.
-- No breached-password check (ASVS 6.2.4/6.2.12). Open gap, not scheduled.
+- ~~The dependency lock does not pin hashes yet.~~ **Closed in Phase 7:** both locks pin a
+  hash for every distribution file and CI installs with `--require-hashes`, so the audit now
+  protects against a tampered artifact as well as a known-vulnerable version. What it still does
+  **not** do: nobody has read any dependency's source. 45 packages are trusted on provenance.
+- **There is no way to change a password** (ASVS 5.0 V6.2.2, **Level 1**), and no reset flow, so
+  a forgotten password means a permanently inaccessible account and a suspected compromise can
+  only be answered by an operator deactivating the whole account. Finding **F1**, the most
+  significant thing in [docs/FINDINGS.md](docs/FINDINGS.md).
+- No breached-password or common-password check (ASVS 5.0 V6.2.4 **Level 1**, V6.2.12). Open gap,
+  finding **F3** — the standard fix is a per-request call to an external breach API, and this
+  application deliberately reaches no external host; a bundled top-3000 list needs no network.
+- **No inactivity timeout** on a session, and nobody — user or administrator — can list or
+  terminate an individual session. Findings **F5** and **F7**.
 - Ordinary note edits are **not** audited by decision, so there is no record of what a note used
   to say — only of visibility changes and deletions.
 - A workspace deletion writes **one** audit event, not one `member_removed` per evicted member,
@@ -878,12 +907,19 @@ Also true, and smaller:
 - [Threat model](docs/THREAT_MODEL.md)
 - [Security architecture](docs/SECURITY_ARCHITECTURE.md) — permission matrices generated from the code and checked back against it
 - [OWASP API Top 10 / ASVS mapping](docs/OWASP_MAPPING.md)
+- **[ASVS 5.0 review](docs/ASVS_REVIEW.md)** — 110 requirements, one row each, with the evidence
+  for every verdict and a generated count block. **It does not pass**: two Level 1 requirements
+  are not met
+- **[Findings](docs/FINDINGS.md)** — the one list of everything known to be wrong, missing or
+  deliberately accepted: the 11 review findings, the 17 accepted risks, the recorded-but-unscheduled
+  hardening, and what nobody has looked for. **Start here if you are deciding whether to trust
+  this code**
 - [Roadmap](docs/ROADMAP.md)
 - [Development log](docs/DEVELOPMENT_LOG.md)
 - [Testing methodology](docs/TESTING_METHODOLOGY.md) — how the suite is built, and what it cannot prove
 - [The isolated lab](lab/README.md) — what the CLI is allowed to point at, and `scope.example.toml`, the template for authorising anything else
 - [Finish plan](docs/FINISH_PLAN.md) — the execution record for the run from Phase 4b to Phase 8: every milestone, where the work currently stands, and what is blocked
-- [CI workflow](.github/workflows/ci.yml) — four jobs (test, audit, self-check, secrets), every third-party action pinned by commit SHA
+- [CI workflow](.github/workflows/ci.yml) — four jobs (test, audit, self-check, secrets), **all four required on `main`**, every third-party action pinned by commit SHA, and every dependency installed with `--require-hashes`
 
 ## License
 
