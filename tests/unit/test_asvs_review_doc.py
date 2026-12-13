@@ -317,3 +317,42 @@ if __name__ == "__main__":
     else:
         REVIEW.write_text(updated, encoding="utf-8", newline="\n")
         print("docs/ASVS_REVIEW.md: Counts block regenerated.")
+
+
+# --------------------------------------------------------------- the operation count
+
+# Added 2026-12-13, after the review and FINDINGS both claimed the API exposes "15
+# operations" when it exposes 21. The substantive claim around it was never in doubt -
+# none of them changes a credential, so F1/V6.2.2 stands either way - but a reader who
+# checks the number and finds it wrong has no way to tell which of the other numbers to
+# trust, and every one of them is doing load-bearing work in a security review.
+#
+# The count comes from docs/openapi.json, which tests/unit/test_openapi_snapshot.py
+# already asserts is byte-for-byte what the application renders. So this test chains onto
+# a fact that is already guarded rather than counting routes a second way.
+
+_OPERATION_CLAIM = re.compile(r"exposes (\d+) operations")
+_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
+
+
+def _operation_count() -> int:
+    document = json.loads((ROOT / "docs" / "openapi.json").read_text(encoding="utf-8"))
+    return sum(
+        1
+        for operations in document["paths"].values()
+        for method in operations
+        if method in _HTTP_METHODS
+    )
+
+
+@pytest.mark.parametrize("document", ["ASVS_REVIEW.md", "FINDINGS.md"])
+def test_every_claim_about_the_number_of_operations_is_the_real_number(document: str) -> None:
+    """A document may say how many operations the API exposes, but not a wrong number."""
+    text = (ROOT / "docs" / document).read_text(encoding="utf-8")
+    claims = _OPERATION_CLAIM.findall(text)
+    expected = _operation_count()
+    for claim in claims:
+        assert int(claim) == expected, (
+            f"{document} says the API exposes {claim} operations; docs/openapi.json has "
+            f"{expected}. Correct the document, or the snapshot is stale."
+        )

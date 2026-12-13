@@ -209,19 +209,43 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
       (45 pins/1036 hashes, 27 pins/376 hashes), all three CI install sites, clean-venv installs
       exit 0, and `THESE PACKAGES DO NOT MATCH THE HASHES` + exit 1 on a corrupted pin.
       `tests/unit/test_lock_files.py` is the offline structural guard, probed three ways
-- [ ] 5.5 Docs, CI green, merged
+- [x] 5.5 Docs, CI green, merged - PR #11, four CI checks green on `bb0fd10`,
+      `1654 passed in 329.61s` locally on that same commit, squash-merged as `dba262f`.
+      **First PR gated on four required checks**, which is the proof the gate counts four
 
 ### Milestone 6 — Phase 8: portfolio finish
-- [ ] 6.1 Branch `phase-8`
-- [ ] 6.2 README final pass, including "Demo in 2 minutes"
-- [ ] 6.3 `docs/STUDY_GUIDE.md`, 20–30 entries, each with its `file:function`
-- [ ] 6.4 Architecture diagram updated for the CLI and the lab
-- [ ] 6.5 ROADMAP: final status on every phase, post-MVP list
-- [ ] 6.6 Docs, CI green, merged; `v1.0.0` tagged and released
+- [x] 6.1 Branch `phase-8`, cut from `dba262f`
+- [x] 6.2 README final pass, including "Demo in 2 minutes" - placed **above** Architecture, and
+      deliberately the path that needs no Docker and no database. One stale instruction fixed:
+      setup step 1 installed **without** `--require-hashes`, so since Phase 7 the README had been
+      telling a new developer to skip the verification CI performs
+- [x] 6.3 `docs/STUDY_GUIDE.md`, 20-30 entries, each with its `file:function` - **28 entries**,
+      each with the threat and the trade-off; `tests/unit/test_study_guide_doc.py` (33 tests)
+      resolves every reference against the tree, probed four ways
+- [x] 6.4 Architecture diagram updated for the CLI and the lab - **three** diagrams: the request
+      path including the middleware that runs before the app is entered, the checker and the lab
+      behind the scope gate, and the four required CI checks
+- [x] 6.5 ROADMAP: final status on every phase, post-MVP list - a status table at the top and a
+      consolidated post-MVP list with the reason for each deferral. **Two Phase 8 deliverable
+      items dropped rather than reinterpreted**: `docs/ENDPOINTS.md` and `docs/ARCHITECTURE.md`
+      would be third descriptions of things already generated and asserted
+- [x] 6.6 Docs, CI green, merged; `v1.0.0` tagged and released - PR #12, four CI checks
+      green on `dcb54fa` (test 4m26s, self-check 27s, audit 29s, secrets 7s) and
+      `1689 passed in 322.37s` locally on that same commit, `ruff` clean, both databases
+      `0013 (head)` with no new operations
 
 ### Final
-- [ ] F.1 The one full report (phases, tests, CI, CLI results, ASVS counts, dependencies, what
-      was not checked, open questions, reading order)
+- [x] F.1 The one full report (phases, tests, CI, CLI results, ASVS counts, dependencies, what
+      was not checked, open questions, reading order) - **`docs/PROJECT_REPORT.md`**, written to
+      that list. It **points rather than restates** and names the four documents that win if they
+      disagree with it, because a fifth summary of the same facts is a fifth place for them to
+      drift - the same objection this phase used to drop `ENDPOINTS.md`. Section 2 leads with the
+      ASVS result, section 8 is what was not checked, section 11 is the project in a paragraph.
+
+      **One defect of my own, found and fixed here:** the report was committed with a literal
+      `PYTEST_TOTAL_LINE` placeholder, because I committed it before the suite that was to fill it
+      had finished. Filled with the real line and the commit it was measured on, rather than left
+      to read as a number nobody produced.
 
 ---
 
