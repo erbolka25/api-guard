@@ -31,6 +31,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
+from pydantic import ValidationError
+
 from api_guard import __version__
 from api_guard.authorization_checks import LIVE_CHECKS, run_live_checks
 from api_guard.config_checks import CHECK_TRANSPORT, CONFIG_CHECKS, run_config_checks
@@ -55,6 +57,22 @@ from api_guard.openapi_inspector import (
     load_document,
 )
 from api_guard.probes import PROBE_EMAIL_DOMAIN, Probe, SeedFailed, seed_two_tenants
+from api_guard.report_generator import (
+    LIMITATION,
+    SCHEMA_PATH,
+    BudgetInfo,
+    ReachabilityInfo,
+    RunKind,
+    ScopeEntryInfo,
+    ToolInfo,
+    WroteToTarget,
+    build_document,
+    render_markdown,
+    render_schema,
+)
+from api_guard.report_generator import (
+    load_document as load_results_document,
+)
 from api_guard.target_scope import (
     BUILT_IN_HOSTS,
     DEFAULT_SCOPE_FILE,
@@ -83,17 +101,6 @@ WRITE_NOTE = (
     "The live checks WRITE to the target: they register throwaway accounts at "
     f"{PROBE_EMAIL_DOMAIN} and create a workspace and one note for each. Point this at a lab or "
     "a dev database, never at anything whose data matters."
-)
-
-#: Printed in the header of every report, every time, with no flag to suppress it. The sentence
-#: this tool exists to not overstate.
-LIMITATION = (
-    "This is NOT a security assessment. These checks look for a fixed, small list of specific "
-    "issues against a single localhost target, with a fixed request budget and no fuzzing, no "
-    "brute force and no load. The only claim supported by a clean result is that *the specific "
-    "checks listed below did not find the specific issues they look for.* Checks marked "
-    "'Not tested' were not run at all, and nothing here says anything about the issues no check "
-    "looks for."
 )
 
 #: The checks that have not landed yet. Listed by name because a report whose 'Not tested'
@@ -234,7 +241,14 @@ def _build_parser() -> argparse.ArgumentParser:
     report = subcommands.add_parser(
         "report", help="render a results file as markdown or json"
     )
-    report.add_argument("--input", type=Path, required=True, help="a results JSON file")
+    report.add_argument(
+        "--input", type=Path, default=None, help="a results JSON file (required unless --schema)"
+    )
+    report.add_argument(
+        "--schema",
+        action="store_true",
+        help=f"print the JSON Schema for a results document ({SCHEMA_PATH}) and exit",
+    )
     report.add_argument("--format", choices=("markdown", "json"), default="markdown")
     report.add_argument("--out", type=Path, default=None, help="write here instead of stdout")
 
@@ -489,81 +503,59 @@ def _command_test_local(args: argparse.Namespace, stdout: TextIO, stderr: TextIO
     if not only or CHECK_DEPENDENCIES in only:
         results_list.append(not_part_of_a_target_run())
 
-    findings = [
-        {
-            "check": finding.check,
-            "title": finding.title,
-            "subject": finding.subject.value,
-            "detail": finding.detail,
-            "evidence": {
-                "what_was_examined": finding.evidence.what_was_examined,
-                "excerpt": finding.evidence.excerpt,
-                "how_to_reproduce": finding.evidence.how_to_reproduce,
-            },
-            "does_not_establish": finding.does_not_establish,
-        }
-        for result in results_list
-        for finding in result.findings
-    ]
-    not_tested = [
-        {"check": result.check, "reason": result.not_tested_because}
-        for result in results_list
-        if result.status is Status.NOT_TESTED
-    ]
-    checks = [
-        {
-            "check": result.check,
-            "status": result.status.value,
-            "description": result.description,
-            "requests_spent": result.requests_spent,
-        }
-        for result in results_list
-    ]
+    # Every secret this run itself held, handed to the redaction pass so the literal half of it
+    # has something to find. The pattern half does not need this list - that is the point of it -
+    # but a token this tool minted is the one credential it can name exactly, and naming it costs
+    # nothing. Nothing in this list is ever written anywhere: it is matched against and discarded.
+    secrets: list[str] = []
+    if probes is not None:
+        for probe in probes:
+            secrets.extend((probe.token, probe.password))
 
-    results = {
-        "tool": {"name": "api-guard", "version": __version__},
-        "profile": profile.name,
-        "target": entry.base_url,
-        "scope_entry": {
-            "base_url": entry.base_url,
-            "authorized_by": entry.authorized_by,
-            "purpose": entry.purpose,
-            "expires": None if entry.expires is None else entry.expires.isoformat(),
-            "source": entry.source,
-        },
-        "started_at": started.isoformat(),
-        "finished_at": datetime.now(UTC).isoformat(),
-        "budget": {
-            "max_requests": budget.max_requests,
-            "max_requests_per_second": budget.max_requests_per_second,
-            "timeout_seconds": budget.timeout_seconds,
-        },
-        "requests_made": requests_made,
+    results = build_document(
+        run_kind=RunKind.TARGET,
+        tool=ToolInfo(name="api-guard", version=__version__),
+        started_at=started.isoformat(),
+        finished_at=datetime.now(UTC).isoformat(),
+        limitation=LIMITATION,
+        results=results_list,
+        secrets=secrets,
+        profile=profile.name,
+        target=entry.base_url,
+        scope_entry=ScopeEntryInfo(
+            base_url=entry.base_url,
+            authorized_by=entry.authorized_by,
+            purpose=entry.purpose,
+            expires=None if entry.expires is None else entry.expires.isoformat(),
+            source=entry.source,
+        ),
+        budget=BudgetInfo(
+            max_requests=budget.max_requests,
+            max_requests_per_second=budget.max_requests_per_second,
+            timeout_seconds=budget.timeout_seconds,
+        ),
+        requests_made=requests_made,
+        seconds_waiting=round(slept, 3),
+        reachability=ReachabilityInfo(**reachability),
         # Accepted risk R16, recorded in the document and not only on the operator's terminal: a
         # report read a week later is the only surviving record that the target was written to,
         # and whoever reads it may not be the person who saw the warning. Two facts rather than
         # one boolean, because a seed that FAILED did not necessarily write nothing - the
         # registration can succeed and the step after it fail, and "seeded_accounts: false"
         # alone would read as "nothing was created".
-        "wrote_to_target": {
-            "seeding_attempted": seeding_attempted,
-            "seeding_succeeded": probes is not None,
-            "probe_email_domain": PROBE_EMAIL_DOMAIN,
-            "note": WRITE_NOTE,
-        },
-        "seconds_spent_waiting_for_the_rate_cap": round(slept, 3),
-        "reachability": reachability,
-        "limitation": LIMITATION,
-        "checks": checks,
-        "findings": findings,
-        "not_tested": not_tested,
-    }
+        wrote_to_target=WroteToTarget(
+            seeding_attempted=seeding_attempted,
+            seeding_succeeded=probes is not None,
+            probe_email_domain=PROBE_EMAIL_DOMAIN,
+            note=WRITE_NOTE,
+        ),
+    )
     _write(json.dumps(results, indent=2, sort_keys=True), args.out, stdout)
     _render_check_results(results_list, stderr, nothing_found=NOTHING_FOUND_TARGET)
     # The exit code is read by scripts, so it reflects Confirmed findings only. A Not tested
     # check is NOT a failure: collapsing "we could not look" into "we found something" would make
     # a broken run indistinguishable from a bad result.
-    return EXIT_FINDINGS if findings else EXIT_OK
+    return EXIT_FINDINGS if results["findings"] else EXIT_OK
 
 
 def _command_audit_dependencies(
@@ -576,143 +568,66 @@ def _command_audit_dependencies(
     )
     result = check_dependencies(executable=args.pip_audit)
     if args.out is not None:
-        payload = {
-            "tool": {"name": "api-guard", "version": __version__},
-            "generated_at": datetime.now(UTC).isoformat(),
-            "limitation": LIMITATION,
-            "checks": [
-                {
-                    "check": result.check,
-                    "status": result.status.value,
-                    "description": result.description,
-                }
-            ],
-            "findings": [
-                {
-                    "check": finding.check,
-                    "title": finding.title,
-                    "subject": finding.subject.value,
-                    "detail": finding.detail,
-                    "evidence": {
-                        "what_was_examined": finding.evidence.what_was_examined,
-                        "excerpt": finding.evidence.excerpt,
-                        "how_to_reproduce": finding.evidence.how_to_reproduce,
-                    },
-                    "does_not_establish": finding.does_not_establish,
-                }
-                for finding in result.findings
-            ],
-            "not_tested": (
-                [{"check": result.check, "reason": result.not_tested_because}]
-                if result.status is Status.NOT_TESTED
-                else []
-            ),
-        }
+        now = datetime.now(UTC).isoformat()
+        payload = build_document(
+            run_kind=RunKind.DEPENDENCY,
+            tool=ToolInfo(name="api-guard", version=__version__),
+            started_at=now,
+            finished_at=now,
+            limitation=LIMITATION,
+            results=[result],
+        )
         _write(json.dumps(payload, indent=2, sort_keys=True), args.out, stdout)
         return _render_check_results([result], stderr)
     return _render_check_results([result], stdout)
 
 
-def _describe_write_record(record: object) -> str:
-    """One header line saying whether this run created data on the target (accepted risk R16).
-
-    A document produced before this field existed is rendered as **not recorded**, never as
-    "no": absent evidence is not evidence of absence, and the one thing a reader must not be
-    told is that a run which may have created accounts created nothing. A seed that failed is
-    its own third answer for the same reason - the registration can succeed and the step after
-    it fail.
-    """
-    if not isinstance(record, dict):
-        return "not recorded by the run that produced this document"
-    if not record.get("seeding_attempted"):
-        return "no - no selected check needed an account, so nothing was created"
-    if record.get("seeding_succeeded"):
-        return (
-            f"YES - two throwaway accounts at {record.get('probe_email_domain', '?')}, each "
-            "with a workspace and one note"
-        )
-    return "ATTEMPTED and failed - rows may still exist from before the step that failed"
-
-
-def render_markdown(results: dict[str, object]) -> str:
-    """A minimal renderer. The finding schema, the JSON Schema and redaction land in Phase 6c.
-
-    The *header* is already complete, because the header is the honesty: tool version, target,
-    the scope entry that authorised it, the timestamp, the request count against the budget, and
-    the limitation paragraph. A report that omitted any of those would be a report whose reader
-    could not tell how much was looked at.
-    """
-    tool = results.get("tool", {})
-    scope_entry = results.get("scope_entry", {})
-    budget = results.get("budget", {})
-    lines = [
-        "# api-guard report",
-        "",
-        f"- **Tool:** {tool.get('name', 'api-guard')} {tool.get('version', '?')}",
-        f"- **Profile:** {results.get('profile', '?')}",
-        f"- **Target:** `{results.get('target', '?')}`",
-        f"- **Authorised by:** {scope_entry.get('authorized_by', '?')} "
-        f"({scope_entry.get('source', '?')}; expires {scope_entry.get('expires') or 'never'})",
-        f"- **Purpose of this target:** {scope_entry.get('purpose', '?')}",
-        f"- **Started:** {results.get('started_at', '?')}",
-        f"- **Finished:** {results.get('finished_at', '?')}",
-        f"- **Requests made:** {results.get('requests_made', '?')} of "
-        f"{budget.get('max_requests', '?')} "
-        f"(cap {budget.get('max_requests_per_second', '?')}/s, "
-        f"{budget.get('timeout_seconds', '?')}s per request)",
-        f"- **Wrote to the target:** {_describe_write_record(results.get('wrote_to_target'))}",
-        "",
-        "## What this report is not",
-        "",
-        # `or`, not `.get(key, default)`: a results document whose `limitation` key is present
-        # and null would take the dict's own None as the value and print the string "None".
-        # The default only fires when the key is ABSENT, which is not the case this guards.
-        str(results.get("limitation") or LIMITATION),
-        "",
-    ]
-
-    findings = results.get("findings") or []
-    lines += ["## Findings", ""]
-    if not findings:
-        lines += [
-            "None of the checks that ran produced a finding. That is not a clean bill of "
-            "health: see the **Not tested** list below for what did not run.",
-            "",
-        ]
-    else:
-        for finding in findings:
-            lines += [f"### {finding}", ""]
-
-    not_tested = results.get("not_tested") or []
-    lines += ["## Not tested", ""]
-    if not not_tested:
-        lines += ["Every check in this tool's list ran.", ""]
-    else:
-        lines += ["| Check | Why it did not run |", "|---|---|"]
-        for item in not_tested:
-            lines.append(f"| `{item.get('check', '?')}` | {item.get('reason', '?')} |")
-        lines.append("")
-    return "\n".join(lines)
-
-
 def _command_report(args: argparse.Namespace, stdout: TextIO, stderr: TextIO) -> int:
+    """Render a saved document - or print the schema that describes one.
+
+    **A document that does not validate is a usage error, not a report.** The command could
+    render whatever keys it found and produce something that looked like a report, and that is
+    the failure worth preventing: a half-understood document renders a half report, with the
+    missing half invisible. So it validates against the model first and says which field was
+    wrong.
+    """
+    if args.schema:
+        _write(render_schema(), args.out, stdout)
+        return EXIT_OK
+    if args.input is None:
+        stderr.write("usage error: --input is required unless --schema is given\n")
+        return EXIT_USAGE
+
     try:
-        results = json.loads(args.input.read_text(encoding="utf-8"))
+        raw = json.loads(args.input.read_text(encoding="utf-8"))
     except OSError as exc:
         stderr.write(f"cannot read {args.input}: {exc}\n")
         return EXIT_USAGE
     except json.JSONDecodeError as exc:
         stderr.write(f"{args.input} is not valid JSON: {exc}\n")
         return EXIT_USAGE
-    if not isinstance(results, dict):
-        stderr.write(f"{args.input} does not hold a results object\n")
+
+    try:
+        load_results_document(raw)
+    except ValidationError as exc:
+        stderr.write(
+            f"{args.input} is not an api-guard results document "
+            f"({exc.error_count()} problem(s)):\n"
+        )
+        for error in exc.errors():
+            location = ".".join(str(part) for part in error["loc"]) or "(document)"
+            stderr.write(f"  {location}: {error['msg']}\n")
+        stderr.write(
+            f"The shape it must have is published in {SCHEMA_PATH}, and "
+            "`api-guard report --schema` prints it.\n"
+        )
         return EXIT_USAGE
 
     if args.format == "json":
-        _write(json.dumps(results, indent=2, sort_keys=True), args.out, stdout)
+        _write(json.dumps(raw, indent=2, sort_keys=True), args.out, stdout)
     else:
-        _write(render_markdown(results), args.out, stdout)
-    return EXIT_FINDINGS if results.get("findings") else EXIT_OK
+        _write(render_markdown(raw), args.out, stdout)
+    return EXIT_FINDINGS if raw.get("findings") else EXIT_OK
 
 
 # ----------------------------------------------------------------------------------------- main

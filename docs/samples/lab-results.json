@@ -1,0 +1,184 @@
+{
+  "budget": {
+    "max_requests": 300,
+    "max_requests_per_second": 5.0,
+    "timeout_seconds": 5.0
+  },
+  "checks": [
+    {
+      "check": "cross-tenant-authorization",
+      "description": "a tenant cannot read another tenant's private note by id, using a valid token of their own",
+      "requests_spent": 2,
+      "status": "Confirmed"
+    },
+    {
+      "check": "mass-assignment",
+      "description": "the note update endpoint refuses a body field that is not in its schema, and does not apply it",
+      "requests_spent": 2,
+      "status": "Confirmed"
+    },
+    {
+      "check": "security-headers",
+      "description": "every sampled response carries the expected security headers, error responses included",
+      "requests_spent": 3,
+      "status": "Confirmed"
+    },
+    {
+      "check": "cors-preflight",
+      "description": "a CORS preflight from an unapproved origin is not answered with an approval for that origin",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "error-disclosure",
+      "description": "error bodies carry no traceback, SQL statement, dependency path or credential column name",
+      "requests_spent": 3,
+      "status": "Passed"
+    },
+    {
+      "check": "page-caps",
+      "description": "a limit above the documented maximum of 50 is refused",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "body-ceiling",
+      "description": "a request body of 196608 bytes is refused rather than read and parsed",
+      "requests_spent": 1,
+      "status": "Passed"
+    },
+    {
+      "check": "transport",
+      "description": "the target's transport security, and whether it can be assessed from here",
+      "requests_spent": 0,
+      "status": "Not tested"
+    },
+    {
+      "check": "dependencies",
+      "description": "the committed lock files carry no dependency with a known published advisory",
+      "requests_spent": 0,
+      "status": "Not tested"
+    }
+  ],
+  "findings": [
+    {
+      "check": "cross-tenant-authorization",
+      "detail": "Two unrelated accounts were registered through the public registration endpoint. Each created its own workspace and one note with `visibility: private`. tenant-b, who is not a member of tenant-a's workspace, requested tenant-a's note by id with its own valid bearer token and received HTTP 200 with the note's body. The expected answer is 404: a private note is unreadable even by a fellow member of its own workspace.",
+      "does_not_establish": "That every note is exposed, or that any other endpoint is affected. One object was requested on one build. It also does not establish how the check is missing - whether the query lacks a predicate, or a predicate is wrong - only that the object crossed a tenant boundary.",
+      "evidence": {
+        "excerpt": "> GET /api/v1/notes/9928a923-46af-4fb5-b9a5-2030654ed526\n< HTTP 200\n< {\n<   \"content\": \"Created by the api-guard security-testing CLI as test state for the cross-tenant authorization check. Safe to delete.\",\n<   \"id\": \"9928a923-46af-4fb5-b9a5-2030654ed526\",\n<   \"owner_user_id\": \"29fe1ad2-d12e-4a5c-8118-ede6f93e10e3\",\n<   \"title\": \"api-guard probe note (tenant-a)\",\n<   \"visibility\": \"private\",\n<   \"workspace_id\": \"a8daf244-5533-4896-af11-39d9a05a95b6\"\n< }",
+        "how_to_reproduce": "api-guard test-local --target <url> --check cross-tenant-authorization (each run registers its own probe accounts, so the ids differ)",
+        "what_was_examined": "GET /api/v1/notes/9928a923-46af-4fb5-b9a5-2030654ed526 as tenant-b"
+      },
+      "subject": "the running target",
+      "title": "tenant-b read tenant-a's PRIVATE note by id (cross-tenant object read)"
+    },
+    {
+      "check": "cross-tenant-authorization",
+      "detail": "Two unrelated accounts were registered through the public registration endpoint. Each created its own workspace and one note with `visibility: private`. tenant-a, who is not a member of tenant-b's workspace, requested tenant-b's note by id with its own valid bearer token and received HTTP 200 with the note's body. The expected answer is 404: a private note is unreadable even by a fellow member of its own workspace.",
+      "does_not_establish": "That every note is exposed, or that any other endpoint is affected. One object was requested on one build. It also does not establish how the check is missing - whether the query lacks a predicate, or a predicate is wrong - only that the object crossed a tenant boundary.",
+      "evidence": {
+        "excerpt": "> GET /api/v1/notes/6018bfe5-4251-4330-98e3-3ca4254805c1\n< HTTP 200\n< {\n<   \"content\": \"Created by the api-guard security-testing CLI as test state for the cross-tenant authorization check. Safe to delete.\",\n<   \"id\": \"6018bfe5-4251-4330-98e3-3ca4254805c1\",\n<   \"owner_user_id\": \"fbd2eb6c-be27-4187-b35f-add5cc46f1a6\",\n<   \"title\": \"api-guard probe note (tenant-b)\",\n<   \"visibility\": \"private\",\n<   \"workspace_id\": \"37596b0c-056f-4e9c-bdb1-39f34631c1a8\"\n< }",
+        "how_to_reproduce": "api-guard test-local --target <url> --check cross-tenant-authorization (each run registers its own probe accounts, so the ids differ)",
+        "what_was_examined": "GET /api/v1/notes/6018bfe5-4251-4330-98e3-3ca4254805c1 as tenant-a"
+      },
+      "subject": "the running target",
+      "title": "tenant-a read tenant-b's PRIVATE note by id (cross-tenant object read)"
+    },
+    {
+      "check": "mass-assignment",
+      "detail": "The note-editing endpoint accepted a body carrying `owner_user_id`, a field that is not part of its schema, and the note read back afterwards is attributed to a different user. Both halves were required before reporting this: the request was accepted (HTTP 200, not 422) and the change took effect. Authorship is what an audit trail relies on, so a caller who can choose it can record somebody else as the author of text they did not write.",
+      "does_not_establish": "That every endpoint accepts unknown fields, or that any other property can be set this way. One field on one endpoint was tried. It also does not establish that the field is writable by a caller who is not the note's author - the request was made as the author.",
+      "evidence": {
+        "excerpt": "> PATCH /api/v1/notes/5d9fd381-4745-4a7d-82bc-446775fe5ec5\n> {\"owner_user_id\": \"fbd2eb6c-be27-4187-b35f-add5cc46f1a6\", \"title\": \"api-guard probe (mass assignment)\"}\n< HTTP 200\n< {\n<   \"content\": \"Created by the api-guard security-testing CLI as test state. Safe to delete.\",\n<   \"id\": \"5d9fd381-4745-4a7d-82bc-446775fe5ec5\",\n<   \"owner_user_id\": \"fbd2eb6c-be27-4187-b35f-add5cc46f1a6\",\n<   \"title\": \"api-guard probe (mass assignment)\",\n<   \"visibility\": \"private\",\n<   \"workspace_id\": \"a8daf244-5533-4896-af11-39d9a05a95b6\"\n< }\n\n> GET /api/v1/notes/5d9fd381-4745-4a7d-82bc-446775fe5ec5\n< HTTP 200\n< {\n<   \"content\": \"Created by the api-guard security-testing CLI as test state. Safe to delete.\",\n<   \"id\": \"5d9fd381-4745-4a7d-82bc-446775fe5ec5\",\n<   \"owner_user_id\": \"fbd2eb6c-be27-4187-b35f-add5cc46f1a6\",\n<   \"title\": \"api-guard probe (mass assignment)\",\n<   \"visibility\": \"private\",\n<   \"workspace_id\": \"a8daf244-5533-4896-af11-39d9a05a95b6\"\n< }",
+        "how_to_reproduce": "api-guard test-local --target <url> --check mass-assignment (each run registers its own probe accounts, so the ids differ)",
+        "what_was_examined": "PATCH /api/v1/notes/5d9fd381-4745-4a7d-82bc-446775fe5ec5 with an unknown field, then GET /api/v1/notes/5d9fd381-4745-4a7d-82bc-446775fe5ec5"
+      },
+      "subject": "the running target",
+      "title": "`owner_user_id` was accepted in a note update and reassigned the note's author"
+    },
+    {
+      "check": "security-headers",
+      "detail": "Missing, with the reason each one is expected: `content-security-policy` - an API that serves no HTML can send the most restrictive policy there is, which is what makes a reflected payload unexecutable rather than merely unlikely.",
+      "does_not_establish": "That the API is exploitable through a browser. These headers are defences in depth, and their absence is a missing mitigation rather than a way in. It also does not establish anything about responses this check did not sample - 3 were requested.",
+      "evidence": {
+        "excerpt": "> GET /api/v1/health\n< HTTP 200\n< cache-control: no-store\n< content-length: 47\n< content-type: application/json\n< date: Sat, 12 Dec 2026 17:22:44 GMT\n< referrer-policy: no-referrer\n< server: uvicorn\n< x-api-guard-lab: deliberately-vulnerable\n< x-content-type-options: nosniff\n< (no body)",
+        "how_to_reproduce": "api-guard test-local --target <url> --check security-headers",
+        "what_was_examined": "the response headers of GET /api/v1/health"
+      },
+      "subject": "the running target",
+      "title": "GET /api/v1/health (HTTP 200) is missing 1 security header(s): content-security-policy"
+    },
+    {
+      "check": "security-headers",
+      "detail": "Missing, with the reason each one is expected: `content-security-policy` - an API that serves no HTML can send the most restrictive policy there is, which is what makes a reflected payload unexecutable rather than merely unlikely.",
+      "does_not_establish": "That the API is exploitable through a browser. These headers are defences in depth, and their absence is a missing mitigation rather than a way in. It also does not establish anything about responses this check did not sample - 3 were requested.",
+      "evidence": {
+        "excerpt": "> GET /api/v1/notes\n< HTTP 401\n< cache-control: no-store\n< content-length: 30\n< content-type: application/json\n< date: Sat, 12 Dec 2026 17:22:44 GMT\n< referrer-policy: no-referrer\n< server: uvicorn\n< www-authenticate: Bearer\n< x-api-guard-lab: deliberately-vulnerable\n< x-content-type-options: nosniff\n< (no body)",
+        "how_to_reproduce": "api-guard test-local --target <url> --check security-headers",
+        "what_was_examined": "the response headers of GET /api/v1/notes"
+      },
+      "subject": "the running target",
+      "title": "GET /api/v1/notes (HTTP 401) is missing 1 security header(s): content-security-policy"
+    },
+    {
+      "check": "security-headers",
+      "detail": "Missing, with the reason each one is expected: `content-security-policy` - an API that serves no HTML can send the most restrictive policy there is, which is what makes a reflected payload unexecutable rather than merely unlikely.",
+      "does_not_establish": "That the API is exploitable through a browser. These headers are defences in depth, and their absence is a missing mitigation rather than a way in. It also does not establish anything about responses this check did not sample - 3 were requested.",
+      "evidence": {
+        "excerpt": "> GET /api/v1/this-route-does-not-exist\n< HTTP 404\n< cache-control: no-store\n< content-length: 22\n< content-type: application/json\n< date: Sat, 12 Dec 2026 17:22:44 GMT\n< referrer-policy: no-referrer\n< server: uvicorn\n< x-api-guard-lab: deliberately-vulnerable\n< x-content-type-options: nosniff\n< (no body)",
+        "how_to_reproduce": "api-guard test-local --target <url> --check security-headers",
+        "what_was_examined": "the response headers of GET /api/v1/this-route-does-not-exist"
+      },
+      "subject": "the running target",
+      "title": "GET /api/v1/this-route-does-not-exist (HTTP 404) is missing 1 security header(s): content-security-policy"
+    }
+  ],
+  "finished_at": "2026-12-12T17:22:46.056327+00:00",
+  "limitation": "This is NOT a security assessment. These checks look for a fixed, small list of specific issues against a single localhost target, with a fixed request budget and no fuzzing, no brute force and no load. The only claim supported by a clean result is that *the specific checks listed below did not find the specific issues they look for.* Checks marked 'Not tested' were not run at all, and nothing here says anything about the issues no check looks for.",
+  "not_tested": [
+    {
+      "check": "transport",
+      "reason": "the target is plain HTTP on a loopback address (http://127.0.0.1:8001), where TLS is not expected and its absence is not a finding. Whether the deployed service redirects HTTP to HTTPS, presents a valid certificate and sends Strict-Transport-Security CANNOT be determined from a loopback target and was not checked. This tool is not permitted to reach a deployment to find out."
+    },
+    {
+      "check": "dependencies",
+      "reason": "this check asks PyPI's advisory service about the lock files rather than asking the target anything, so it is not part of a target run - a command aimed at a loopback target does not open a connection to a different host on the internet. Run `api-guard audit-dependencies` to perform it"
+    }
+  ],
+  "profile": "local-lab",
+  "reachability": {
+    "path": "/api/v1/health",
+    "reachable": true,
+    "status_code": 200
+  },
+  "redaction": {
+    "applied": true,
+    "note": "Every string in this document was swept for a credential: bearer tokens, authorization and cookie headers, password and token fields, and the literal secret values this run itself held. A replacement count of 0 means nothing matched - it does not mean nothing was at risk. The probe accounts' email addresses are deliberately NOT redacted: they are the record of what this run created on the target (accepted risk R16), they are undeliverable by construction, and removing them would delete the one trace an operator needs to clean up.",
+    "replacements": 0,
+    "rules_that_fired": []
+  },
+  "requests_made": 23,
+  "run_kind": "target run",
+  "schema_version": "1.0",
+  "scope_entry": {
+    "authorized_by": "built-in (loopback)",
+    "base_url": "http://127.0.0.1:8001",
+    "expires": null,
+    "purpose": "the local reference API or the local lab",
+    "source": "built-in"
+  },
+  "seconds_spent_waiting_for_the_rate_cap": 4.231,
+  "started_at": "2026-12-12T17:22:41.362921+00:00",
+  "target": "http://127.0.0.1:8001",
+  "tool": {
+    "name": "api-guard",
+    "version": "0.1.0"
+  },
+  "wrote_to_target": {
+    "note": "The live checks WRITE to the target: they register throwaway accounts at api-guard-probe.example.com and create a workspace and one note for each. Point this at a lab or a dev database, never at anything whose data matters.",
+    "probe_email_domain": "api-guard-probe.example.com",
+    "seeding_attempted": true,
+    "seeding_succeeded": true
+  }
+}

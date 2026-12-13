@@ -328,6 +328,134 @@ jobs:
           echo "--- the scanner's own dependencies (requirements-audit.lock) ---"
           .venv-audit/bin/pip-audit -r requirements-audit.lock
 
+  # ------------------------------------------------------------------------------ self-check
+  # THE ONLY JOB THAT RUNS THE INSTALLED BINARY OVER A REAL SOCKET.
+  #
+  # `tests/integration/test_cli_checks_against_the_lab.py` already proves the pairing - every
+  # planted bug Confirmed against the lab and Passed against the reference API - but it reaches
+  # both applications through `TestClient`'s in-process transport, so the console script, the
+  # argument parsing, the exit codes and a real TCP connection are all outside it. Those are
+  # exactly the parts an operator touches, and until this job nothing in CI exercised them.
+  #
+  # It needs no database: since 2026-12-11 the lab's whole state is a few dictionaries in one
+  # process (decision D22), which is why this job is twenty seconds and not four minutes.
+  #
+  # WHAT IT ASSERTS, AND WHY EXIT 1 IS THE PASS CONDITION
+  # ----------------------------------------------------
+  # Against the lab, exit 1 means "a Confirmed finding", which is the result this job exists to
+  # require. A green run here is a run where the tool FOUND the three planted bugs; exit 0 would
+  # mean the tool had gone blind, which is the failure that a test suite full of passing checks
+  # cannot see. The named checks are asserted too, not just the count: three findings of the
+  # wrong kind would otherwise pass.
+  self-check:
+    name: api-guard self-check (the tool against the lab)
+    runs-on: ubuntu-24.04
+
+    env:
+      # The lab refuses to build without this exact phrase, and refuses regardless of it when
+      # ENVIRONMENT names production. Both are set here so the job proves the opt-in path a
+      # human would use, rather than a path only CI has.
+      API_GUARD_LAB_I_UNDERSTAND_THIS_IS_VULNERABLE: "yes, this app is deliberately vulnerable"
+      ENVIRONMENT: ci
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install the application's exact dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+          python -m pip install --no-deps -e .
+
+      - name: The scope control refuses an external target, with no lookup and no request
+        # First, deliberately: a tool that can find something before it can be stopped from
+        # pointing somewhere is a tool whose first version is the dangerous one, and this is the
+        # one property of it that CI can check without a target at all. Exit 3 is the refusal;
+        # collapsing it into 1 would make "I will not touch that host" look like a finding.
+        run: |
+          set +e
+          api-guard scope show --target https://example.com
+          code=$?
+          set -e
+          echo "exit code: $code (3 = refused by the scope control)"
+          test "$code" -eq 3
+
+      - name: Start the deliberately vulnerable lab on loopback
+        # No --host option exists. The application also refuses any request whose peer is not a
+        # loopback address, so the runner cannot expose it even by accident.
+        run: |
+          nohup python -m lab.vulnerable_app --port 8001 > lab.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:8001/api/v1/health; then
+              echo "the lab is answering"; exit 0
+            fi
+            sleep 0.5
+          done
+          echo "the lab never answered:"; cat lab.log; exit 1
+
+      - name: Run the tool against the lab and require it to find the planted bugs
+        run: |
+          set +e
+          api-guard test-local --target http://127.0.0.1:8001 --out lab-results.json
+          code=$?
+          set -e
+          echo "exit code: $code (1 = a Confirmed finding, which is the pass condition here)"
+          test "$code" -eq 1
+
+      - name: Assert the document says what it must say
+        # Reads the document rather than the terminal: the report is the product, and a check
+        # that parsed stdout would pass on a run whose saved document was wrong.
+        run: |
+          python - <<'PY'
+          import json
+          document = json.load(open("lab-results.json", encoding="utf-8"))
+          confirmed = {c["check"] for c in document["checks"] if c["status"] == "Confirmed"}
+          expected = {"cross-tenant-authorization", "mass-assignment", "security-headers"}
+          assert confirmed == expected, f"Confirmed: {sorted(confirmed)}"
+          assert len(document["findings"]) >= 3, document["findings"]
+          assert document["redaction"]["applied"] is True, document["redaction"]
+          assert document["wrote_to_target"]["seeding_succeeded"] is True
+          # Every finding carries its evidence and its limit, which is the rule the finding
+          # model enforces at construction - asserted here on what actually reached the file.
+          for finding in document["findings"]:
+              assert finding["evidence"]["excerpt"].strip(), finding["title"]
+              assert finding["does_not_establish"].strip(), finding["title"]
+          # And the sentence the tool exists to not overstate.
+          assert "NOT a security assessment" in document["limitation"]
+          print(f"{len(document['findings'])} findings, Confirmed: {sorted(confirmed)}")
+          PY
+
+      - name: Render the report, and check the schema the tool prints is the one committed
+        run: |
+          set +e
+          api-guard report --input lab-results.json --out lab-report.md
+          code=$?
+          set -e
+          echo "exit code: $code (1 = the document carries a finding)"
+          test "$code" -eq 1
+          api-guard report --schema > printed-schema.json
+          diff -u docs/report.schema.json printed-schema.json
+
+      - name: Upload the report this job produced
+        # Evidence rather than decoration: the claim "the tool found the three planted bugs" is
+        # checkable by opening the artifact, without anybody re-running the job.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-guard-self-check-report
+          path: |
+            lab-results.json
+            lab-report.md
+            lab.log
+          if-no-files-found: error
+          retention-days: 14
+
   # --------------------------------------------------------------------------------- secrets
   secrets:
     name: secrets (gitleaks, full history)

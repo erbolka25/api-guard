@@ -33,6 +33,20 @@ LIMIT = 512
 
 PATH = "/record"
 
+#: Pinned by the one test that asserts a NUMBER is absent from an error body.
+#:
+#: The error envelope carries a request id, and the default is 32 random hex characters - so a
+#: run whose id happened to contain "512" failed `str(LIMIT) not in response.text` against a
+#: response that had disclosed nothing at all. That is exactly what happened on 2026-12-13, with
+#: request id `9fe5004f731d44ba9b663377251249f8` (`...6633772512 49f8`); the same run passed in
+#: CI on the identical commit, which is the signature of a flake rather than a regression.
+#:
+#: This value contains **no digits**, which is the property the test needs and asserts: with it
+#: pinned, every digit in the response must have come from the middleware. Pinning the request id
+#: is this project's existing idiom wherever an error body is compared - see
+#: `test_admin_surface.py`, `test_deactivated_subject.py`, `test_notes.py` and three others.
+PINNED_REQUEST_ID = "pinned-request-id-with-no-digits"
+
 
 class Recorder:
     """Counts handler calls and remembers the body it was given.
@@ -205,15 +219,34 @@ def test_the_refusal_names_no_number_and_echoes_no_body() -> None:
     because every other error in this API withholds it - the 422 handler strips pydantic's
     `input` field for precisely this reason - and a body-size error that echoed the body would
     be the largest reflection in the codebase.
+
+    The request id is pinned to a digit-free value. Before that it was random, and this test
+    was the flakiest in the suite at roughly 1.5% a run: see `PINNED_REQUEST_ID`.
     """
     app, _ = build_app()
     marker = "SENSITIVE-MARKER-DO-NOT-REFLECT"
     payload = json.dumps({"secret": marker, "pad": "q" * LIMIT}).encode()
     with TestClient(app) as client:
-        response = client.post(PATH, content=payload, headers={"content-type": "application/json"})
+        response = client.post(
+            PATH,
+            content=payload,
+            headers={
+                "content-type": "application/json",
+                REQUEST_ID_HEADER: PINNED_REQUEST_ID,
+            },
+        )
 
     assert response.status_code == 413
     assert marker not in response.text
+
+    # The two assertions below search the response for a short decimal number, so they are only
+    # meaningful if no digit in the response came from somewhere else. Both halves of that are
+    # checked rather than assumed: the pinned id has no digits, and it really was accepted (an
+    # id the middleware rejected would be replaced by 32 random hex characters, putting the
+    # flake straight back).
+    assert not any(character.isdigit() for character in PINNED_REQUEST_ID)
+    assert response.headers[REQUEST_ID_HEADER] == PINNED_REQUEST_ID
+
     assert str(LIMIT) not in response.text
     assert str(len(payload)) not in response.text
 
