@@ -65,11 +65,11 @@ records what that cost rather than rewording the DoD.
 
 ## 4. Tests
 
-Run on this commit, full suite, Docker up:
+Full suite, Docker up, run on `dcb54fa` - the Phase 8 head whose four CI checks were green:
 
 ```
 .venv\Scripts\python.exe -m pytest -q
-PYTEST_TOTAL_LINE
+1689 passed in 322.37s (0:05:22)
 ```
 
 - **42 unit test files, 28 integration test files.** The integration suite connects as

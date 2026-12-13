@@ -229,11 +229,23 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
       consolidated post-MVP list with the reason for each deferral. **Two Phase 8 deliverable
       items dropped rather than reinterpreted**: `docs/ENDPOINTS.md` and `docs/ARCHITECTURE.md`
       would be third descriptions of things already generated and asserted
-- [ ] 6.6 Docs, CI green, merged; `v1.0.0` tagged and released
+- [x] 6.6 Docs, CI green, merged; `v1.0.0` tagged and released - PR #12, four CI checks
+      green on `dcb54fa` (test 4m26s, self-check 27s, audit 29s, secrets 7s) and
+      `1689 passed in 322.37s` locally on that same commit, `ruff` clean, both databases
+      `0013 (head)` with no new operations
 
 ### Final
-- [ ] F.1 The one full report (phases, tests, CI, CLI results, ASVS counts, dependencies, what
-      was not checked, open questions, reading order)
+- [x] F.1 The one full report (phases, tests, CI, CLI results, ASVS counts, dependencies, what
+      was not checked, open questions, reading order) - **`docs/PROJECT_REPORT.md`**, written to
+      that list. It **points rather than restates** and names the four documents that win if they
+      disagree with it, because a fifth summary of the same facts is a fifth place for them to
+      drift - the same objection this phase used to drop `ENDPOINTS.md`. Section 2 leads with the
+      ASVS result, section 8 is what was not checked, section 11 is the project in a paragraph.
+
+      **One defect of my own, found and fixed here:** the report was committed with a literal
+      `PYTEST_TOTAL_LINE` placeholder, because I committed it before the suite that was to fill it
+      had finished. Filled with the real line and the commit it was measured on, rather than left
+      to read as a number nobody produced.
 
 ---
 
