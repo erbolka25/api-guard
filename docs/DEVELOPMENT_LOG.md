@@ -98,6 +98,12 @@ passes against that rather than a stale 0.1.0.
   not.
 - **Still no independent reviewer** (R11), which remains the project's weakest control and applies
   hardest to the documents written today, since they grade the author's own work.
+- **The three mermaid diagrams were NOT verified as rendering.** GitHub renders mermaid in the
+  browser, so there is no server-side check, and the browser extension was not connected in this
+  session. The syntax was reviewed by hand and the one construct nothing else in the repository
+  uses (`a --> b & c`) was replaced with explicit edges to reduce the risk - but reviewing syntax
+  is not the same as seeing it draw, and this is recorded as **not checked** rather than assumed.
+  Anyone opening the PR sees the answer immediately.
 
 ---
 
