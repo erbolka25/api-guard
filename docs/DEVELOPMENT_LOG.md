@@ -4,7 +4,99 @@ Newest entries at the top.
 
 ---
 
-## 2026-12-12 (latest) - Phase 6c: the report becomes a described thing, and redaction grows a proof
+## 2026-12-13 (latest) - Phase 7: the review that found what the tests could not
+
+Milestone 5. Two deliverables: hash-pinned installs, and a requirement-by-requirement ASVS 5.0
+review. The second one is why the phase matters.
+
+### The headline: the review did not pass, and the most important finding is an absence
+
+110 requirements reviewed: **63 Met, 10 Partial, 9 Not met, 26 N/A, 2 Deployment**. **Two Level 1
+requirements are not met**, and the project's stated aim is Level 1 across the board.
+
+- **V6.2.2 - there is no password-change endpoint.** The API exposes 15 operations and not one
+  changes a credential. No reset flow either. **This was recorded nowhere** - not in the threat
+  model, not in the roadmap, not in the README's known-limitations list.
+- **V6.2.4 - no common-password check.** Tracked since Phase 2a; what the review added is that it
+  is a *Level 1* failure rather than a nice-to-have.
+
+**Nine of the eleven findings are controls that were never built, not controls built wrong.** That
+is the class of gap this project had no instrument for. 1625 passing tests, non-vacuity probes on
+every control, a CLI that finds its planted bugs and a lab to prove the CLI works - none of it can
+report an endpoint nobody wrote. Writing the review felt like a documentation exercise for about
+an hour, which is worth recording: the artefact that felt least like engineering produced the
+finding with the highest severity on the page.
+
+### Two corrections to earlier claims, both visible (D12)
+
+1. **"Level 1 across the board" was partly vacuous.** V16 Security Logging and Error Handling has
+   **no Level 1 requirements at all** - all 17 are L2 or L3 - so honouring the aim literally would
+   have reviewed nothing in one of the project's strongest areas. V7 (6 of 19) and V13 (1 of 21)
+   are the same problem less starkly. Scope widened to L1 everywhere plus L2 in V6, V7, V8, V9,
+   V13, V16, with the 40 rows beyond the original aim daggered so a gap outside the target cannot
+   read as a broken promise. `OWASP_MAPPING.md` §2 carries the correction.
+2. **Row-level security was listed as a Phase 7 plan in three places.** Evaluated here and **not
+   adopted**: it would be a second authorization authority for the same decision, in a different
+   language, which is what this project refuses everywhere else - the permission matrix is
+   deliberately one table. It also cannot help `audit_events`, where the stronger control already
+   exists. The conditions that would change the answer are written down.
+
+### Hash-pinned installs, and the choice that was load-bearing
+
+Both locks carry a `--hash` for every distribution file (45 pins/1036 hashes; 27 pins/376), and
+all three CI install sites use `--require-hashes`. This is what makes `pip-audit` mean something:
+an advisory scan cannot answer "are these the maintainer's bytes?", so without hashes a malicious
+artifact published under an already-audited version number passed both controls.
+
+**`scripts/lock_hashes.py` asks the index for every file of each version rather than hashing a
+local download.** A local `pip download` records only what *this* machine selected, so a
+Windows-generated lock installs here and fails in Linux CI - a failure indistinguishable from the
+attack the control exists to stop, and the shortest route to somebody deleting it.
+
+Evidence: clean-venv installs exit 0 on both locks; CI's `test` job green on Linux; both hashes of
+one pin corrupted gives `ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS
+FILE`, exit 1; `pip-audit` clean on both.
+
+### Three defects found by checking rather than reasoning
+
+1. **The suite had a 1.5%-flaky test and CI had never caught it.** The closing Phase 6c run was
+   `1 failed, 1624 passed` while all four CI checks were green on the same commit:
+   `assert '512' not in '{"detail":"...","request_id":"9fe5004f731d44ba9b663377251249f8"}'`. The
+   413-disclosure test searches the response for the limit (512) and the body length (568) - both
+   three decimal digits - and the error envelope carried a **32-character random hex** request id.
+   The control was right; the test was searching a random value. Fixed by pinning `X-Request-ID`
+   to a digit-free value, the idiom six other tests already use, with both halves asserted: the
+   pin has no digit, **and** it was really accepted (a rejected id is replaced by 32 random hex
+   characters and the flake returns).
+2. **`lock_hashes.py --check` was not idempotent.** `_header` carried the generated explanation
+   through as if a human had written it and `render` appended a second copy, so every `--check`
+   reported the file stale. A verifier that always fails is as useless as one that always passes
+   and harder to notice. Fixed with an explicit marker the header truncates at.
+3. **I cited a test that does not exist.** While drafting the review I wrote
+   `test_a_413_is_the_standard_error_envelope`; the real name is
+   `test_the_refusal_carries_the_same_error_shape_as_every_other_error`. The guard that caught it
+   is the one written for exactly this - `test_every_test_this_document_cites_really_exists`,
+   the Phase 5 lesson applied to a document that cites 39 test names.
+
+### A note on probing, because two probes did not fire
+
+Seven non-vacuity probes on the review's test module. Two passed when they should have failed -
+and both times the **probe** was wrong, not the test: one `sed` hit the status-vocabulary table
+instead of a requirement row, and one regex missed a row's dagger. A probe that fails to fire
+looks exactly like a vacuous test, and telling the two apart is the entire value of probing. Worth
+recording because the temptation in that moment is to conclude the test is weak and rewrite it.
+
+### Branch protection now requires four checks
+
+`api-guard self-check (the tool against the lab)` became required, bounded as the owner asked:
+only after a green run proved the context name resolves (`4b0f755`, `e676cd4`), because a required
+context whose name never arrives blocks every merge and presents as a stuck PR. D8 amended.
+Enforcement was **not** re-proved by a direct push - `enforce_admins` was proved on 2026-12-03 and
+adding a context does not change it - so the configuration was read back from the API instead.
+
+---
+
+## 2026-12-12 - Phase 6c: the report becomes a described thing, and redaction grows a proof
 
 Milestone 4. The checks shipped in 6b; what they produced was a dictionary assembled inline in
 `cli.py`, with a second overlapping one in `audit-dependencies` and nothing describing either.

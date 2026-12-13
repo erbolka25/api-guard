@@ -1,0 +1,908 @@
+{
+  "source": {
+    "standard": "OWASP Application Security Verification Standard 5.0.0 (en)",
+    "repository": "https://github.com/OWASP/ASVS",
+    "file": "5.0/docs_en/OWASP_Application_Security_Verification_Standard_5.0.0_en.flat.json",
+    "repository_commit": "55c2dab2cbfc9b80c8e838c114febf3b9dea733d",
+    "blob_sha": "f7ae2926598c4648ff7614a6968e4c8fd89524bd",
+    "bytes_sha256": "8201b20eec2908c3380ac600c91c8ba746346fbb808859366abb232027532311",
+    "retrieved": "2026-12-13",
+    "total_requirements_in_standard": 345
+  },
+  "selection": {
+    "chapters": [
+      "V1",
+      "V2",
+      "V4",
+      "V6",
+      "V7",
+      "V8",
+      "V9",
+      "V13",
+      "V16"
+    ],
+    "rule": "every Level 1 requirement in the selected chapters, plus every Level 2 requirement in V6, V7, V8, V9, V13 and V16"
+  },
+  "requirements": [
+    {
+      "req_id": "V1.2.1",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention"
+    },
+    {
+      "req_id": "V1.2.2",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention"
+    },
+    {
+      "req_id": "V1.2.3",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention"
+    },
+    {
+      "req_id": "V1.2.4",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention"
+    },
+    {
+      "req_id": "V1.2.5",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention"
+    },
+    {
+      "req_id": "V1.3.1",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.3",
+      "section_name": "Sanitization"
+    },
+    {
+      "req_id": "V1.3.2",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.3",
+      "section_name": "Sanitization"
+    },
+    {
+      "req_id": "V1.5.1",
+      "level": 1,
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "section_id": "V1.5",
+      "section_name": "Safe Deserialization"
+    },
+    {
+      "req_id": "V2.1.1",
+      "level": 1,
+      "chapter_id": "V2",
+      "chapter_name": "Validation and Business Logic",
+      "section_id": "V2.1",
+      "section_name": "Validation and Business Logic Documentation"
+    },
+    {
+      "req_id": "V2.2.1",
+      "level": 1,
+      "chapter_id": "V2",
+      "chapter_name": "Validation and Business Logic",
+      "section_id": "V2.2",
+      "section_name": "Input Validation"
+    },
+    {
+      "req_id": "V2.2.2",
+      "level": 1,
+      "chapter_id": "V2",
+      "chapter_name": "Validation and Business Logic",
+      "section_id": "V2.2",
+      "section_name": "Input Validation"
+    },
+    {
+      "req_id": "V2.3.1",
+      "level": 1,
+      "chapter_id": "V2",
+      "chapter_name": "Validation and Business Logic",
+      "section_id": "V2.3",
+      "section_name": "Business Logic Security"
+    },
+    {
+      "req_id": "V4.1.1",
+      "level": 1,
+      "chapter_id": "V4",
+      "chapter_name": "API and Web Service",
+      "section_id": "V4.1",
+      "section_name": "Generic Web Service Security"
+    },
+    {
+      "req_id": "V4.4.1",
+      "level": 1,
+      "chapter_id": "V4",
+      "chapter_name": "API and Web Service",
+      "section_id": "V4.4",
+      "section_name": "WebSocket"
+    },
+    {
+      "req_id": "V6.1.1",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.1",
+      "section_name": "Authentication Documentation"
+    },
+    {
+      "req_id": "V6.1.2",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.1",
+      "section_name": "Authentication Documentation"
+    },
+    {
+      "req_id": "V6.1.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.1",
+      "section_name": "Authentication Documentation"
+    },
+    {
+      "req_id": "V6.2.1",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.2",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.3",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.4",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.5",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.6",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.7",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.8",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.9",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.10",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.11",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.2.12",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.2",
+      "section_name": "Password Security"
+    },
+    {
+      "req_id": "V6.3.1",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.3",
+      "section_name": "General Authentication Security"
+    },
+    {
+      "req_id": "V6.3.2",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.3",
+      "section_name": "General Authentication Security"
+    },
+    {
+      "req_id": "V6.3.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.3",
+      "section_name": "General Authentication Security"
+    },
+    {
+      "req_id": "V6.3.4",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.3",
+      "section_name": "General Authentication Security"
+    },
+    {
+      "req_id": "V6.4.1",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.4",
+      "section_name": "Authentication Factor Lifecycle and Recovery"
+    },
+    {
+      "req_id": "V6.4.2",
+      "level": 1,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.4",
+      "section_name": "Authentication Factor Lifecycle and Recovery"
+    },
+    {
+      "req_id": "V6.4.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.4",
+      "section_name": "Authentication Factor Lifecycle and Recovery"
+    },
+    {
+      "req_id": "V6.4.4",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.4",
+      "section_name": "Authentication Factor Lifecycle and Recovery"
+    },
+    {
+      "req_id": "V6.5.1",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.5",
+      "section_name": "General Multi-factor authentication requirements"
+    },
+    {
+      "req_id": "V6.5.2",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.5",
+      "section_name": "General Multi-factor authentication requirements"
+    },
+    {
+      "req_id": "V6.5.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.5",
+      "section_name": "General Multi-factor authentication requirements"
+    },
+    {
+      "req_id": "V6.5.4",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.5",
+      "section_name": "General Multi-factor authentication requirements"
+    },
+    {
+      "req_id": "V6.5.5",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.5",
+      "section_name": "General Multi-factor authentication requirements"
+    },
+    {
+      "req_id": "V6.6.1",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.6",
+      "section_name": "Out-of-Band authentication mechanisms"
+    },
+    {
+      "req_id": "V6.6.2",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.6",
+      "section_name": "Out-of-Band authentication mechanisms"
+    },
+    {
+      "req_id": "V6.6.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.6",
+      "section_name": "Out-of-Band authentication mechanisms"
+    },
+    {
+      "req_id": "V6.8.1",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.8",
+      "section_name": "Authentication with an Identity Provider"
+    },
+    {
+      "req_id": "V6.8.2",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.8",
+      "section_name": "Authentication with an Identity Provider"
+    },
+    {
+      "req_id": "V6.8.3",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.8",
+      "section_name": "Authentication with an Identity Provider"
+    },
+    {
+      "req_id": "V6.8.4",
+      "level": 2,
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "section_id": "V6.8",
+      "section_name": "Authentication with an Identity Provider"
+    },
+    {
+      "req_id": "V7.1.1",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.1",
+      "section_name": "Session Management Documentation"
+    },
+    {
+      "req_id": "V7.1.2",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.1",
+      "section_name": "Session Management Documentation"
+    },
+    {
+      "req_id": "V7.1.3",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.1",
+      "section_name": "Session Management Documentation"
+    },
+    {
+      "req_id": "V7.2.1",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.2",
+      "section_name": "Fundamental Session Management Security"
+    },
+    {
+      "req_id": "V7.2.2",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.2",
+      "section_name": "Fundamental Session Management Security"
+    },
+    {
+      "req_id": "V7.2.3",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.2",
+      "section_name": "Fundamental Session Management Security"
+    },
+    {
+      "req_id": "V7.2.4",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.2",
+      "section_name": "Fundamental Session Management Security"
+    },
+    {
+      "req_id": "V7.3.1",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.3",
+      "section_name": "Session Timeout"
+    },
+    {
+      "req_id": "V7.3.2",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.3",
+      "section_name": "Session Timeout"
+    },
+    {
+      "req_id": "V7.4.1",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.4",
+      "section_name": "Session Termination"
+    },
+    {
+      "req_id": "V7.4.2",
+      "level": 1,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.4",
+      "section_name": "Session Termination"
+    },
+    {
+      "req_id": "V7.4.3",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.4",
+      "section_name": "Session Termination"
+    },
+    {
+      "req_id": "V7.4.4",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.4",
+      "section_name": "Session Termination"
+    },
+    {
+      "req_id": "V7.4.5",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.4",
+      "section_name": "Session Termination"
+    },
+    {
+      "req_id": "V7.5.1",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.5",
+      "section_name": "Defenses Against Session Abuse"
+    },
+    {
+      "req_id": "V7.5.2",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.5",
+      "section_name": "Defenses Against Session Abuse"
+    },
+    {
+      "req_id": "V7.6.1",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.6",
+      "section_name": "Federated Re-authentication"
+    },
+    {
+      "req_id": "V7.6.2",
+      "level": 2,
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "section_id": "V7.6",
+      "section_name": "Federated Re-authentication"
+    },
+    {
+      "req_id": "V8.1.1",
+      "level": 1,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.1",
+      "section_name": "Authorization Documentation"
+    },
+    {
+      "req_id": "V8.1.2",
+      "level": 2,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.1",
+      "section_name": "Authorization Documentation"
+    },
+    {
+      "req_id": "V8.2.1",
+      "level": 1,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.2",
+      "section_name": "General Authorization Design"
+    },
+    {
+      "req_id": "V8.2.2",
+      "level": 1,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.2",
+      "section_name": "General Authorization Design"
+    },
+    {
+      "req_id": "V8.2.3",
+      "level": 2,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.2",
+      "section_name": "General Authorization Design"
+    },
+    {
+      "req_id": "V8.3.1",
+      "level": 1,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.3",
+      "section_name": "Operation Level Authorization"
+    },
+    {
+      "req_id": "V8.4.1",
+      "level": 2,
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "section_id": "V8.4",
+      "section_name": "Other Authorization Considerations"
+    },
+    {
+      "req_id": "V9.1.1",
+      "level": 1,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.1",
+      "section_name": "Token source and integrity"
+    },
+    {
+      "req_id": "V9.1.2",
+      "level": 1,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.1",
+      "section_name": "Token source and integrity"
+    },
+    {
+      "req_id": "V9.1.3",
+      "level": 1,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.1",
+      "section_name": "Token source and integrity"
+    },
+    {
+      "req_id": "V9.2.1",
+      "level": 1,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.2",
+      "section_name": "Token content"
+    },
+    {
+      "req_id": "V9.2.2",
+      "level": 2,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.2",
+      "section_name": "Token content"
+    },
+    {
+      "req_id": "V9.2.3",
+      "level": 2,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.2",
+      "section_name": "Token content"
+    },
+    {
+      "req_id": "V9.2.4",
+      "level": 2,
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "section_id": "V9.2",
+      "section_name": "Token content"
+    },
+    {
+      "req_id": "V13.1.1",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.1",
+      "section_name": "Configuration Documentation"
+    },
+    {
+      "req_id": "V13.2.1",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.2",
+      "section_name": "Backend Communication Configuration"
+    },
+    {
+      "req_id": "V13.2.2",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.2",
+      "section_name": "Backend Communication Configuration"
+    },
+    {
+      "req_id": "V13.2.3",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.2",
+      "section_name": "Backend Communication Configuration"
+    },
+    {
+      "req_id": "V13.2.4",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.2",
+      "section_name": "Backend Communication Configuration"
+    },
+    {
+      "req_id": "V13.2.5",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.2",
+      "section_name": "Backend Communication Configuration"
+    },
+    {
+      "req_id": "V13.3.1",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.3",
+      "section_name": "Secret Management"
+    },
+    {
+      "req_id": "V13.3.2",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.3",
+      "section_name": "Secret Management"
+    },
+    {
+      "req_id": "V13.4.1",
+      "level": 1,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.4",
+      "section_name": "Unintended Information Leakage"
+    },
+    {
+      "req_id": "V13.4.2",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.4",
+      "section_name": "Unintended Information Leakage"
+    },
+    {
+      "req_id": "V13.4.3",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.4",
+      "section_name": "Unintended Information Leakage"
+    },
+    {
+      "req_id": "V13.4.4",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.4",
+      "section_name": "Unintended Information Leakage"
+    },
+    {
+      "req_id": "V13.4.5",
+      "level": 2,
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "section_id": "V13.4",
+      "section_name": "Unintended Information Leakage"
+    },
+    {
+      "req_id": "V16.1.1",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.1",
+      "section_name": "Security Logging Documentation"
+    },
+    {
+      "req_id": "V16.2.1",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.2",
+      "section_name": "General Logging"
+    },
+    {
+      "req_id": "V16.2.2",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.2",
+      "section_name": "General Logging"
+    },
+    {
+      "req_id": "V16.2.3",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.2",
+      "section_name": "General Logging"
+    },
+    {
+      "req_id": "V16.2.4",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.2",
+      "section_name": "General Logging"
+    },
+    {
+      "req_id": "V16.2.5",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.2",
+      "section_name": "General Logging"
+    },
+    {
+      "req_id": "V16.3.1",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.3",
+      "section_name": "Security Events"
+    },
+    {
+      "req_id": "V16.3.2",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.3",
+      "section_name": "Security Events"
+    },
+    {
+      "req_id": "V16.3.3",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.3",
+      "section_name": "Security Events"
+    },
+    {
+      "req_id": "V16.3.4",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.3",
+      "section_name": "Security Events"
+    },
+    {
+      "req_id": "V16.4.1",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.4",
+      "section_name": "Log Protection"
+    },
+    {
+      "req_id": "V16.4.2",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.4",
+      "section_name": "Log Protection"
+    },
+    {
+      "req_id": "V16.4.3",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.4",
+      "section_name": "Log Protection"
+    },
+    {
+      "req_id": "V16.5.1",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.5",
+      "section_name": "Error Handling"
+    },
+    {
+      "req_id": "V16.5.2",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.5",
+      "section_name": "Error Handling"
+    },
+    {
+      "req_id": "V16.5.3",
+      "level": 2,
+      "chapter_id": "V16",
+      "chapter_name": "Security Logging and Error Handling",
+      "section_id": "V16.5",
+      "section_name": "Error Handling"
+    }
+  ]
+}

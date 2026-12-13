@@ -22,14 +22,16 @@ fake tick is worse than no tick, and "Not run" is an acceptable status.
 
 ## CURRENT POSITION
 
-**Milestone 4 — Phase 6c, in review.** Milestones 0-3 are merged (`f34aacd`, `61da9fc`,
-`4d76b34`, `c57cb88`). Milestone 4's work is committed on `phase-6c`; 4.7 ticks on the merge, and
-Milestone 5 (Phase 7: the ASVS review and hash-pinned locks) begins from `main` after it.
+**Milestone 5 — Phase 7, in progress on `phase-7`.** Milestones 0-4 are merged
+(`f34aacd`, `61da9fc`, `4d76b34`, `c57cb88`, `5b336fa`). Branch cut from `5b336fa`.
 
-**One question for the owner, which does not block the run:** the new `api-guard self-check` job
-is not a required status check, because branch protection requires exactly three (D8) and adding
-a fourth is the owner's call. Until they make it, a red self-check does not block a merge - which
-is most of what the job is for.
+**The open question from Milestone 4 is answered and closed.** The owner made the
+`api-guard self-check` job a **required** status check on 2026-12-13, bounded: only after PR #10
+showed a green self-check run proving the context name resolves, which it did on two commits
+(`4b0f755`, `e676cd4`). `main` now requires **four** checks; D8 is amended with the reasoning,
+the cost, and the note that enforcement was not re-proved by a direct push because
+`enforce_admins` was already proved on 2026-12-03. The setting was read back from the API rather
+than assumed from a successful write.
 
 ## BLOCKED
 
@@ -182,14 +184,31 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
       renderer produces from its own JSON, so a hand edit is a red test
 - [x] 4.6 CI job `api-guard self-check` - the only job that runs the installed binary over a
       real socket, where **exit 1 is the pass condition**; `actions/upload-artifact` pinned by
-      commit SHA. **Not a required check** (D8 requires three; a fourth is the owner's call)
-- [ ] 4.7 Docs, CI green, merged
+      commit SHA. **Now a REQUIRED check** (2026-12-13, owner's call, after a green run
+      proved the context name resolves): four required checks on `main`, D8 amended
+- [x] 4.7 Docs, CI green, merged - PR #10, **four** CI checks green on `e676cd4`,
+      `1625 passed in 442.69s` locally on that same commit, squash-merged as `5b336fa`.
+      One commit was added after review: `e676cd4` fixes a 1.5%-flaky Phase 4a test the
+      closing run caught (a 3-digit needle searched against a random hex request id)
 
 ### Milestone 5 — Phase 7: security review and supply chain
-- [ ] 5.1 Branch `phase-7`
-- [ ] 5.2 `docs/ASVS_REVIEW.md` with per-requirement status and evidence, counts at the top
-- [ ] 5.3 `docs/FINDINGS.md`: the CLI's run plus every accepted risk and hardening item
-- [ ] 5.4 Hash-pinned locks, CI installing with `--require-hashes`, tamper proof
+- [x] 5.1 Branch `phase-7`, cut from `5b336fa`
+- [x] 5.2 `docs/ASVS_REVIEW.md` with per-requirement status and evidence, counts at the top -
+      110 requirements (42 L1, 68 L2; 70 in the stated target, 40 beyond it): **63 Met, 10
+      Partial, 9 Not met, 26 N/A, 2 Deployment**, and **2 Level 1 failures** (V6.2.2, V6.2.4).
+      The scope comes from the standard's own export (`docs/asvs_scope.json`, provenance
+      recorded); `tests/unit/test_asvs_review_doc.py` (20 tests) asserts the rows equal the
+      scope in both directions, the counts block byte-for-byte, and that **every one of the 39
+      test names the document cites really exists** - which caught one I had invented. Probed
+      seven times
+- [x] 5.3 `docs/FINDINGS.md`: the CLI's run plus every accepted risk and hardening item -
+      F1-F11, R1-R17, five hardening items, and a "what nobody has looked for" section. The CLI
+      re-run on the day: lab 3 Confirmed / 6 findings / exit 1, reference API 7 Passed / 0
+      findings / exit 0, reproducing the committed samples request for request
+- [x] 5.4 Hash-pinned locks, CI installing with `--require-hashes`, tamper proof - both locks
+      (45 pins/1036 hashes, 27 pins/376 hashes), all three CI install sites, clean-venv installs
+      exit 0, and `THESE PACKAGES DO NOT MATCH THE HASHES` + exit 1 on a corrupted pin.
+      `tests/unit/test_lock_files.py` is the offline structural guard, probed three ways
 - [ ] 5.5 Docs, CI green, merged
 
 ### Milestone 6 — Phase 8: portfolio finish
@@ -214,6 +233,7 @@ or history is needed; a secret appears anywhere; a decision would contradict `CL
 | 5 | #7 | `290c093` | `61da9fc` | 2026-12-11 |
 | 6a | #8 | `ba22f9f` | `4d76b34` | 2026-12-11 |
 | 6b | #9 | `5db783a` | `c57cb88` | 2026-12-12 |
+| 6c | #10 | `e676cd4` | `5b336fa` | 2026-12-13 |
 
 ---
 
