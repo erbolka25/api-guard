@@ -153,11 +153,15 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          # No pip cache, deliberately. A cache is a mutable store that later jobs trust, and
-          # restoring one is accepting bytes that something else wrote. Hash pinning
-          # (--require-hashes) is Phase 7; until the install is verifiable, adding a cache layer
-          # in front of it would mean trusting something weaker than PyPI for the sake of
-          # saving forty seconds on a suite that takes two minutes.
+          # No pip cache, deliberately - and the reason CHANGED in Phase 7 rather than
+          # disappearing. The original argument was that a cache is a mutable store later jobs
+          # trust, and restoring one accepts bytes something else wrote, which was unanswerable
+          # while the install was unverifiable. Now that `--require-hashes` is on, a cache would
+          # in fact be safe: pip verifies every artifact against the lock whatever its source,
+          # so a poisoned cache entry would fail the install rather than pass it. It stays off
+          # because the saving is forty seconds on a suite that takes four minutes, and a cache
+          # is still one more moving part in the one workflow that decides whether `main` moves.
+          # Revisit if install time ever dominates the run.
 
       - name: Install the application's exact dependencies
         # requirements.lock, not pyproject.toml: the lock is the reproducible install (pip
@@ -172,9 +176,23 @@ jobs:
         # package missing from `packages.find`, or a project that simply does not build would
         # all have gone green. `--no-deps` because the dependencies are already installed from
         # the lock, exactly as the README's step 1 does it.
+        #
+        # `--require-hashes` (Phase 7): the lock pins a version AND the bytes of every
+        # distribution file for it, so a tampered or re-uploaded artifact fails to install
+        # instead of installing quietly. A version pin alone still trusts the index to hand
+        # back the right file for that name and version. This is also what makes `pip-audit`
+        # mean something: an advisory scan answers "is this version known-vulnerable?" and
+        # cannot answer "are these the maintainer's bytes?" - without hashes a malicious
+        # artifact published under an already-audited version number passes both controls.
+        # pip refuses the whole file if ANY requirement lacks a hash, so the flag also makes
+        # an unhashed line a red build rather than a silent exemption.
+        #
+        # The editable install is a separate command on purpose: pip forbids `-e` in
+        # hash-checking mode, and the project is built from this checkout rather than fetched
+        # from an index, so there are no third-party bytes to verify.
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.lock
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install --no-deps -e .
 
       - name: Generate a signing key for this run
@@ -322,7 +340,7 @@ jobs:
         run: |
           python -m venv .venv-audit
           .venv-audit/bin/python -m pip install --upgrade pip
-          .venv-audit/bin/python -m pip install -r requirements-audit.lock
+          .venv-audit/bin/python -m pip install --require-hashes -r requirements-audit.lock
           echo "--- application dependencies (requirements.lock) ---"
           .venv-audit/bin/pip-audit -r requirements.lock
           echo "--- the scanner's own dependencies (requirements-audit.lock) ---"
@@ -368,9 +386,12 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install the application's exact dependencies
+        # `--require-hashes` for the reason spelled out in the `test` job above. It matters
+        # here for a second reason: this job runs the installed BINARY, so the bytes it
+        # executes are the bytes pip fetched.
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.lock
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install --no-deps -e .
 
       - name: The scope control refuses an external target, with no lookup and no request
